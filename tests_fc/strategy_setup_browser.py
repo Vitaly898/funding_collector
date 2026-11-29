@@ -25,6 +25,7 @@ def main():
     browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/opt/hermes/tools/chromium-1208/chrome-linux64/chrome'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process','--js-flags=--max-old-space-size=128'])
     page=browser.new_page(viewport={'width':1440,'height':1100})
     page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())
+    page.route_web_socket('**/*',lambda ws:ws.close())  # HTTP routing does not guard WebSockets.
     page.on('request',lambda r:requests.append(r.url.removeprefix(server.origin)))
     page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(server.origin);page.locator('#login [name=password]').fill('synthetic-owner-password');page.locator('#login button').click();expect(page.locator('#workspace')).to_be_visible()
@@ -69,7 +70,7 @@ def main():
     expect(page.locator('#save-config')).to_be_enabled();assert not any('/markets/' in r or r=='/api/live/configure' for r in requests[before:])
     assert page.locator('#pair-select-1').input_value()=='DOGE'
     page.locator('#market-search-0').fill('doge');page.locator('#market-search-0').press('Enter')
-    expect(page.locator('#market-search-status-0')).to_contain_text('Найдено: 1')
+    expect(page.locator('#market-search-status-0')).to_have_text('')
     checks.append('per-venue search, no-results/Enter, selection/quote preserved, zero catalog/configure fetch')
     page.set_viewport_size({'width':390,'height':844});assert page.locator('#strategy-modal').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
     page.screenshot(path=str(out/'modal-mobile.png'),full_page=True);page.set_viewport_size({'width':1440,'height':1100})

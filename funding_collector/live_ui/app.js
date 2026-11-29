@@ -73,50 +73,6 @@ function createMarketLoader({client,onChange}){
  }
  return {load,reset};
 }
-function freshPrice(data,now=Date.now()){
- const age=now/1000-data?.observed_at;
- return !!data&&typeof data.bid==='string'&&typeof data.ask==='string'&&Number.isFinite(Number(data.bid))&&Number.isFinite(Number(data.ask))&&Number(data.bid)>0&&Number(data.ask)>Number(data.bid)&&Number.isFinite(data.observed_at)&&Number.isFinite(data.max_age_seconds)&&data.max_age_seconds>0&&data.max_age_seconds<=60&&Number.isFinite(age)&&age>=0&&age<=data.max_age_seconds;
-}
-function priceText(state,now=Date.now()){
- const data=state.data,stamp=Number.isFinite(data?.observed_at)?' · Наблюдение '+new Date(data.observed_at*1000).toLocaleTimeString('ru-RU'):'';
- if(state.status==='idle')return '';
- if(state.status==='ready'&&freshPrice(data,now))return 'Бид (покупатели) '+data.bid+' · Аск (продавцы) '+data.ask+stamp+' · '+Math.floor(now/1000-data.observed_at)+' с назад · HTTP ~5 с; не цена исполнения.';
- return (state.status==='pending'?'Обновление… · ':'')+'Устарело/нет свежей цены'+stamp;
-}
-function createPricePoller({client,onChange,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout}){
- let active=false,visible=true;
- const legs=[{},{}];
- function cancel(n){const leg=legs[n];leg.version=(leg.version||0)+1;clearTimer(leg.timer);leg.timer=null;clearTimeout(leg.deadline);leg.controller?.abort();leg.controller=null;}
- function eligible(leg){return active&&visible&&client.authenticated&&leg.supported&&!!leg.symbol;}
- function emit(n,state){legs[n].state=state;onChange(n,state);}
- async function read(n){
-  const leg=legs[n];if(!eligible(leg)||leg.controller)return;
-  const version=leg.version,epoch=client.generation,controller=new AbortController();leg.controller=controller;
-  const current=()=>eligible(leg)&&version===leg.version&&epoch===client.generation;
-  emit(n,{status:'pending',data:leg.state?.data});
-  // A hung request cannot keep an apparently live price or block refresh forever.
-  let timeout;
-  try{
-   const expired=new Promise((_,reject)=>{timeout=setTimeout(()=>{controller.abort();reject(Error('PRICE_TIMEOUT'));},8000);leg.deadline=timeout;});
-   const data=await Promise.race([client.price(leg.deployment,leg.symbol,{signal:controller.signal,isCurrent:current}),expired]);
-   if(!current())return;
-   if(data.deployment!==leg.deployment||data.symbol!==leg.symbol||!freshPrice(data,now()))throw Error('INVALID_PRICE');
-   emit(n,{status:'ready',data});
-  }catch(error){if(current())emit(n,{status:'error',data:leg.state?.data});}
-  finally{
-   clearTimeout(timeout);
-   if(leg.controller===controller)leg.controller=null;
-   if(current())leg.timer=setTimer(()=>{leg.timer=null;read(n);},5000);
-  }
- }
- function restart(n){cancel(n);emit(n,{status:'idle'});if(eligible(legs[n]))read(n);}
- return {
-  select(n,deployment,symbol,supported){Object.assign(legs[n],{deployment,symbol,supported});restart(n);},
-  setActive(value){if(active===value)return;active=value;legs.forEach((_,n)=>restart(n));},
-  setVisible(value){if(visible===value)return;visible=value;legs.forEach((_,n)=>restart(n));},
-  reset(){active=false;legs.forEach((leg,n)=>{cancel(n);leg.symbol='';emit(n,{status:'idle'});});},
- };
-}
 function decimalInteger(value,max){
  if(typeof value!=='string'||!/^(0|[1-9][0-9]*)$/.test(value)||value.length>max.length||value.length===max.length&&value>max)throw Error('INVALID_INTEGER');
  return value;
@@ -181,7 +137,7 @@ function buildFarmingPolicy(data,deployments){
 function statusText(value){return ({DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
 function strategyName(id){const name=String(id||'').replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');return !name||name==='dn'?'Ручная стратегия':name;}
 function eventText(value){return ({farming_created:'Созданы ограниченные автоматические циклы',opening_turnover_reserved:'Учтён лимит оборота открытия',both_legs_hedged_hold_started:'Обе ноги подтверждены; начался отсчёт удержания',write_ahead_close_primary:'Подготовлено reduce-only закрытие первой ноги',write_ahead_close_hedge:'Подготовлено reduce-only закрытие второй ноги',close_primary_ack_not_fill:'Ответ на закрытие первой ноги — это ещё не сделка',close_hedge_ack_not_fill:'Ответ на закрытие второй ноги — это ещё не сделка',close_primary_confirmed_trades:'Подтверждены сделки закрытия первой ноги',close_hedge_confirmed_trades:'Подтверждены сделки закрытия второй ноги',both_legs_confirmed_flat_done:'Обе ноги закрыты; циклы завершены',flat_random_delay_persisted:'Обе ноги закрыты; сохранена задержка перед следующим циклом',next_bounded_cycle:'Начат следующий ограниченный цикл',farming_requires_attention:'Циклы остановлены; нужна ручная сверка позиций и заявок',created:'Стратегия сохранена',reconciled_flat_baseline:'Проверены позиции и открытые заявки',reconciled_before_hedge:'Первый объём подтверждён; проверена вторая биржа',write_ahead_primary:'Подготовлена заявка на первой бирже',write_ahead_hedge:'Подготовлена встречная заявка на второй бирже',primary_ack_not_fill:'Первая биржа ответила на заявку — это ещё не сделка',hedge_ack_not_fill:'Вторая биржа ответила на заявку — это ещё не сделка',primary_confirmed_trades:'Подтверждены сделки на первой бирже',hedge_confirmed_trades:'Подтверждены сделки на второй бирже',unknown_primary:'Результат первой заявки неизвестен; повтор запрещён',unknown_hedge:'Результат второй заявки неизвестен; повтор запрещён',failure_requires_attention:'Исполнение остановлено: нужна ручная сверка',completed_confirmed_positions_remain_open:'Обе ноги исполнены; позиции остаются открытыми'})[value]||'Состояние обновлено';}
-if(typeof module!=='undefined'&&module.exports)module.exports={createPricePoller,priceText,filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,statusText,eventText,strategyName};
+if(typeof module!=='undefined'&&module.exports)module.exports={filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,statusText,eventText,strategyName};
 if(typeof document==='undefined')return;
 const $=id=>document.getElementById(id);
 const sensitive=()=>document.querySelectorAll('input[type=password]');
@@ -192,7 +148,7 @@ function editConnection(n){connectionEdited[n]=true;connectionVersion[n]++;}
 function gate(auth){
  uiEpoch++;clearSecrets();$('login-panel').hidden=auth;$('workspace').hidden=!auth;$('logout').hidden=!auth;
  clearTimeout(timer);
- if(!auth){pricePoller.reset();connectionsHydrated=false;connectionEdited=[false,false];connectionTarget=null;$('config-message').textContent='';$('config-connections').hidden=true;for(let n=0;n<2;n++)for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value='';for(let n=0;n<2;n++)connectionInfo(n);$('strategy-modal').close();$('strategy-list').replaceChildren();cardsSignature='';$('strategy-detail').hidden=true;$('strategies').hidden=false;invalidate(true);$('ledger').replaceChildren();$('raw-state').textContent='';$('accounts').replaceChildren();$('summary').textContent='Исполнение заблокировано';$('message').textContent='';}
+ if(!auth){stream.reset();connectionsHydrated=false;connectionEdited=[false,false];connectionTarget=null;$('config-message').textContent='';$('config-connections').hidden=true;for(let n=0;n<2;n++)for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value='';for(let n=0;n<2;n++)connectionInfo(n);$('strategy-modal').close();$('strategy-list').replaceChildren();cardsSignature='';$('strategy-detail').hidden=true;$('strategies').hidden=false;invalidate(true);$('ledger').replaceChildren();$('raw-state').textContent='';$('accounts').replaceChildren();$('summary').textContent='Исполнение заблокировано';$('message').textContent='';}
 }
 const client=createClient({onAuth:gate});
 const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet']];
@@ -254,7 +210,7 @@ function input(label,name,{password=false,required=true,value=''}={}){
 let marketRows=[[],[]],quoteData=null,marketGeneration=0;
 function invalidate(markets=false){
  marketGeneration++;quoteData=null;$('save-config').disabled=true;$('quote-status').textContent='Цена ещё не рассчитана.';
- if(markets){marketLoader.reset();marketRows=[[],[]];for(let n=0;n<2;n++){$('pair-select-'+n).replaceChildren(new Option('Выберите инструмент',''));$('pair-select-'+n).disabled=true;$('retry-markets-'+n).hidden=true;pricePoller.select(n,'','',false);}}
+ if(markets){marketLoader.reset();marketRows=[[],[]];for(let n=0;n<2;n++){$('pair-select-'+n).replaceChildren(new Option('Выберите инструмент',''));$('pair-select-'+n).disabled=true;$('retry-markets-'+n).hidden=true;stream.select(n,'',null);}}
 }
 function farmingAvailability(){
  const supported=[$('primary-deployment').value,$('hedge-deployment').value].every(v=>['hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet'].includes(v));
@@ -265,12 +221,13 @@ function farmingAvailability(){
 $('farming-enabled').addEventListener('change',farmingAvailability);
 const deploymentPair=()=>({primary:$('primary-deployment').value,hedge:$('hedge-deployment').value});
 const priceStates=[{status:'idle'},{status:'idle'}];
-const pricePoller=createPricePoller({client,onChange(n,state){priceStates[n]=state;$('price-preview-'+n).textContent=priceText(state);}});
-function syncPrice(n){const row=marketRows[n].find(r=>r.symbol===$('pair-select-'+n).value);pricePoller.select(n,$(n?'hedge-deployment':'primary-deployment').value,row?.symbol||'',row?.supported===true);}
-document.addEventListener('visibilitychange',()=>pricePoller.setVisible(!document.hidden));
-$('strategy-modal').addEventListener('close',()=>{pricePoller.setActive(false);});
+function renderPrice(n,state){const el=$('price-preview-'+n);el.textContent=root.FundingPrices.compactPriceText(state);el.classList.toggle('price-error',state.status==='error'||(state.status==='ready'&&el.textContent.includes('—')));}
+const stream=root.FundingPrices.createPriceStream({client,onChange(n,state){priceStates[n]=state;renderPrice(n,state);}});
+function syncPrice(n){const row=marketRows[n].find(r=>r.symbol===$('pair-select-'+n).value);stream.select(n,$(n?'hedge-deployment':'primary-deployment').value,row);}
+document.addEventListener('visibilitychange',()=>stream.setVisible(!document.hidden));
+$('strategy-modal').addEventListener('close',()=>{stream.setActive(false);});
 // Refresh age/staleness locally, without network reads or changing execution quotes.
-setInterval(()=>{if($('strategy-modal').open&&!document.hidden)priceStates.forEach((state,n)=>{$('price-preview-'+n).textContent=priceText(state);});},1000);
+setInterval(()=>{if($('strategy-modal').open&&!document.hidden)priceStates.forEach((state,n)=>renderPrice(n,state));},1000);
 function pairOptions(n){
  const select=$('pair-select-'+n);
  const selected=select.value,rows=filterMarketRows(marketRows[n],$('market-search-'+n).value,selected);
@@ -278,10 +235,10 @@ function pairOptions(n){
  rows.forEach(p=>{const o=new Option(p.label,p.symbol);o.disabled=!p.supported;o.title=p.reason||'';select.append(o);});
  select.value=selected;
  const matches=filterMarketRows(marketRows[n],$('market-search-'+n).value);
- $('market-search-status-'+n).textContent=matches.length?'Найдено: '+matches.length+(selected&&!matches.some(r=>r.symbol===selected)?'. Выбранный инструмент сохранён.':''):'Ничего не найдено.'+(selected?' Выбранный инструмент сохранён.':'');
+ $('market-search-status-'+n).textContent=matches.length?'':'Ничего не найдено.'+(selected?' Выбранный инструмент сохранён.':'');
 }
 const marketLoader=createMarketLoader({client,onChange(n,state){
- invalidate();marketRows[n]=state.rows;pricePoller.select(n,'','',false);
+ invalidate();marketRows[n]=state.rows;stream.select(n,'',null);
  const select=$('pair-select-'+n);select.disabled=state.status!=='ready';
  $('retry-markets-'+n).hidden=!['empty','error'].includes(state.status);
  if(state.status==='ready')pairOptions(n);
@@ -338,7 +295,7 @@ function textTable(headers,rows){
 }
 let cardsSignature='';
 function showDetail(){$('strategy-modal').close();$('strategies').hidden=true;$('strategy-detail').hidden=false;clearSecrets();}
-$('new-strategy').addEventListener('click',()=>{$('config-message').textContent='';$('config-connections').hidden=true;connectionTarget=null;$('strategy-modal').showModal();pricePoller.setVisible(!document.hidden);pricePoller.setActive(true);loadLeg(0);loadLeg(1);});
+$('new-strategy').addEventListener('click',()=>{$('config-message').textContent='';$('config-connections').hidden=true;connectionTarget=null;$('strategy-modal').showModal();stream.setVisible(!document.hidden);stream.setActive(true);loadLeg(0);loadLeg(1);});
 $('config-connections').addEventListener('click',()=>{$('strategy-modal').close();openTab('connections');const target=connectionTarget?(connectionTarget.field==='signer'?$('setup-'+connectionTarget.leg).querySelector('button'):$('leg-'+connectionTarget.leg).querySelector('[name='+connectionTarget.field+']')):$('connection-deployment-0');target.focus();target.scrollIntoView({block:'center'});});
 $('prepare-connections').addEventListener('click',()=>openTab('connections'));
 $('close-strategy').addEventListener('click',()=>{$('strategy-modal').close();});

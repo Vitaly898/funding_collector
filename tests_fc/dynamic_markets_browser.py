@@ -25,6 +25,7 @@ def main():
                 browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/opt/hermes/tools/chromium-1208/chrome-linux64/chrome'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process'])
                 page=browser.new_page(viewport={'width':1440,'height':1100})
                 page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())
+                page.route_web_socket('**/*',lambda ws:ws.close())  # HTTP routing does not guard WebSockets.
                 page.on('request',lambda r:requests.append(r.url));page.on('pageerror',lambda e:errors.append(str(e)))
                 page.goto(server.origin)
                 page.locator('#login [name=password]').fill('synthetic-owner-password');page.locator('#login button').click()
