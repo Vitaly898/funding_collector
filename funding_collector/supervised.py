@@ -39,7 +39,7 @@ def load_config(path, root):
     raw=Path(path).read_bytes()
     if len(raw)>16384:raise Reject('oversized public config')
     c=json.loads(raw)
-    if not isinstance(c,dict) or set(c) not in ({'version','legs','intent','lifetime','poll_seconds'}, {'version','legs','intent','lifetime','poll_seconds','farming'}) or c['version']!=1:
+    if not isinstance(c,dict) or set(c) not in ({'version','legs','intent','lifetime','poll_seconds'}, {'version','legs','intent','lifetime','poll_seconds','farming'}) or c['version'] not in (1,2):
         raise Reject('exact versioned public config required')
     if type(c['lifetime']) is not int or not 1<=c['lifetime']<=900:raise Reject('bounded unlock required')
     if type(c['poll_seconds']) not in (float,int) or not 0.1<=c['poll_seconds']<=60:raise Reject('bounded polling required')
@@ -60,6 +60,25 @@ def load_config(path, root):
         specs.append(spec)
     validate_private_pair(*specs)
     i=c['intent']
+    if c['version']==2:
+        from dataclasses import asdict,replace
+        from .stepwise import validate_policy
+        if farming is not None:raise Reject('stepwise v2 farming unsupported; rejected before custody/trading')
+        if (not isinstance(i,dict) or set(i)!={'id','quantity','side','stepwise'}
+                or not isinstance(i['id'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',i['id'])
+                or i['side'] not in ('buy','sell')):raise Reject('exact v2 intent required')
+        validate_policy(i['stepwise'])
+        total=number(i['quantity'],True)
+        if total!=number(i['stepwise']['total_target'],True):raise Reject('target alias mismatch')
+        if any(total>s.authority().max_quantity for s in specs):raise Reject('target exceeds aggregate quantity grant')
+        original=tuple(specs)
+        scope=[dict(identity=asdict(s.identity),symbol=s.symbol,asset_id=s.asset_id,
+                    max_quantity=str(s.authority().max_quantity),max_notional=str(s.authority().max_notional),
+                    max_slippage_bps=str(s.authority().max_slippage_bps)) for s in specs]
+        specs=[replace(s,stepwise=dict(policy=dict(i['stepwise']),intent_id=i['id'],side=i['side'],
+                     role='primary' if n==0 else 'hedge',scope=scope,
+                     counter=asdict(original[1-n]))) for n,s in enumerate(specs)]
+        return Config(tuple(specs),dict(i),c['lifetime'],float(c['poll_seconds']))
     if (not isinstance(i,dict) or set(i)!=INTENT or any(not isinstance(v,str) for v in i.values())
             or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',i['id'])):raise Reject('exact bounded intent required')
     for n,spec in enumerate(specs):
@@ -91,9 +110,20 @@ def status(root):
     try:
         for (raw,) in db.execute('SELECT data FROM tasks ORDER BY id LIMIT 100'):
             s=json.loads(raw)
-            if s.get('status') not in {'NEW','RUNNING','UNKNOWN','ATTENTION','COMPLETED_CONFIRMED'}:raise Reject('invalid worker status')
-            if s.get('phase') not in {'BASELINE','PRIMARY_PENDING','HEDGE_PENDING','COMPLETE'}:raise Reject('invalid worker phase')
+            from .stepwise import MODE as STEPWISE_MODE
+            v2 = s.get('version') == 2 and s.get('mode') == STEPWISE_MODE
+            if (s.get('version') == 2 or s.get('mode') == STEPWISE_MODE) and not v2:
+                raise Reject('invalid stepwise version/mode')
+            statuses = {'NEW','RUNNING','UNKNOWN','ATTENTION','COMPLETED_CONFIRMED'}
+            phases = {'BASELINE','PRIMARY_PENDING','HEDGE_PENDING','COMPLETE'}
+            if v2:
+                statuses.add('WAITING'); phases.add('PRIMARY_READY')
+            if s.get('status') not in statuses:raise Reject('invalid worker status')
+            if s.get('phase') not in phases:raise Reject('invalid worker phase')
+            if s.get('status') == 'WAITING' and s.get('phase') != 'BASELINE':
+                raise Reject('invalid stepwise waiting observation')
             row={k:s[k] for k in ('status','phase')}
+            if v2: row['mode'] = STEPWISE_MODE
             row.update({k:str(number(s[k])) for k in ('primary_filled','hedge_filled','residual_base','fees_usdc')})
             row['fees_by_currency']={k:str(number(v)) for k,v in s.get('fees_by_currency',{'USDC':s['fees_usdc']}).items() if k in ('USD','USDC','USDT')}
             row['event_count']=len(s['journal']);row['possible_open_orders_or_unobserved_fills']=s['phase']!='COMPLETE'
@@ -137,19 +167,51 @@ def public_snapshot(spec):
 def validate_public(c, *, reader=None):
     from types import SimpleNamespace
     from .signer_session import validate_snapshot
-    markets=[]
+    markets=[];samples=[]
     for n,spec in enumerate(c.specs):
         sample=(reader or public_snapshot)(spec);market=sample[0]
-        markets.append(market)
+        markets.append(market);samples.append(sample)
         base=spec.symbol.removeprefix('io:') if spec.identity.deployment=='entropy-mainnet-io' else spec.symbol
         if ((market.symbol,market.market_id)!=(spec.symbol,spec.asset_id)
                 or market.base_asset!=base or market.quote_asset!='USD'
                 or market.quantity_unit!='base' or market.contract_type!='linear_perpetual'
                 or market.multiplier!=1 or not market.units_verified):raise Reject('public units/scope mismatch')
         label='primary' if n==0 else 'hedge';i=c.intent
+        if spec.stepwise:
+            import time
+            from .stepwise import quantities
+            plan=quantities(i['stepwise'],[market])
+            for q in {plan[0],plan[-1]}:
+                side=i['side'] if n==0 else ('sell' if i['side']=='buy' else 'buy')
+                depth=sample[1].walk(side,q,time.time(),3)
+                market.validate(q,depth['worst_price'])
+                from .stepwise import check_remaining_budget
+                check_remaining_budget(spec.authority(), q, depth['worst_price'])
+            continue
         order=Order('0x'+'00'*16,i['side'] if n==0 else ('sell' if i['side']=='buy' else 'buy'),
                     i['quantity'],i[label+'_price'],i[label+'_reference'],'LIMIT' if n==0 else 'MARKET')
         validate_snapshot(SimpleNamespace(market=market,authority=spec.authority()),sample,order)
+    if c.specs[0].stepwise:
+        import time
+        from .stepwise import quantities, price_step, check_remaining_budget
+        from .signer_session import read_stepwise_reservations
+        reservations = [read_stepwise_reservations(spec, allow_unbound_empty=True)
+                        if (Path(spec.journal)/'orders.sqlite3').exists() else [] for spec in c.specs]
+        if len(reservations[0]) != len(reservations[1]):
+            raise Reject('paired journal requires reconciliation before preflight')
+        if any(status in ('PENDING', 'UNKNOWN') for rows in reservations for _, _, status in rows):
+            raise Reject('unresolved reservation remains consumed')
+        plan = quantities(c.intent['stepwise'], markets)
+        index = len(reservations[0])
+        if index < len(plan):
+            quantity = plan[index]
+            quote = price_step(c.intent['stepwise'], c.intent['side'], quantity, *samples,
+                               deployment=c.specs[0].identity.deployment)
+            for n, (spec, sample, rows) in enumerate(zip(c.specs, samples, reservations)):
+                side = c.intent['side'] if n==0 else ('sell' if c.intent['side']=='buy' else 'buy')
+                depth = sample[1].walk(side, quantity, time.time(), 3)
+                price = quote['primary_price'] if n==0 and quote else depth['worst_price']
+                check_remaining_budget(spec.authority(), quantity, price, [r for _, r, _ in rows], depth_price=depth['worst_price'])
     if any(s.identity.deployment=='entropy-mainnet-io' for s in c.specs):
         from .adapters import Connection,Deployment
         from .entropy import validate_pair
@@ -238,6 +300,8 @@ def interactive(args, c, *, reader=None, session_factory=None, checkpoint=None):
     from .keystore import KeyStore
     from .signer_session import ACK
     from .live_worker import Worker
+    if args.live_action=='unlock' and any(spec.stepwise for spec in c.specs):
+        raise Reject('stepwise v2 execution requires browser service; CLI unlock is unsupported')
     if args.live_action=='unlock' and c.farming:
         raise Reject('farming execution requires browser service; CLI does not support cycles')
     if not sys.stdin.isatty() or not sys.stderr.isatty():raise Reject('local terminal required')
@@ -324,6 +388,9 @@ def main(args):
                     validate_public(c)
                     result['public_market_checked']=True
             else:
+                if args.live_action=='unlock' and any(spec.stepwise for spec in c.specs):
+                    print('Stepwise v2 execution requires the browser service; CLI unlock is unsupported.',file=sys.stderr)
+                    return 1
                 if not sys.stdin.isatty() or not sys.stderr.isatty():raise Reject('local terminal required')
                 return interactive(args,c)
         print(json.dumps(result,sort_keys=True));return 0

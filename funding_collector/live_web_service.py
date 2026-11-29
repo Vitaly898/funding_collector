@@ -164,7 +164,8 @@ class LiveService:
                 if not isinstance(leg,dict) or not isinstance(leg.get('identity'),dict):raise Reject('invalid_config')
                 fields=FIELDS | ({'fee_rate_cap'} if leg['identity'].get('deployment')=='extended-mainnet-starknet' else set())
                 if set(leg)!=fields or set(leg['identity'])!={'deployment','account','signer','api_key_index'}:raise Reject('invalid_config')
-            if not isinstance(config['intent'],dict) or set(config['intent'])!=INTENT:raise Reject('invalid_config')
+            expected_intent=INTENT if config['version']==1 else {'id','quantity','side','stepwise'}
+            if not isinstance(config['intent'],dict) or set(config['intent'])!=expected_intent:raise Reject('invalid_config')
             path=self._root/'config.pending'
             try:
                 fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -378,10 +379,16 @@ class LiveService:
             for s in sessions:await s.registration()
             self._fence(epoch)
             worker_type=Worker
+            worker_options={}
+            if self._config.specs[0].stepwise:
+                from .stepwise_worker import StepwiseWorker
+                from .supervised import public_snapshot
+                worker_type=StepwiseWorker
+                worker_options['snapshots']=lambda:tuple((self._reader or public_snapshot)(spec) for spec in self._config.specs)
             if self._config.farming:
                 from .farming import FarmingWorker
                 worker_type=FarmingWorker
-            with worker_type(self._root/'worker',*sessions) as worker:
+            with worker_type(self._root/'worker',*sessions,**worker_options) as worker:
                 if self._config.farming: worker.add_farming(self._config.intent,self._config.farming)
                 else: worker.add(self._config.intent)
                 worker.arm(ACK,lifetime=self._config.lifetime)

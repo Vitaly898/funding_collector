@@ -17,7 +17,7 @@ def offline_config(**overrides):
                   Identity('lighter-core-mainnet', '123', 'a'*64, 4)]
     values = dict(lifetime=30, poll_seconds=.01, farming=None,
                   intent={'id':'offline', 'side':'buy', 'quantity':'0.02'},
-                  specs=[SimpleNamespace(identity=identity, symbol='ETH') for identity in identities])
+                  specs=[SimpleNamespace(identity=identity, symbol='ETH', stepwise=None) for identity in identities])
     values.update(overrides)
     return SimpleNamespace(**values)
 

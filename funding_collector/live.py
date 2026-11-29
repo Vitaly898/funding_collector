@@ -159,10 +159,47 @@ class OrderLedger:
         if row and row[0]!=scope:
             self.close();raise Reject('journal account/deployment/signer mismatch')
         self.db.execute('INSERT OR IGNORE INTO scope VALUES (1,?,-1)',(scope,));self.db.commit()
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budget'").fetchone():
+            saved=self.db.execute('SELECT value FROM budget WHERE id=1').fetchone()
+            if saved:self.budget=json.loads(saved[0])
+
+    def bind_budget(self, budget, *, guard=None):
+        """Immutable workload grant. Every reserved outcome consumes budget forever.
+
+        Bind inside the signer process before exposing RPC; rearming cannot reset it.
+        Existing unbudgeted signer journals cannot be silently adopted.
+        """
+        if (not isinstance(budget,dict) or set(budget)!={'grant_id','total_quantity','total_notional','max_orders'}
+                or not isinstance(budget['grant_id'],str) or not 1<=len(budget['grant_id'])<=128
+                or type(budget['max_orders']) is not int or not 1<=budget['max_orders']<=100):
+            raise Reject('exact bounded aggregate budget required')
+        number(budget['total_quantity'],True);number(budget['total_notional'],True)
+        # SessionSpec grants use a canonical SHA-256 digest; old synthetic/helper
+        # grants remain compatible, but versioned authority always needs a guard.
+        if re.fullmatch(r'[0-9a-f]{64}', budget['grant_id']) and not callable(guard):
+            raise Reject('versioned grant requires an installed signer scope guard')
+        self.db.execute('CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
+        value=json.dumps(budget,sort_keys=True)
+        old=self.db.execute('SELECT value FROM budget WHERE id=1').fetchone()
+        if (old and old[0]!=value) or (not old and self.db.execute('SELECT 1 FROM orders').fetchone()):
+            raise Reject('aggregate grant changed or legacy signer journal; no reset/migration')
+        self.db.execute('INSERT OR IGNORE INTO budget VALUES (1,?)',(value,));self.db.commit()
+        self.budget=budget;self.guard=guard
 
     def reserve(self, order, nonce, *, monotonic=False):
         try:
             self.db.execute('BEGIN IMMEDIATE')
+            budget = getattr(self, 'budget', None)
+            if budget and re.fullmatch(r'[0-9a-f]{64}', budget['grant_id']) and not callable(getattr(self, 'guard', None)):
+                raise Reject('saved versioned grant requires identical guarded rebind')
+            if getattr(self,'guard',None):self.guard(order)
+            if budget:
+                rows=[json.loads(r[0]) for r in self.db.execute('SELECT request FROM orders')]
+                quantity=sum((number(r['quantity'],True) for r in rows),Decimal(0))+order.quantity
+                notional=sum((number(r['quantity'],True)*number(r['price'],True) for r in rows),Decimal(0))+order.quantity*order.price
+                if (len(rows)+1>budget['max_orders'] or quantity>number(budget['total_quantity'],True)
+                        or notional>number(budget['total_notional'],True)):
+                    raise Reject('durable aggregate quantity/notional/order budget exceeded')
             if self.db.execute('SELECT 1 FROM orders WHERE id=?',(order.client_id,)).fetchone():
                 raise Reject('client id already reserved; reconcile, never blind resubmit')
             if self.db.execute("SELECT 1 FROM orders WHERE status IN ('PENDING','UNKNOWN')").fetchone():

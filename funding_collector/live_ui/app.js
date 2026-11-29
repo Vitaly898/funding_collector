@@ -97,7 +97,7 @@ function validateConnection(data,leg=0){
 }
 function configErrorText(error){
  const side=error.leg===1?'Вторая биржа':'Первая биржа';
- const known={CONNECTION_ACCOUNT:side+': заполните корректный адрес или индекс аккаунта в «Подключениях».',CONNECTION_SIGNER:side+': сохраните торговый ключ в «Подключениях» — публичный ключ или отпечаток вычисляется автоматически.',CONNECTION_API_INDEX:side+': укажите номер API-ключа — целое число от 4 до 254 — в «Подключениях».',CONNECTION_DEPLOYMENT:'Выберите две поддерживаемые биржи.',STALE_QUOTE:'Расчёт цен устарел. Нажмите «Рассчитать цены» и повторите создание.',INVALID_PAIR:'Выберите инструменты обеих бирж и заново рассчитайте цены.',RATE_LIMITED:'Слишком часто. Подождите минуту.',UNSUPPORTED_FARMING:'Для выбранных бирж автоматические циклы недоступны.',INVALID_FARMING_BOUND:'Проверьте срок удержания, задержки и число автоматических циклов.',INVALID_FARMING_DELAY:'Минимальная задержка не должна превышать максимальную.',INVALID_FARMING_BUDGET:'Укажите положительные бюджеты оборота и комиссий.'};
+ const known={CONNECTION_ACCOUNT:side+': заполните корректный адрес или индекс аккаунта в «Подключениях».',CONNECTION_SIGNER:side+': сохраните торговый ключ в «Подключениях» — публичный ключ или отпечаток вычисляется автоматически.',CONNECTION_API_INDEX:side+': укажите номер API-ключа — целое число от 4 до 254 — в «Подключениях».',CONNECTION_DEPLOYMENT:'Выберите две поддерживаемые биржи.',STALE_QUOTE:'Расчёт цен устарел. Нажмите «Рассчитать цены» и повторите создание.',INVALID_STEPWISE:'Укажите общий объём, допустимый шаг (до 100 шагов) и все четыре допущения затрат от 0 до 100 bps, включая явный 0.',INVALID_PAIR:'Выберите инструменты обеих бирж и заново рассчитайте цены.',RATE_LIMITED:'Слишком часто. Подождите минуту.',UNSUPPORTED_FARMING:'Для выбранных бирж автоматические циклы недоступны.',INVALID_FARMING_BOUND:'Проверьте срок удержания, задержки и число автоматических циклов.',INVALID_FARMING_DELAY:'Минимальная задержка не должна превышать максимальную.',INVALID_FARMING_BUDGET:'Укажите положительные бюджеты оборота и комиссий.'};
  return known[error.message]||'Не удалось создать стратегию. Проверьте подключения, объём и лимиты. Если отказ повторяется, сообщите об ошибке; ключи и пароли не присылайте.';
 }
 function filterMarketRows(rows,query,selected=''){
@@ -121,10 +121,19 @@ function buildSimpleConfig(common,identities,quote,feeCaps=[]){
  if(!Array.isArray(quote.legs)||quote.legs.length!==2)throw Error('INVALID_PAIR');
  const legs=quote.legs.map((leg,n)=>({identity:identities[n],symbol:leg.symbol,asset_id:leg.asset_id,max_quantity:common.quantity,max_notional:common.max_notional,max_slippage_bps:common.max_slippage_bps}));
  legs.forEach((leg,n)=>{if(leg.identity.deployment==='extended-mainnet-starknet')leg.fee_rate_cap=feeCaps[n];});
+ if(common.stepwise_enabled==='on'){
+  const units=value=>{if(typeof value!=='string'||value.length>48||!/^(?:[0-9]+(?:\.[0-9]{1,18})?|\.[0-9]{1,18})$/.test(value))throw Error('INVALID_STEPWISE');const [a,b='']=value.split('.');return BigInt(a||'0')*10n**18n+BigInt(b.padEnd(18,'0'));};
+  const total=units(common.quantity),step=units(common.per_order_step);
+  if(step<=0n||step>total||(total+step-1n)/step>100n)throw Error('INVALID_STEPWISE');
+  const policy={mode:'DN_PRIVATE_STEPWISE_PAIR_COST_V2',total_target:common.quantity,per_order_step:common.per_order_step,max_steps:100};
+  for(const key of ['maker_fee_bps','taker_fee_bps','reserve_bps','min_entry_edge_bps']){const value=common[key];if(typeof value!=='string'||! /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/.test(value)||!Number.isFinite(Number(value))||Number(value)>100)throw Error('INVALID_STEPWISE');policy[key]=value;}
+  return {version:2,legs,intent:{id:common.id,quantity:common.quantity,side:common.side,stepwise:policy},lifetime:Number(common.lifetime),poll_seconds:Number(common.poll_seconds)};
+ }
  return {version:1,legs,intent:{id:common.id,quantity:common.quantity,side:common.side,primary_price:quote.legs[0].price,hedge_price:quote.legs[1].price,primary_reference:quote.legs[0].reference,hedge_reference:quote.legs[1].reference},lifetime:Number(common.lifetime),poll_seconds:Number(common.poll_seconds)};
 }
 function buildFarmingPolicy(data,deployments){
  if(data.farming_enabled!=='on')return undefined;
+ if(data.stepwise_enabled==='on')throw Error('UNSUPPORTED_FARMING');
  if(!deployments.every(v=>['hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet'].includes(v)))throw Error('UNSUPPORTED_FARMING');
  const p={};
  for(const [key,lo,hi] of [['hold_seconds',60,86400],['min_delay_seconds',1,86400],['max_delay_seconds',1,86400],['max_cycles',1,10]]){
@@ -134,10 +143,14 @@ function buildFarmingPolicy(data,deployments){
  for(const key of ['max_turnover','max_fees']){if(typeof data[key]!=='string'||! /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(data[key])||!Number.isFinite(Number(data[key]))||Number(data[key])<=0)throw Error('INVALID_FARMING_BUDGET');p[key]=data[key];}
  return p;
 }
-function statusText(value){return ({DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
+function statusText(value){return ({WAITING:'Ожидает свежую ликвидность и входное преимущество после затрат',DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
+function stepwiseSummary(s){
+ const policy=s.intent?.stepwise;if(!policy)return null;
+ return 'Последовательный вход · общий объём '+policy.total_target+' · объём шага '+policy.per_order_step+' · '+statusText(s.status)+' · фаза '+s.phase;
+}
 function strategyName(id){const name=String(id||'').replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');return !name||name==='dn'?'Ручная стратегия':name;}
 function eventText(value){return ({farming_created:'Созданы ограниченные автоматические циклы',opening_turnover_reserved:'Учтён лимит оборота открытия',both_legs_hedged_hold_started:'Обе ноги подтверждены; начался отсчёт удержания',write_ahead_close_primary:'Подготовлено reduce-only закрытие первой ноги',write_ahead_close_hedge:'Подготовлено reduce-only закрытие второй ноги',close_primary_ack_not_fill:'Ответ на закрытие первой ноги — это ещё не сделка',close_hedge_ack_not_fill:'Ответ на закрытие второй ноги — это ещё не сделка',close_primary_confirmed_trades:'Подтверждены сделки закрытия первой ноги',close_hedge_confirmed_trades:'Подтверждены сделки закрытия второй ноги',both_legs_confirmed_flat_done:'Обе ноги закрыты; циклы завершены',flat_random_delay_persisted:'Обе ноги закрыты; сохранена задержка перед следующим циклом',next_bounded_cycle:'Начат следующий ограниченный цикл',farming_requires_attention:'Циклы остановлены; нужна ручная сверка позиций и заявок',created:'Стратегия сохранена',reconciled_flat_baseline:'Проверены позиции и открытые заявки',reconciled_before_hedge:'Первый объём подтверждён; проверена вторая биржа',write_ahead_primary:'Подготовлена заявка на первой бирже',write_ahead_hedge:'Подготовлена встречная заявка на второй бирже',primary_ack_not_fill:'Первая биржа ответила на заявку — это ещё не сделка',hedge_ack_not_fill:'Вторая биржа ответила на заявку — это ещё не сделка',primary_confirmed_trades:'Подтверждены сделки на первой бирже',hedge_confirmed_trades:'Подтверждены сделки на второй бирже',unknown_primary:'Результат первой заявки неизвестен; повтор запрещён',unknown_hedge:'Результат второй заявки неизвестен; повтор запрещён',failure_requires_attention:'Исполнение остановлено: нужна ручная сверка',completed_confirmed_positions_remain_open:'Обе ноги исполнены; позиции остаются открытыми'})[value]||'Состояние обновлено';}
-if(typeof module!=='undefined'&&module.exports)module.exports={filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,statusText,eventText,strategyName};
+if(typeof module!=='undefined'&&module.exports)module.exports={filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,statusText,eventText,strategyName,stepwiseSummary};
 if(typeof document==='undefined')return;
 const $=id=>document.getElementById(id);
 const sensitive=()=>document.querySelectorAll('input[type=password]');
@@ -213,12 +226,13 @@ function invalidate(markets=false){
  if(markets){marketLoader.reset();marketRows=[[],[]];for(let n=0;n<2;n++){$('pair-select-'+n).replaceChildren(new Option('Выберите инструмент',''));$('pair-select-'+n).disabled=true;$('retry-markets-'+n).hidden=true;stream.select(n,'',null);}}
 }
 function farmingAvailability(){
- const supported=[$('primary-deployment').value,$('hedge-deployment').value].every(v=>['hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet'].includes(v));
+ const supported=!$('stepwise-enabled').checked&&[$('primary-deployment').value,$('hedge-deployment').value].every(v=>['hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet'].includes(v));
  const opt=$('farming-enabled');opt.disabled=!supported;if(!supported)opt.checked=false;
  $('farming-fields').disabled=!supported||!opt.checked;
  $('farming-capability').textContent=supported?'Опционально: открытие → удержание после хеджа → reduce-only закрытие → обе ноги без позиции → задержка → следующий цикл.':'Для этой пары автоматические циклы недоступны. Ручное открытие не меняется.';
 }
 $('farming-enabled').addEventListener('change',farmingAvailability);
+$('stepwise-enabled').addEventListener('change',()=>{const enabled=$('stepwise-enabled').checked;$('stepwise-fields').disabled=!enabled;$('stepwise-fields').hidden=!enabled;for(const name of ['offset_pct','protection_bps'])$('config').elements[name].closest('.field-help')?.classList.toggle('legacy-preview',enabled);farmingAvailability();invalidate();});
 const deploymentPair=()=>({primary:$('primary-deployment').value,hedge:$('hedge-deployment').value});
 const priceStates=[{status:'idle'},{status:'idle'}];
 function renderPrice(n,state){const el=$('price-preview-'+n);el.textContent=root.FundingPrices.compactPriceText(state);el.classList.toggle('price-error',state.status==='error'||(state.status==='ready'&&el.textContent.includes('—')));}
@@ -330,6 +344,7 @@ function render(row){
  if(!s){out.textContent='Нет сохранённой задачи. Здесь появятся подтверждённые сделки, комиссии и журнал.';return;}
  const title=document.createElement('h3');title.textContent=strategyName(s.intent?.id)+' · '+statusText(s.status);out.append(title);
  const p=document.createElement('p');p.textContent='Исполнено на первой: '+s.primary_filled+' · на второй: '+s.hedge_filled+' · Разница исполненных количеств (не оценка риска) '+s.residual_base+' · Комиссии '+Object.entries(s.fees_by_currency||{}).map(([k,v])=>v+' '+k).join(', ');out.append(p);
+ const stepwise=stepwiseSummary(s);if(stepwise){const info=document.createElement('p');info.id='stepwise-progress';info.textContent=stepwise;out.append(info);}
  if(s.farming){
   const f=s.farming,info=document.createElement('p');info.id='farming-progress';
   const phases={OPENING:'Открытие',HOLDING:'Удержание',CLOSING_PRIMARY:'Закрытие первой ноги',CLOSING_HEDGE:'Закрытие второй ноги',DELAY:'Пауза между циклами',DONE:'Обе ноги закрыты'};
@@ -389,7 +404,7 @@ $('quote').addEventListener('click',async()=>{
  try{const row=await client.mutate('quote',{...deploymentPair(),primary_symbol:$('pair-select-0').value,hedge_symbol:$('pair-select-1').value,side:common.side,offset_pct:common.offset_pct,protection_bps:common.protection_bps});
   if(generation!==marketGeneration||epoch!==uiEpoch)return;
   quoteData=row;$('save-config').disabled=false;
-  $('quote-status').textContent='Первая биржа · лимитная цена '+row.legs[0].price+' · Вторая биржа · защитная цена '+row.legs[1].price+' · Опорные цены '+row.legs.map(l=>l.reference).join(' / ')+' · '+new Date(row.observed_at*1000).toLocaleTimeString('ru-RU')+' · действительно '+row.max_age_seconds+' с. Минимальный объём: '+row.legs.map(l=>l.min_size).join(' / ')+'. Шаг объёма: '+row.legs.map(l=>l.size_step).join(' / ')+'.';
+  $('quote-status').textContent=($('stepwise-enabled').checked?'Предпросмотр, не фиксирует цены исполнения. Каждый шаг использует новые стаканы. ':'')+'Первая биржа · лимитная цена '+row.legs[0].price+' · Вторая биржа · защитная цена '+row.legs[1].price+' · Опорные цены '+row.legs.map(l=>l.reference).join(' / ')+' · '+new Date(row.observed_at*1000).toLocaleTimeString('ru-RU')+' · действительно '+row.max_age_seconds+' с. Минимальный объём: '+row.legs.map(l=>l.min_size).join(' / ')+'. Шаг объёма: '+row.legs.map(l=>l.size_step).join(' / ')+'.';
  }catch(error){if(generation===marketGeneration&&epoch===uiEpoch)$('quote-status').textContent='Свежие цены недоступны или пара не поддерживается. Исполнение не подготовлено.';}
  finally{$('quote').disabled=false;}
 });

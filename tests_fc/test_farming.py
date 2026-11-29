@@ -170,7 +170,8 @@ def test_supervised_cli_does_not_silently_ignore_farming_policy(tmp_path,monkeyp
     monkeypatch.setattr(sys.stderr,'isatty',lambda:True)
     monkeypatch.setattr('funding_collector.supervised.open_sessions',lambda *a,**k:pytest.fail('CLI must refuse before opening signers'))
     with pytest.raises(Reject,match='browser'):
-        interactive(SimpleNamespace(live_action='unlock',root=tmp_path),SimpleNamespace(farming=policy()))
+        interactive(SimpleNamespace(live_action='unlock',root=tmp_path),
+                    SimpleNamespace(farming=policy(),specs=[SimpleNamespace(stepwise=None)]))
 
 
 def test_close_quote_is_fresh_narrow_typed_and_scoped():
