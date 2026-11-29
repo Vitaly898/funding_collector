@@ -4,12 +4,27 @@ from playwright.sync_api import expect
 from tests_fc import modal_columns_browser as harness
 
 
+def check_help_trigger(button, control):
+    icon, field = button.bounding_box(), control.bounding_box()
+    assert icon and field and icon['y']+icon['height']+2 <= field['y'], ('question mark overlaps input',icon,field)
+    assert icon['width'] <= 20 and icon['height'] <= 20, icon
+    assert button.evaluate('(el)=>getComputedStyle(el).borderTopWidth==="0px" && getComputedStyle(el).backgroundColor==="rgba(0, 0, 0, 0)"')
+
+
 def tooltips(page, out):
     requests = []
     page.on('request', lambda r: requests.append((r.method, r.url.split('?')[0])))
     page.evaluate("document.addEventListener('submit',()=>window.helpSubmits=(window.helpSubmits||0)+1,true)")
     page.locator('#new-strategy').click()
     expect(page.locator('#pair-select-0')).to_be_enabled()
+    for n,side in ((0,'первой'),(1,'второй')):
+        search=page.locator(f'#market-search-button-{n}')
+        expect(search).to_have_accessible_name(f'Найти пару на {side} бирже')
+        assert not search.inner_text().strip(), 'search button still has visible text'
+        expect(search.locator('svg')).to_have_attribute('aria-hidden','true')
+        box=search.bounding_box()
+        assert box and 32<=box['width']<=44 and 32<=box['height']<=48, box
+        search.click()
     control = page.locator('#config [name=quantity]')
     help_button = page.locator('#config .field-help').filter(has=page.locator('[name=quantity]')).locator('.help-button')
     expect(help_button).to_have_count(1)
@@ -40,6 +55,7 @@ def tooltips(page, out):
     for width, height in ((1440,1100),(1100,700),(390,844)):
         page.set_viewport_size({'width':width,'height':height})
         help_button.scroll_into_view_if_needed()
+        check_help_trigger(help_button,control)
         page.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
         if width == 390:
             point=help_button.bounding_box(); session=page.context.new_cdp_session(page)
@@ -51,6 +67,7 @@ def tooltips(page, out):
         box = tip.bounding_box()
         assert box and box['x'] >= 0 and box['y'] >= 0 and box['x']+box['width'] <= width and box['y']+box['height'] <= height, box
         page.screenshot(path=str(out/f'modal-help-{width}.png'))
+
         # Internal dialog scroll must not leave a detached tooltip floating.
         page.locator('#strategy-modal').evaluate('(e)=>e.scrollTop=e.scrollHeight')
         expect(tip).to_be_hidden()
@@ -80,6 +97,7 @@ def tooltips(page, out):
     for width,height in ((1440,1100),(390,844)):
         page.set_viewport_size({'width':width,'height':height})
         slot=page.locator('#leg-0 .help-button'); slot.scroll_into_view_if_needed()
+        check_help_trigger(slot,page.locator('#leg-0 [name=api_key_index]'))
         page.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))')
         slot.click()
         tooltip=page.locator('#'+slot.get_attribute('aria-describedby'))
@@ -88,6 +106,7 @@ def tooltips(page, out):
         assert b['x']>=0 and b['x']+b['width']<=width and b['y']>=0 and b['y']+b['height']<=height, b
         assert not any(page.locator('input[type=password]').evaluate_all('(els)=>els.map(e=>e.value)'))
         page.screenshot(path=str(out/f'connections-help-{width}.png'))
+
         page.keyboard.press('Escape')
     page.locator('#tab-diagnostics').click()
     page.get_by_text('Технические ограничения', exact=True).click()
