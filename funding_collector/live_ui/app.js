@@ -149,6 +149,53 @@ const client=createClient({onAuth:gate});
 const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet']];
 const fields=[['account','Адрес аккаунта'],['api_key_index','API key index · зарегистрированный слот Lighter']];
 function connectionInfo(n){$('connection-info-'+n).textContent=$('leg-'+n).querySelector('[name=signer]').value||'Подключение ещё не сохранено.';}
+// Help lives outside labels; popovers enter the top layer above scrolling dialogs.
+let helpSerial=0,activeHelp=null,helpPinned=false;
+function closeHelp(){
+ if(activeHelp){activeHelp.tip.hidePopover();activeHelp.button.setAttribute('aria-expanded','false');}
+ activeHelp=null;helpPinned=false;
+}
+function addHelp(host,text,control=null){
+ const button=document.createElement('button'),tip=document.createElement('div');
+ button.type='button';button.className='help-button';button.textContent='?';button.dataset.help=text;
+ button.setAttribute('aria-label','Подсказка: '+(control?.labels?.[0]?.firstChild?.textContent?.trim()||host.dataset.helpCopy||'пояснение'));
+ tip.id='field-help-'+(++helpSerial);tip.className='help-tooltip';tip.setAttribute('role','tooltip');tip.setAttribute('popover','manual');tip.textContent=text;
+ button.setAttribute('aria-describedby',tip.id);button.setAttribute('aria-expanded','false');
+ if(control)control.setAttribute('aria-describedby',[control.getAttribute('aria-describedby'),tip.id].filter(Boolean).join(' '));
+ host.append(button,tip);
+ let leaveTimer;
+ function show(){
+  clearTimeout(leaveTimer);
+  if(activeHelp?.button!==button)closeHelp();
+  tip.textContent=button.dataset.help;tip.showPopover();activeHelp={button,tip};button.setAttribute('aria-expanded','true');
+  const anchor=button.getBoundingClientRect(),box=tip.getBoundingClientRect(),gap=8;
+  activeHelp.anchor=anchor;
+  tip.style.left=Math.max(gap,Math.min(anchor.right-box.width,innerWidth-box.width-gap))+'px';
+  tip.style.top=Math.max(gap,Math.min(anchor.bottom+gap,innerHeight-box.height-gap))+'px';
+ }
+ button.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch')show();});
+ function leave(){leaveTimer=setTimeout(()=>{if(activeHelp?.button===button&&!helpPinned&&document.activeElement!==button)closeHelp();},150);}
+ button.addEventListener('pointerleave',leave);
+ tip.addEventListener('pointerenter',()=>clearTimeout(leaveTimer));
+ tip.addEventListener('pointerleave',leave);
+ button.addEventListener('focus',show);
+ button.addEventListener('blur',()=>{if(activeHelp?.button===button)closeHelp();});
+ button.addEventListener('click',()=>{if(activeHelp?.button===button&&helpPinned)closeHelp();else{show();helpPinned=true;}});
+ return button;
+}
+function fieldHelp(label,text){
+ const host=document.createElement('div');host.className='field-help';label.before(host);host.append(label);
+ return addHelp(host,text,label.querySelector('input,select'));
+}
+ document.addEventListener('keydown',event=>{if(event.key==='Escape'&&activeHelp){event.preventDefault();event.stopImmediatePropagation();closeHelp();}},true);
+ document.addEventListener('pointerdown',event=>{if(activeHelp&&!activeHelp.button.contains(event.target)&&!activeHelp.tip.contains(event.target))closeHelp();},true);
+ document.addEventListener('scroll',()=>{if(activeHelp){const rect=activeHelp.button.getBoundingClientRect();if(rect.x!==activeHelp.anchor.x||rect.y!==activeHelp.anchor.y)closeHelp();}},true);
+ window.addEventListener('resize',closeHelp);
+ document.addEventListener('change',closeHelp);
+ $('strategy-modal').addEventListener('close',closeHelp);
+ document.querySelectorAll('[data-field-help]').forEach(hint=>{const label=hint.parentElement,text=hint.textContent;hint.remove();fieldHelp(label,text);});
+ document.querySelectorAll('[data-help-copy]').forEach(hint=>{const text=hint.textContent;hint.textContent=hint.dataset.helpCopy+' ';addHelp(hint,text);});
+ document.querySelectorAll('[data-help-for]').forEach(hint=>{fieldHelp($(hint.dataset.helpFor).parentElement,hint.textContent);hint.remove();});
 function input(label,name,{password=false,required=true,value=''}={}){
  const wrap=document.createElement('label');wrap.textContent=label;
  const el=document.createElement('input');el.name=name;el.type=password?'password':'text';el.required=required;el.value=value;
@@ -203,7 +250,7 @@ for(let n=0;n<2;n++){
  fields.forEach(([name,label])=>{const wrap=input(label,name,{required:name!=='api_key_index'});wrap.querySelector('input').setAttribute('form','setup-'+n);box.append(wrap);});
  const signer=document.createElement('input');signer.name='signer';signer.type='hidden';box.append(signer);
  box.addEventListener('input',()=>{editConnection(n);});
- const hint=document.createElement('small');hint.textContent='API key index — зарегистрированный слот ключа в аккаунте Lighter, не произвольное число. Укажите слот, к которому относится приватный API-ключ.';box.append(hint);
+ const hint=fieldHelp(box.querySelector('[name=api_key_index]').parentElement,'API key index — зарегистрированный слот ключа в аккаунте Lighter, не произвольное число. Укажите слот, к которому относится приватный API-ключ.');
  const setup=$('setup-'+n);box.append(setup);
  const advanced=document.createElement('details');advanced.id='connection-advanced-'+n;
  const advancedTitle=document.createElement('summary');advancedTitle.textContent='Дополнительные настройки Extended';advanced.append(advancedTitle,input('Лимит комиссии Extended · доля, например 0.0005','fee_rate_cap',{required:false}));box.append(advanced);
@@ -221,7 +268,7 @@ for(let n=0;n<2;n++){
   const account=box.querySelector('[name=account]');account.parentElement.firstChild.textContent=lighter?'Account Index · числовой индекс аккаунта Lighter':extended?'Номер аккаунта Extended':'Адрес аккаунта';account.inputMode=lighter||extended?'numeric':'text';
   setup.querySelector('[name=secret]').parentElement.firstChild.textContent=lighter?'Приватный API-ключ Lighter':'Выделенный торговый ключ · не ключ основного кошелька';
   hint.hidden=!lighter;advanced.hidden=!extended;connectionInfo(n);
-  for(const [name,visible] of [['api_key_index',select.value.startsWith('lighter-')],['fee_rate_cap',extended]]){const el=box.querySelector('[name='+name+']');el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
+  for(const [name,visible] of [['api_key_index',select.value.startsWith('lighter-')],['fee_rate_cap',extended]]){const el=box.querySelector('[name='+name+']');(el.closest('.field-help')||el.parentElement).hidden=!visible;el.disabled=!visible;el.required=visible;}
   for(const name of ['api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=name==='secret'?!extended:extended;el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
   if(!hydratingConnections)clearSecrets();
  }
