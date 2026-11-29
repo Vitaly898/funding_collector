@@ -62,9 +62,13 @@ def main():
                 page.set_viewport_size({'width':1440,'height':1100})
                 page.locator('#close-strategy').click();page.locator('#tab-connections').click()
                 for n,leg in enumerate(config()['legs']):
-                    for name in ['account','signer','api_key_index']:
+                    for name in ['account','api_key_index']:
                         v=leg['identity'][name]
                         if v is not None:page.locator('#leg-'+str(n)+' [name='+name+']').fill(str(v))
+                    form=page.locator('#setup-'+str(n));form.locator('[name=secret]').fill(KEYS[n]);form.locator('[name=passphrase]').fill(PASSWORD)
+                    with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
+                    assert response.value.status==200
+                    expect(page.locator('#leg-'+str(n)+' [name=signer]')).to_have_value(leg['identity']['signer'])
                 page.locator('#tab-trade').click();page.locator('#new-strategy').click()
                 expect(page.locator('#pair-select-0 option[value=ETH]')).to_have_count(1);expect(page.locator('#pair-select-1 option[value=ETH]')).to_have_count(1)
                 for n in range(2):page.locator('#pair-select-'+str(n)).select_option('ETH')
@@ -76,11 +80,6 @@ def main():
                 assert payload['farming']==dict(hold_seconds=60,min_delay_seconds=5,max_delay_seconds=5,max_cycles=2,max_turnover='25000',max_fees='1')
                 assert payload['legs'][0]['asset_id']==17 and payload['legs'][1]['asset_id']==89
                 checks.append('real configure HTTP payload includes exact bounded farming policy and metadata IDs')
-                page.locator('#tab-connections').click()
-                for n,key in enumerate(KEYS):
-                    form=page.locator('#setup-'+str(n));form.locator('[name=secret]').fill(key);form.locator('[name=passphrase]').fill(PASSWORD)
-                    with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
-                    assert response.value.status==200
                 assert all((root/f'vault-{n}'/'key.json').exists() for n in range(2))
                 checks.append('actual encrypted KeyStore with synthetic keys')
                 page.locator('#tab-trade').click();page.locator('#strategy-list button').click()

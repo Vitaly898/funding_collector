@@ -9,11 +9,26 @@
 <section id="strategies"><div class="actions"><h1>Стратегии</h1><button id="prepare-connections" type="button" class="secondary">1. Подготовить аккаунты</button><button id="new-strategy" type="button">2. Собрать стратегию</button></div><p class="muted">Сначала сохраните аккаунты и зашифруйте ключи в «Подключениях», затем создайте стратегию. Проверка аккаунтов и запуск — отдельные действия. Одна сохранённая стратегия; просмотр «Лайв» не отправляет ордера.</p><div id="strategy-list">Стратегий пока нет.</div></section>
 <dialog id="strategy-modal" aria-labelledby="strategy-title"><button id="close-strategy" class="secondary" type="button" aria-label="Закрыть форму">Закрыть</button>
 <section id="configuration" class="strategy"><h1 id="strategy-title">Новая стратегия</h1><p class="muted">Одна пара. Сначала весь объём одной лимитной заявки на первой бирже, затем одна встречная заявка на второй.</p>
-<form id="config"><div class="pair fields">
-<div><label for="pair-select-0">Пара на первой бирже</label><div class="market-search"><input type="search" id="market-search-0" aria-label="Поиск пары на первой бирже" placeholder="Тикер или название" autocomplete="off"><button type="button" id="market-search-button-0" class="secondary">Найти</button></div><small id="market-search-status-0" role="status"></small><select id="pair-select-0" required aria-label="Пара на первой бирже"><option value="">Выберите инструмент</option></select><small id="market-state-0" role="status"></small><button id="retry-markets-0" type="button" class="secondary" hidden>Повторить загрузку</button><small id="instrument-0">Инструмент не выбран.</small></div>
+<form id="config"><div class="pair strategy-venues">
+<div class="strategy-venue" role="group" aria-label="Первая биржа">
 <label>Первая биржа<select id="primary-deployment" aria-label="Первая биржа"></select></label>
+<div><label for="pair-select-0">Пара на первой бирже</label><div class="market-search"><input type="search" id="market-search-0" aria-label="Поиск пары на первой бирже" placeholder="Тикер или название" autocomplete="off"><button type="button" id="market-search-button-0" class="secondary">Найти</button></div></div>
+<small id="market-search-status-0" role="status"></small>
+<select id="pair-select-0" required aria-label="Пара на первой бирже"><option value="">Выберите инструмент</option></select>
+<small id="market-state-0" role="status"></small>
+<button id="retry-markets-0" type="button" class="secondary" hidden>Повторить загрузку</button>
+<small id="instrument-0">Инструмент не выбран.</small>
+</div>
+<div class="strategy-venue" role="group" aria-label="Вторая биржа">
 <label>Вторая биржа<select id="hedge-deployment" aria-label="Вторая биржа"></select></label>
-<div><label for="pair-select-1">Пара на второй бирже</label><div class="market-search"><input type="search" id="market-search-1" aria-label="Поиск пары на второй бирже" placeholder="Тикер или название" autocomplete="off"><button type="button" id="market-search-button-1" class="secondary">Найти</button></div><small id="market-search-status-1" role="status"></small><select id="pair-select-1" required aria-label="Пара на второй бирже"><option value="">Выберите инструмент</option></select><small id="market-state-1" role="status"></small><button id="retry-markets-1" type="button" class="secondary" hidden>Повторить загрузку</button><small id="instrument-1">Инструмент не выбран.</small></div>
+<div><label for="pair-select-1">Пара на второй бирже</label><div class="market-search"><input type="search" id="market-search-1" aria-label="Поиск пары на второй бирже" placeholder="Тикер или название" autocomplete="off"><button type="button" id="market-search-button-1" class="secondary">Найти</button></div></div>
+<small id="market-search-status-1" role="status"></small>
+<select id="pair-select-1" required aria-label="Пара на второй бирже"><option value="">Выберите инструмент</option></select>
+<small id="market-state-1" role="status"></small>
+<button id="retry-markets-1" type="button" class="secondary" hidden>Повторить загрузку</button>
+<small id="instrument-1">Инструмент не выбран.</small>
+</div>
+</div><div class="pair fields">
 <label>Направление первой ноги<select name="side"><option value="buy">Покупка (лонг)</option><option value="sell">Продажа (шорт)</option></select></label>
 <label>Объём<input name="quantity" required inputmode="decimal" placeholder="0.1"><small>Количество единиц выбранного контракта, не сумма в долларах. Одна заявка на весь объём; частичные исполнения накапливаются.</small></label>
 <label>Отступ цены (%)<input name="offset_pct" value="0.05" required inputmode="decimal"><small>От средней рыночной цены: покупка ниже, продажа выше. Применяется один раз.</small></label>

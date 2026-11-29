@@ -81,18 +81,18 @@ function validateConnection(data,leg=0){
  const native=['hyperliquid-mainnet-native','entropy-mainnet-io','aster-mainnet'].includes(deployment);
  if(!lighter&&!extended&&!native)fail('CONNECTION_DEPLOYMENT','account');
  if(typeof account!=='string'||!(native?/^0x[0-9a-fA-F]{40}$/:/^(0|[1-9][0-9]*)$/).test(account))fail('CONNECTION_ACCOUNT','account');
- const signerPattern=lighter?/^[0-9a-f]{64}$/:extended?/^0x[1-9a-f][0-9a-f]{0,63}$/:/^0x[0-9a-fA-F]{40}$/;
- if(typeof signer!=='string'||!signerPattern.test(signer)||native&&account.toLowerCase()===signer.toLowerCase())fail('CONNECTION_SIGNER','signer');
  let api_key_index=null;
  if(lighter){
   try{api_key_index=safeInteger(data.api_key_index);}catch(_){fail('CONNECTION_API_INDEX','api_key_index');}
   if(api_key_index<4||api_key_index>254)fail('CONNECTION_API_INDEX','api_key_index');
  }
+ const signerPattern=lighter?/^[0-9a-f]{64}$/:extended?/^0x[1-9a-f][0-9a-f]{0,63}$/:/^0x[0-9a-fA-F]{40}$/;
+ if(typeof signer!=='string'||!signerPattern.test(signer)||native&&account.toLowerCase()===signer.toLowerCase())fail('CONNECTION_SIGNER','signer');
  return {deployment,account,signer,api_key_index};
 }
 function configErrorText(error){
  const side=error.leg===1?'Вторая биржа':'Первая биржа';
- const known={CONNECTION_ACCOUNT:side+': заполните корректный адрес или индекс аккаунта в «Подключениях».',CONNECTION_SIGNER:side+': проверьте публичный ключ или отпечаток в «Подключениях». Для Lighter нужен SHA-256 отпечаток API-ключа, не адрес кошелька.',CONNECTION_API_INDEX:side+': укажите номер API-ключа — целое число от 4 до 254 — в «Подключениях».',CONNECTION_DEPLOYMENT:'Выберите две поддерживаемые биржи.',STALE_QUOTE:'Расчёт цен устарел. Нажмите «Рассчитать цены» и повторите создание.',INVALID_PAIR:'Выберите инструменты обеих бирж и заново рассчитайте цены.',RATE_LIMITED:'Слишком часто. Подождите минуту.',UNSUPPORTED_FARMING:'Для выбранных бирж автоматические циклы недоступны.',INVALID_FARMING_BOUND:'Проверьте срок удержания, задержки и число автоматических циклов.',INVALID_FARMING_DELAY:'Минимальная задержка не должна превышать максимальную.',INVALID_FARMING_BUDGET:'Укажите положительные бюджеты оборота и комиссий.'};
+ const known={CONNECTION_ACCOUNT:side+': заполните корректный адрес или индекс аккаунта в «Подключениях».',CONNECTION_SIGNER:side+': сохраните торговый ключ в «Подключениях» — публичный ключ или отпечаток вычисляется автоматически.',CONNECTION_API_INDEX:side+': укажите номер API-ключа — целое число от 4 до 254 — в «Подключениях».',CONNECTION_DEPLOYMENT:'Выберите две поддерживаемые биржи.',STALE_QUOTE:'Расчёт цен устарел. Нажмите «Рассчитать цены» и повторите создание.',INVALID_PAIR:'Выберите инструменты обеих бирж и заново рассчитайте цены.',RATE_LIMITED:'Слишком часто. Подождите минуту.',UNSUPPORTED_FARMING:'Для выбранных бирж автоматические циклы недоступны.',INVALID_FARMING_BOUND:'Проверьте срок удержания, задержки и число автоматических циклов.',INVALID_FARMING_DELAY:'Минимальная задержка не должна превышать максимальную.',INVALID_FARMING_BUDGET:'Укажите положительные бюджеты оборота и комиссий.'};
  return known[error.message]||'Не удалось создать стратегию. Проверьте подключения, объём и лимиты. Если отказ повторяется, сообщите об ошибке; ключи и пароли не присылайте.';
 }
 function filterMarketRows(rows,query,selected=''){
@@ -143,11 +143,12 @@ function editConnection(n){connectionEdited[n]=true;connectionVersion[n]++;}
 function gate(auth){
  uiEpoch++;clearSecrets();$('login-panel').hidden=auth;$('workspace').hidden=!auth;$('logout').hidden=!auth;
  clearTimeout(timer);
- if(!auth){connectionsHydrated=false;connectionEdited=[false,false];connectionTarget=null;$('config-message').textContent='';$('config-connections').hidden=true;for(let n=0;n<2;n++)for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value='';$('strategy-modal').close();$('strategy-list').replaceChildren();cardsSignature='';$('strategy-detail').hidden=true;$('strategies').hidden=false;invalidate(true);$('ledger').replaceChildren();$('raw-state').textContent='';$('accounts').replaceChildren();$('summary').textContent='Исполнение заблокировано';$('message').textContent='';}
+ if(!auth){connectionsHydrated=false;connectionEdited=[false,false];connectionTarget=null;$('config-message').textContent='';$('config-connections').hidden=true;for(let n=0;n<2;n++)for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value='';for(let n=0;n<2;n++)connectionInfo(n);$('strategy-modal').close();$('strategy-list').replaceChildren();cardsSignature='';$('strategy-detail').hidden=true;$('strategies').hidden=false;invalidate(true);$('ledger').replaceChildren();$('raw-state').textContent='';$('accounts').replaceChildren();$('summary').textContent='Исполнение заблокировано';$('message').textContent='';}
 }
 const client=createClient({onAuth:gate});
 const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet']];
-const fields=[['account','Адрес аккаунта'],['signer','Публичный ключ торгового подписанта'],['api_key_index','Номер API-ключа · только Lighter']];
+const fields=[['account','Адрес аккаунта'],['api_key_index','API key index · зарегистрированный слот Lighter']];
+function connectionInfo(n){$('connection-info-'+n).textContent=$('leg-'+n).querySelector('[name=signer]').value||'Подключение ещё не сохранено.';}
 function input(label,name,{password=false,required=true,value=''}={}){
  const wrap=document.createElement('label');wrap.textContent=label;
  const el=document.createElement('input');el.name=name;el.type=password?'password':'text';el.required=required;el.value=value;
@@ -199,12 +200,16 @@ for(let n=0;n<2;n++){
  const connectionLabel=document.createElement('label');connectionLabel.textContent='Биржа';connectionLabel.append(connectionSelect);box.append(connectionLabel);
  connectionSelect.addEventListener('change',()=>{select.value=connectionSelect.value;select.dispatchEvent(new Event('change'));});
  const title=document.createElement('p');title.className='connection-venue';box.append(title);
- fields.forEach(([name,label])=>box.append(input(label,name,{required:name!=='api_key_index'})));
+ fields.forEach(([name,label])=>{const wrap=input(label,name,{required:name!=='api_key_index'});wrap.querySelector('input').setAttribute('form','setup-'+n);box.append(wrap);});
+ const signer=document.createElement('input');signer.name='signer';signer.type='hidden';box.append(signer);
  box.addEventListener('input',()=>{editConnection(n);});
- const hint=document.createElement('small');hint.textContent='Публичный ключ / отпечаток вычисляется при сохранении торгового ключа. Для Lighter не нужно считать SHA-256 вручную.';box.append(hint);
- box.append(input('Лимит комиссии Extended · доля, например 0.0005','fee_rate_cap',{required:false}));
- const setup=$('setup-'+n);
- setup.addEventListener('input',()=>{editConnection(n);});
+ const hint=document.createElement('small');hint.textContent='API key index — зарегистрированный слот ключа в аккаунте Lighter, не произвольное число. Укажите слот, к которому относится приватный API-ключ.';box.append(hint);
+ const setup=$('setup-'+n);box.append(setup);
+ const advanced=document.createElement('details');advanced.id='connection-advanced-'+n;
+ const advancedTitle=document.createElement('summary');advancedTitle.textContent='Дополнительные настройки Extended';advanced.append(advancedTitle,input('Лимит комиссии Extended · доля, например 0.0005','fee_rate_cap',{required:false}));box.append(advanced);
+ const technical=document.createElement('details');technical.id='connection-details-'+n;
+ const technicalTitle=document.createElement('summary');technicalTitle.textContent='Сохранённая техническая информация';
+ const info=document.createElement('p');info.id='connection-info-'+n;technical.append(technicalTitle,info);box.append(technical);connectionInfo(n);
  setup.append(input('Выделенный торговый ключ · не ключ основного кошелька','secret',{password:true}));
  for(const [name,label,password] of [['api_key','API-ключ Extended',true],['stark_private_key','Закрытый Stark-ключ Extended',true],['stark_public_key','Публичный Stark-ключ Extended',false],['vault','Номер vault Extended · точное целое',false]])setup.append(input(label,name,{password}));
  setup.append(input('Новый пароль шифрования ключа · минимум 16 символов','passphrase',{password:true}));
@@ -212,7 +217,10 @@ for(let n=0;n<2;n++){
  function conditional(){
   connectionSelect.value=select.value;
   title.textContent=select.selectedOptions[0].textContent;
-  const extended=select.value==='extended-mainnet-starknet';
+  const extended=select.value==='extended-mainnet-starknet',lighter=select.value.startsWith('lighter-');
+  const account=box.querySelector('[name=account]');account.parentElement.firstChild.textContent=lighter?'Account Index · числовой индекс аккаунта Lighter':extended?'Номер аккаунта Extended':'Адрес аккаунта';account.inputMode=lighter||extended?'numeric':'text';
+  setup.querySelector('[name=secret]').parentElement.firstChild.textContent=lighter?'Приватный API-ключ Lighter':'Выделенный торговый ключ · не ключ основного кошелька';
+  hint.hidden=!lighter;advanced.hidden=!extended;connectionInfo(n);
   for(const [name,visible] of [['api_key_index',select.value.startsWith('lighter-')],['fee_rate_cap',extended]]){const el=box.querySelector('[name='+name+']');el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
   for(const name of ['api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=name==='secret'?!extended:extended;el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
   if(!hydratingConnections)clearSecrets();
@@ -230,7 +238,7 @@ function textTable(headers,rows){
 let cardsSignature='';
 function showDetail(){$('strategy-modal').close();$('strategies').hidden=true;$('strategy-detail').hidden=false;clearSecrets();}
 $('new-strategy').addEventListener('click',()=>{$('config-message').textContent='';$('config-connections').hidden=true;connectionTarget=null;$('strategy-modal').showModal();loadLeg(0);loadLeg(1);});
-$('config-connections').addEventListener('click',()=>{$('strategy-modal').close();openTab('connections');const target=connectionTarget?$('leg-'+connectionTarget.leg).querySelector('[name='+connectionTarget.field+']'):$('connection-deployment-0');target.focus();target.scrollIntoView({block:'center'});});
+$('config-connections').addEventListener('click',()=>{$('strategy-modal').close();openTab('connections');const target=connectionTarget?(connectionTarget.field==='signer'?$('setup-'+connectionTarget.leg).querySelector('button'):$('leg-'+connectionTarget.leg).querySelector('[name='+connectionTarget.field+']')):$('connection-deployment-0');target.focus();target.scrollIntoView({block:'center'});});
 $('prepare-connections').addEventListener('click',()=>openTab('connections'));
 $('close-strategy').addEventListener('click',()=>{$('strategy-modal').close();});
 $('back-strategies').addEventListener('click',()=>{$('strategies').hidden=false;$('strategy-detail').hidden=true;clearSecrets();});
@@ -252,7 +260,7 @@ function renderStrategies(row){
 function render(row){
  if(!connectionsHydrated&&row.connections){
   hydratingConnections=true;
-  try{row.connections.forEach((identity,n)=>{if(!identity||connectionEdited[n])return;const select=$(n?'hedge-deployment':'primary-deployment');if(select.value!==identity.deployment){select.value=identity.deployment;select.dispatchEvent(new Event('change'));}for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value=identity[field]??'';});}
+  try{row.connections.forEach((identity,n)=>{if(!identity||connectionEdited[n])return;const select=$(n?'hedge-deployment':'primary-deployment');if(select.value!==identity.deployment){select.value=identity.deployment;select.dispatchEvent(new Event('change'));}for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value=identity[field]??'';connectionInfo(n);});}
   finally{hydratingConnections=false;}
   connectionsHydrated=true;
  }

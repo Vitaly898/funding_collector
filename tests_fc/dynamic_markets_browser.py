@@ -33,7 +33,13 @@ def main():
                 for n,leg in enumerate(config()['legs']):
                     for field in ('account','signer','api_key_index'):
                         value=leg['identity'][field]
-                        if value is not None:page.locator(f'#leg-{n} [name={field}]').fill(str(value))
+                        if value is not None:
+                            control=page.locator(f'#leg-{n} [name={field}]')
+                            if field=='signer':
+                                # Public-identity fixture only: this catalog/configure suite
+                                # deliberately does not encrypt credentials or test onboarding.
+                                control.evaluate('(el,value)=>el.value=value',str(value))
+                            else:control.fill(str(value))
                 page.locator('#tab-trade').click();page.locator('#new-strategy').click()
                 expect(page.locator('#pair-select-0 option[value=XRP]')).to_have_count(1)
                 expect(page.locator('#pair-select-1 option[value=DOGE]')).to_be_enabled()

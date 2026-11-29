@@ -41,7 +41,7 @@ def main():
     checks.append('missing connection: actionable modal error, zero configure requests, focus link')
     # API index error is handled before the request and refers to the right field.
     for n in (0,1):
-     page.locator(f'#leg-{n} [name=account]').fill(str(123+n));page.locator(f'#leg-{n} [name=signer]').fill(('a' if n==0 else 'b')*64)
+     page.locator(f'#leg-{n} [name=account]').fill(str(123+n))
     page.locator('#tab-trade').click();page.locator('#new-strategy').click()
     for n in (0,1):
      expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option('DOGE')

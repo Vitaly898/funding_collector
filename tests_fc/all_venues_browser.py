@@ -57,8 +57,20 @@ def main():
      page.locator('#close-strategy').click();page.locator('#tab-connections').click()
      for n,dep in enumerate(pair):
       ident=identity() if dep==EXT else _binding(dep,'0x'+'11'*20,None,KEYS[dep])
-      for field in ('account','signer'):page.locator(f'#leg-{n} [name={field}]').fill(getattr(ident,field))
-      if dep==EXT:page.locator(f'#leg-{n} [name=fee_rate_cap]').fill('0.0005')
+      page.locator(f'#leg-{n} [name=account]').fill(ident.account)
+      if dep==EXT:
+       page.locator(f'#connection-advanced-{n} summary').click()
+       page.locator(f'#leg-{n} [name=fee_rate_cap]').fill('0.0005')
+      # Actual accounts-first UI derives the hidden public identity from custody.
+      form=page.locator(f'#setup-{n}')
+      if dep==EXT:
+       b=bundle()
+       for name in ('api_key','stark_private_key','stark_public_key','vault'):form.locator('[name='+name+']').fill(str(getattr(b,name)))
+      else:form.locator('[name=secret]').fill(KEYS[dep])
+      form.locator('[name=passphrase]').fill(PASSWORD)
+      with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
+      assert response.value.status==200
+      expect(page.locator(f'#leg-{n} [name=signer]')).to_have_value(ident.signer)
      page.locator('#tab-trade').click();page.locator('#new-strategy').click()
      for n,symbol in enumerate(symbols):
       expect(page.locator(f'#pair-select-{n} option[value="{symbol}"]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option(symbol)
@@ -71,16 +83,6 @@ def main():
      data=json.loads(response.value.request.post_data)['config']
      if pair[1]==EXT:assert data['legs'][1]['asset_id']=='9007199254740993' and data['legs'][1]['fee_rate_cap']=='0.0005'
      else:assert type(data['legs'][1]['asset_id']) is str
-     page.locator('#tab-connections').click()
-     for n,dep in enumerate(pair):
-      form=page.locator(f'#setup-{n}')
-      if dep==EXT:
-       b=bundle()
-       for name in ('api_key','stark_private_key','stark_public_key','vault'):form.locator('[name='+name+']').fill(str(getattr(b,name)))
-      else:form.locator('[name=secret]').fill(KEYS[dep])
-      form.locator('[name=passphrase]').fill(PASSWORD)
-      with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
-      assert response.value.status==200
      assert len(list(root.glob('vault-*/key.json')))==2
      page.locator('#tab-trade').click();page.locator('#strategy-list button').click()
      for field in ('primary_passphrase','hedge_passphrase'):page.locator('#check [name='+field+']').fill(PASSWORD)
