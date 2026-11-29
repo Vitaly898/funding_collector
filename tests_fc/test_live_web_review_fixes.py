@@ -12,10 +12,12 @@ from funding_collector.web_auth import Sessions
 
 def offline_config(**overrides):
     """Lifecycle doubles retain the public strategy projection contract."""
+    from funding_collector.live import Identity
+    identities = [Identity('hyperliquid-mainnet-native', '0x'+'11'*20, '0x'+'22'*20),
+                  Identity('lighter-core-mainnet', '123', 'a'*64, 4)]
     values = dict(lifetime=30, poll_seconds=.01, farming=None,
                   intent={'id':'offline', 'side':'buy', 'quantity':'0.02'},
-                  specs=[SimpleNamespace(identity=SimpleNamespace(deployment=d), symbol='ETH')
-                         for d in ('hyperliquid-mainnet-native', 'lighter-core-mainnet')])
+                  specs=[SimpleNamespace(identity=identity, symbol='ETH') for identity in identities])
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -242,8 +244,10 @@ def test_extended_setup_decodes_exact_decimal_vault(tmp_path, monkeypatch, vault
     create = Mock()
     monkeypatch.setattr(KeyStore, 'create', create)
     service = LiveService(tmp_path/'private')
-    identity = SimpleNamespace(deployment='extended-mainnet-starknet')
-    service._config = offline_config(specs=[SimpleNamespace(identity=identity, symbol='ETH')])
+    from funding_collector.live import Identity
+    service._config = offline_config()
+    service._config.specs[0] = SimpleNamespace(
+        identity=Identity('extended-mainnet-starknet', '23', '0x2'), symbol='ETH')
     secret = dict(api_key='synthetic', stark_private_key='0x1', stark_public_key='0x2', vault=vault)
     try:
         service.setup(0, secret, 'offline-passphrase')
@@ -261,8 +265,10 @@ def test_extended_setup_rejects_invalid_vault_before_writing(tmp_path, monkeypat
     create = Mock()
     monkeypatch.setattr(KeyStore, 'create', create)
     service = LiveService(tmp_path/'private')
-    identity = SimpleNamespace(deployment='extended-mainnet-starknet')
-    service._config = offline_config(specs=[SimpleNamespace(identity=identity, symbol='ETH')])
+    from funding_collector.live import Identity
+    service._config = offline_config()
+    service._config.specs[0] = SimpleNamespace(
+        identity=Identity('extended-mainnet-starknet', '23', '0x2'), symbol='ETH')
     secret = dict(api_key='synthetic', stark_private_key='0x1', stark_public_key='0x2', vault=vault)
     try:
         with pytest.raises(Reject):

@@ -132,20 +132,23 @@ class KeyStore:
     def identity(self):
         return Identity(**self._read()['identity'])
 
-    def create(self, identity, secret, passphrase):
+    def create(self, identity, secret, passphrase, *, commit_context=None):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         value=_encode_secret(identity,secret)
         salt=os.urandom(16);nonce=os.urandom(12)
         ciphertext=AESGCM(_derive(passphrase,salt)).encrypt(nonce,value,_aad(identity))
         raw=dict(version=AAD_VERSION,identity=asdict(identity),salt=salt.hex(),nonce=nonce.hex(),ciphertext=ciphertext.hex())
-        try:
-            fd=os.open(self.root/'key.json',os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-        except OSError:raise Reject('keystore exists or path unsafe; no overwrite') from None
-        with os.fdopen(fd,'w') as f:
-            json.dump(raw,f);f.flush();os.fsync(f.fileno())
-        fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(fd)
-        finally:os.close(fd)
+        from contextlib import nullcontext
+        with commit_context() if commit_context else nullcontext():
+            try:
+                fd=os.open(self.root/'key.json',os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+            except OSError:raise Reject('keystore exists or path unsafe; no overwrite') from None
+            with os.fdopen(fd,'w') as f:
+                json.dump(raw,f);f.flush();os.fsync(f.fileno())
+            fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+
 
     def unlock(self, identity, passphrase, *, lifetime):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM

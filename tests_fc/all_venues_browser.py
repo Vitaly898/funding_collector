@@ -79,7 +79,7 @@ def main():
        for name in ('api_key','stark_private_key','stark_public_key','vault'):form.locator('[name='+name+']').fill(str(getattr(b,name)))
       else:form.locator('[name=secret]').fill(KEYS[dep])
       form.locator('[name=passphrase]').fill(PASSWORD)
-      with page.expect_response('**/api/live/setup') as response:form.locator('button').click()
+      with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
       assert response.value.status==200
      assert len(list(root.glob('vault-*/key.json')))==2
      page.locator('#tab-trade').click();page.locator('#strategy-list button').click()

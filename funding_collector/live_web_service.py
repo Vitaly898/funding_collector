@@ -3,6 +3,7 @@
 No SDK imports or exchange reads on construction/status. Never resumes authority.
 The application lock is held until all lifecycle work has actually finished.
 """
+from contextlib import contextmanager, nullcontext
 import fcntl
 import os
 from pathlib import Path
@@ -197,11 +198,11 @@ class LiveService:
             primary_symbol=primary_symbol,hedge_symbol=hedge_symbol,
             side=side,offset_pct=offset_pct,protection_bps=protection_bps)
 
-    def _begin(self):
+    def _begin(self, *, require_config=True):
         if not self._operation.acquire(blocking=False):raise Reject('operation_busy')
         try:
             self._ensure_open();self._guard_paths()
-            if self._config is None or self._running:raise Reject('operation_refused')
+            if (require_config and self._config is None) or self._running:raise Reject('operation_refused')
             return self._epoch
         except BaseException:self._operation.release();raise
 
@@ -213,6 +214,50 @@ class LiveService:
     def _fence_epoch(self,epoch):
         if self._closed or epoch!=self._epoch:raise Reject('authority_revoked')
 
+    @contextmanager
+    def _custody_commit(self, epoch):
+        # Match revoke's Sessions.lock -> _meta order; never cover the KDF.
+        with getattr(self, '_authorization_lock', nullcontext()):
+            if hasattr(self, '_authorization') and not self._authorization():
+                raise Reject('authority_revoked')
+            with self._meta:
+                self._fence_epoch(epoch)
+                yield
+
+    @staticmethod
+    def _credential_secret(deployment,secret):
+        if deployment=='extended-mainnet-starknet':
+            from .extended_private import ExtendedCredentials
+            if not isinstance(secret,dict) or set(secret)!={'api_key','stark_private_key','stark_public_key','vault'}:raise Reject('invalid_credentials')
+            import re
+            raw_vault=secret['vault']
+            if not isinstance(raw_vault,str) or not re.fullmatch(r'0|[1-9][0-9]{0,19}',raw_vault):raise Reject('invalid_credentials')
+            vault_id=int(raw_vault)
+            if vault_id>=2**64:raise Reject('invalid_credentials')
+            return ExtendedCredentials(**dict(secret,vault=vault_id))
+        if not isinstance(secret,str) or len(secret)>1024:raise Reject('invalid_credentials')
+        return secret
+
+    def prepare(self,leg,deployment,account,api_key_index,secret,passphrase):
+        """Encrypt a dedicated execution key BEFORE a strategy exists; never unlock."""
+        from .keystore import KeyStore, _binding
+        from .web_auth import bounded_secret
+        epoch=self._begin(require_config=False)
+        try:
+            if type(leg) is not int or leg not in (0,1) or (self._root/'worker'/'orders.sqlite3').exists():raise Reject('connections_locked')
+            bounded_secret(passphrase,minimum=16)
+            secret=self._credential_secret(deployment,secret)
+            identity=_binding(deployment,account,api_key_index,secret)
+            if self._config and self._config.specs[leg].identity!=identity:raise Reject('identity_locked')
+            self._fence(epoch)
+            vault=KeyStore(self._root/f'vault-{leg}')
+            try:vault.create(identity,secret,passphrase,commit_context=lambda:self._custody_commit(epoch))
+            finally:vault.lock()
+            self._checked=False
+            return self.status()
+        except Exception:raise Reject('prepare_refused') from None
+        finally:self._operation.release()
+
     def setup(self,leg,secret,passphrase):
         from .keystore import KeyStore
         from .web_auth import bounded_secret
@@ -221,19 +266,10 @@ class LiveService:
             if type(leg) is not int or leg not in (0,1):raise Reject('invalid_leg')
             bounded_secret(passphrase,minimum=16)
             spec=self._config.specs[leg]
-            if spec.identity.deployment=='extended-mainnet-starknet':
-                from .extended_private import ExtendedCredentials
-                if not isinstance(secret,dict) or set(secret)!={'api_key','stark_private_key','stark_public_key','vault'}:raise Reject('invalid_credentials')
-                import re
-                raw_vault=secret['vault']
-                if not isinstance(raw_vault,str) or not re.fullmatch(r'0|[1-9][0-9]{0,19}',raw_vault):raise Reject('invalid_credentials')
-                vault_id=int(raw_vault)
-                if vault_id>=2**64:raise Reject('invalid_credentials')
-                secret=ExtendedCredentials(**dict(secret,vault=vault_id))
-            elif not isinstance(secret,str) or len(secret)>1024:raise Reject('invalid_credentials')
+            secret=self._credential_secret(spec.identity.deployment,secret)
             self._fence(epoch)
             vault=KeyStore(self._root/f'vault-{leg}')
-            try:vault.create(spec.identity,secret,passphrase)
+            try:vault.create(spec.identity,secret,passphrase,commit_context=lambda:self._custody_commit(epoch))
             finally:vault.lock()
             self._checked=False
             return self.status()
@@ -386,8 +422,13 @@ class LiveService:
             observed_at=state.get('observed_at') if state else None)]
 
     def status(self):
+        from .keystore import KeyStore
+        from dataclasses import asdict
         with self._meta:
+            connections=[asdict(KeyStore(self._root/f'vault-{n}').identity()) if (self._root/f'vault-{n}'/'key.json').exists()
+                         else asdict(self._config.specs[n].identity) if self._config else None for n in (0,1)]
             return dict(mode='LIVE', strategies=self._strategies(), configured=self._config is not None,
+                        connections=connections,
                         vaults=[dict(configured=(self._root / f'vault-{n}' / 'key.json').is_file()) for n in range(2)],
                         running=self._running, trading_enabled=self._enabled,
                         checked=self._checked, state=self._state, warning=WARNING,

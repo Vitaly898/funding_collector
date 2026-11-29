@@ -150,6 +150,7 @@ class Handler(BaseHTTPRequestHandler):
             '/api/live/markets':('markets',{'primary','hedge'}),
             '/api/live/quote':('quote',{'primary','hedge','primary_symbol','hedge_symbol','side','offset_pct','protection_bps'}),
             '/api/live/configure':('configure',{'config'}),
+            '/api/live/prepare':('prepare',{'leg','deployment','account','api_key_index','secret','passphrase'}),
             '/api/live/setup':('setup',{'leg','secret','passphrase'}),
             '/api/live/check':('check',{'passphrases'}),
             '/api/live/start':('start',{'passphrases','confirmation'}),
@@ -168,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
             if s.sessions.validate(token)!=csrf:
                 status,result=401,{'error':'authentication_required'}
             else:
+                s.service._authorization_lock=s.sessions.lock
                 s.service._authorization=lambda:s.sessions.validate(token)==csrf
                 result=getattr(s.service,name)(**data)
                 if s.sessions.validate(token)!=csrf:
