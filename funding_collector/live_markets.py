@@ -128,6 +128,38 @@ class MarketDirectory:
         except Exception:
             raise Reject('public metadata unavailable or unverified; no fallback') from None
 
+    def price(self, deployment, symbol):
+        """Independent read-only best book prices, never an execution quote."""
+        import re
+        from .domain import number
+        if deployment not in SUPPORTED or not isinstance(symbol,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}',symbol):
+            raise Reject('invalid price scope')
+        try:
+            catalog=self.venue(deployment)
+            rows=[r for r in catalog['markets'] if r['symbol']==symbol and r['supported']]
+            if len(rows)!=1:raise Reject('unknown or unsupported instrument')
+            selected=rows[0]
+            market,book,_=self._adapter(deployment).snapshot(symbol)
+            if market.symbol!=symbol:raise Reject('snapshot symbol changed')
+            # Extended public rows use an ordinal; execution/catalog scope is the
+            # exact wide synthetic ID, as in the explicit quote path below.
+            if deployment==EXT:market=self._market(deployment,market.raw)
+            # Re-run the venue-owned parser (including active status / units).
+            verified=self._market(deployment,market.raw)
+            if str(market.market_id)!=str(selected['asset_id']) or str(verified.market_id)!=str(selected['asset_id']):
+                raise Reject('snapshot asset ID changed')
+            for key in ('size_step','price_step','min_size','min_notional'):
+                if self._leg(verified)[key]!=selected[key]:raise Reject('snapshot technical scope changed')
+            if not market.units_verified or market.quantity_unit!='base' or market.multiplier!=1:
+                raise Reject('snapshot units unverified')
+            bid=number(book.sides['bids'][0][0],True);ask=number(book.sides['asks'][0][0],True)
+            if bid>=ask:raise Reject('crossed book')
+            fresh(catalog['observed_at'])
+            return dict(deployment=deployment,symbol=symbol,asset_id=selected['asset_id'],
+                        bid=str(bid),ask=str(ask),observed_at=fresh(book.observed_at),max_age_seconds=MAX_AGE)
+        except Exception:
+            raise Reject('fresh public price unavailable; no fallback') from None
+
     def catalog(self, primary, hedge):
         self.deployments(primary,hedge)
         catalogs=[self.venue(dep) for dep in (primary,hedge)]

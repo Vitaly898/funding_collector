@@ -186,6 +186,11 @@ class LiveService:
         from .live_markets import MarketDirectory
         return MarketDirectory(self._root/'market-directory').venue(deployment)
 
+    def price(self, deployment, symbol):
+        self._ensure_open()
+        from .live_markets import MarketDirectory
+        return MarketDirectory(self._root/'market-directory').price(deployment,symbol)
+
     def markets(self, primary, hedge):
         self._ensure_open()
         from .live_markets import MarketDirectory
