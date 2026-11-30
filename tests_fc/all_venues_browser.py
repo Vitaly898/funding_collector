@@ -1,4 +1,5 @@
-"""Local Auth -> UI -> encrypted custody -> actual spawned SDK adapters -> Worker.
+"""New UI auto-fee refusal, then explicit persisted-legacy SDK compatibility.
+Local Auth -> encrypted custody -> actual spawned SDK adapters -> Worker.
 Exchange HTTP is synthetic and all exchange network connections are denied.
 """
 import json,os,tempfile,threading,time
@@ -75,8 +76,11 @@ def main():
      page.locator('#tab-trade').click();page.locator('#new-strategy').click()
      for n,symbol in enumerate(symbols):
       expect(page.locator(f'#pair-select-{n} option[value="{symbol}"]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option(symbol)
-     page.locator('#config [name=quantity]').fill('.02');page.locator('#config [name=offset_pct]').fill('0')
-     page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
+     page.locator('#config [name=quantity]').fill('.02');page.locator('#config [name=per_order_step]').fill('.02')
+     with page.expect_response('**/api/live/quote') as quote_response:page.locator('#quote').click()
+     assert quote_response.value.status==200
+     quote=quote_response.value.json()
+     expect(page.locator('#save-config')).to_be_enabled()
      page.set_viewport_size({'width':390,'height':844});assert page.locator('#strategy-modal').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
      page.screenshot(path=str(out/(pair[1]+'-mobile.png')),full_page=True);page.set_viewport_size({'width':1440,'height':1100})
      with page.expect_response('**/api/live/configure') as response:page.locator('#save-config').click()
@@ -86,6 +90,38 @@ def main():
      else:assert type(data['legs'][1]['asset_id']) is str
      assert len(list(root.glob('vault-*/key.json')))==2
      page.locator('#tab-trade').click();page.locator('#strategy-list button').click()
+     for field in ('primary_passphrase','hedge_passphrase'):page.locator('#check [name='+field+']').fill(PASSWORD)
+     with page.expect_response('**/api/live/check',timeout=45000) as response:page.locator('#check button').click()
+     assert data['version']==2 and set(data['intent']['stepwise'])=={'mode','total_target','per_order_step','max_steps'}
+     assert response.value.status==400 and response.value.json()=={'error':'invalid_request'},response.value.json()
+     status=server.service.status()
+     assert not status['checked'] and not status['state'] and not status['running'] and not status['trading_enabled']
+     # Exercise the actual new UI ARM action too: unsupported auto fees must
+     # refuse before any worker, orders, or durable budget can be created.
+     page.locator('#arming > details > summary').click()
+     for field in ('primary_passphrase','hedge_passphrase'):page.locator('#start [name='+field+']').fill(PASSWORD)
+     page.locator('#start [name=confirmation]').fill('ARM EXACT SCOPED ORDERS')
+     with page.expect_response('**/api/live/start',timeout=45000) as response:page.locator('#start button').click()
+     assert response.value.status==400 and response.value.json()=={'error':'invalid_request'},response.value.json()
+     status=server.service.status()
+     assert not status['checked'] and not status['state'] and not status['running'] and not status['trading_enabled']
+     assert not (root/'worker').exists()
+     assert not list(root.glob('signer-*/fake-exchange.json'))
+     assert not (root/'entry-cost-policy.json').exists()
+
+     # INTERNAL TEST FIXTURE ONLY: replay an already-persisted v1 strategy.
+     # The NEW form above does not offer manual prices, fees or a legacy mode.
+     legacy=json.loads(json.dumps(data));legacy['version']=1
+     legacy['intent']={k:data['intent'][k] for k in ('id','quantity','side')}
+     for n,name in enumerate(('primary','hedge')):
+      legacy['intent'][name+'_price']=quote['legs'][n]['price']
+      legacy['intent'][name+'_reference']=quote['legs'][n]['reference']
+     server.service.configure(legacy)
+     assert json.loads((root/'config.json').read_text())==legacy
+     page.reload();expect(page.locator('#workspace')).to_be_visible()
+     page.locator('#strategy-list button').click()
+     assert not server.service.status()['running'] and not server.service.status()['trading_enabled']
+     assert not (root/'worker').exists()
      for field in ('primary_passphrase','hedge_passphrase'):page.locator('#check [name='+field+']').fill(PASSWORD)
      with page.expect_response('**/api/live/check',timeout=45000) as response:page.locator('#check button').click()
      assert response.value.status==200,response.value.json()
@@ -118,7 +154,7 @@ def main():
      page.locator('#logout').click();expect(page.locator('#login-panel')).to_be_visible()
      assert not server.service.status()['trading_enabled'] and not errors
      browser.close()
-    results.append(dict(pair=pair,symbols=symbols,status='COMPLETED_CONFIRMED',actual_sdk_signatures=True,encrypted_custody=True,spawned_signers=True,no_exchange_network=True))
+    results.append(dict(pair=pair,symbols=symbols,status='COMPLETED_CONFIRMED',legacy_fixture=True,new_auto_fee_path='refused_unsupported',actual_sdk_signatures=True,encrypted_custody=True,spawned_signers=True,no_exchange_network=True))
    finally:server.shutdown();server.server_close();thread.join(3)
  record=dict(mode='REAL_LOCAL_AUTH_KEYSTORE_SPAWNED_REAL_SDK_ADAPTERS_WORKER_SYNTHETIC_HTTP',results=results,elapsed_seconds=round(time.monotonic()-started,2))
  (out/'results.json').write_text(json.dumps(record,indent=2));print(json.dumps(record))

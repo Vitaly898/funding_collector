@@ -2,11 +2,11 @@
 const {test}=require('node:test');const assert=require('node:assert/strict');
 const app=require('../funding_collector/live_ui/app.js');
 const fs=require('node:fs');
-test('farming serializes only opt-in bounded policy and rejects unsupported/infinite',()=>{
+test('new v2 form never serializes farming; persisted legacy lifecycle still renders',()=>{
  const data={farming_enabled:'on',hold_seconds:'60',min_delay_seconds:'1',max_delay_seconds:'5',max_cycles:'2',max_turnover:'25000',max_fees:'1'};
  const venues=['hyperliquid-mainnet-native','lighter-core-mainnet'];
  assert.equal(app.buildFarmingPolicy({},venues),undefined);
- assert.deepEqual(app.buildFarmingPolicy(data,venues),{hold_seconds:60,min_delay_seconds:1,max_delay_seconds:5,max_cycles:2,max_turnover:'25000',max_fees:'1'});
+ assert.throws(()=>app.buildFarmingPolicy(data,venues),/UNSUPPORTED_FARMING/);
  for(const change of [{max_cycles:'Infinity'},{max_cycles:'11'},{hold_seconds:'59'},{max_fees:'NaN'},{min_delay_seconds:'6'}]) assert.throws(()=>app.buildFarmingPolicy({...data,...change},venues));
  assert.throws(()=>app.buildFarmingPolicy(data,['entropy-mainnet-io',venues[1]]));
  const html=fs.readFileSync('funding_collector/live_ui/index.html','utf8');

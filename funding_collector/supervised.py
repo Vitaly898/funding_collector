@@ -33,6 +33,7 @@ class Config:
     lifetime: int
     poll_seconds: float
     farming: dict | None = None
+    auto_cost: dict | None = None
 
 
 def load_config(path, root):
@@ -67,10 +68,17 @@ def load_config(path, root):
         if (not isinstance(i,dict) or set(i)!={'id','quantity','side','stepwise'}
                 or not isinstance(i['id'],str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',i['id'])
                 or i['side'] not in ('buy','sell')):raise Reject('exact v2 intent required')
-        validate_policy(i['stepwise'])
+        from .entry_cost_policy import REQUEST_FIELDS, quantity_plan
+        automatic=isinstance(i['stepwise'],dict) and set(i['stepwise'])==REQUEST_FIELDS
+        if automatic:quantity_plan(i['stepwise'])
+        else:validate_policy(i['stepwise'])
         total=number(i['quantity'],True)
         if total!=number(i['stepwise']['total_target'],True):raise Reject('target alias mismatch')
         if any(total>s.authority().max_quantity for s in specs):raise Reject('target exceeds aggregate quantity grant')
+        if automatic:
+            from .entry_cost_policy import load_approval
+            unresolved=Config(tuple(specs),dict(i),c['lifetime'],float(c['poll_seconds']),auto_cost={})
+            return load_approval(unresolved,c,root) if Path(path).name=='config.json' else unresolved
         original=tuple(specs)
         scope=[dict(identity=asdict(s.identity),symbol=s.symbol,asset_id=s.asset_id,
                     max_quantity=str(s.authority().max_quantity),max_notional=str(s.authority().max_notional),
@@ -177,10 +185,11 @@ def validate_public(c, *, reader=None):
                 or market.quantity_unit!='base' or market.contract_type!='linear_perpetual'
                 or market.multiplier!=1 or not market.units_verified):raise Reject('public units/scope mismatch')
         label='primary' if n==0 else 'hedge';i=c.intent
-        if spec.stepwise:
+        if spec.stepwise or c.auto_cost is not None:
             import time
             from .stepwise import quantities
-            plan=quantities(i['stepwise'],[market])
+            from .entry_cost_policy import quantity_plan
+            plan=quantities(i['stepwise'],[market]) if spec.stepwise else quantity_plan(i['stepwise'],[market])
             for q in {plan[0],plan[-1]}:
                 side=i['side'] if n==0 else ('sell' if i['side']=='buy' else 'buy')
                 depth=sample[1].walk(side,q,time.time(),3)

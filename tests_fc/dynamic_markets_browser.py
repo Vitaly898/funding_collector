@@ -45,7 +45,7 @@ def main():
                 expect(page.locator('#pair-select-0 option[value=XRP]')).to_have_count(1)
                 expect(page.locator('#pair-select-1 option[value=DOGE]')).to_be_enabled()
                 page.locator('#pair-select-0').select_option('XRP');page.locator('#pair-select-1').select_option('DOGE')
-                page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=label]').fill('dynamic-browser')
+                page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5');page.locator('#config [name=label]').fill('dynamic-browser')
                 expect(page.locator('#market-status')).to_contain_text('без списка разрешённых тикеров')
                 page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
                 assert not any('/api/live/configure' in u for u in requests)

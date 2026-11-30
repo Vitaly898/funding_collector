@@ -181,6 +181,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
         secret=bytearray(conn.recv_bytes(MAX_SECRET_BYTES))
         async def run_bridge(bridge,snapshot):
             proof = None
+            fee_observation = None
             if not read_only:
                 bridge.authority.arm(ACK,lifetime=max(1,min(900,int(until-time.monotonic()))))
             m=bridge.market
@@ -196,6 +197,9 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                 counter_data['identity']=Identity(**counter_data['identity'])
                 counter_spec=SessionSpec(**counter_data)
                 def grant_guard(order):
+                    if spec.stepwise.get('server_auto'):
+                        from .entry_cost_policy import require_fee_bound
+                        require_fee_bound(spec,fee_observation)
                     own=snapshot();counter=public_snapshot(counter_spec)
                     step = validate_stepwise_order(spec,bridge,own,counter,order)
                     validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
@@ -210,7 +214,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                 try:
                     if not isinstance(request,dict) or set(request)!={'method','arg'}:raise Reject('typed RPC required')
                     method,arg=request['method'],request['arg']
-                    if read_only and method not in ('positions','open_orders','registration'):
+                    if read_only and method not in ('positions','open_orders','registration','account_fees'):
                         raise Reject('read-only signer forbids execution')
                     if method=='submit':
                         if not isinstance(arg,dict) or set(arg)!=set(Order.__dataclass_fields__):raise Reject('typed order required')
@@ -218,6 +222,9 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                         bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                         # Guard is implemented below; hydration tests never contact network.
                         validate_snapshot(bridge,snapshot(),order)
+                        if spec.stepwise and spec.stepwise.get('server_auto'):
+                            from .entry_cost_policy import read_fees, require_fee_bound
+                            fee_observation=require_fee_bound(spec,await read_fees(bridge,spec))
                         result=await bridge.submit(order)
                         # ACK only, never return arbitrary SDK payload/tx signature/auth.
                         result={k:result[k] for k in ('status','filled_base','order_id','client_order_index') if k in result}
@@ -226,6 +233,9 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                     elif method=='registration' and arg is None:
                         await bridge.registration()
                         result=True
+                    elif method=='account_fees' and arg is None:
+                        from .entry_cost_policy import read_fees
+                        result=await read_fees(bridge,spec)
                     elif method in ('positions','open_orders') and arg is None:
                         result=await getattr(bridge,method)()
                         if method=='positions':result=[dict(symbol=r['symbol'],quantity=str(number(r['quantity']))) for r in result]
@@ -484,6 +494,9 @@ class SignerSession:
     async def close_quote(self,side,quantity):return self._rpc('close_quote',dict(side=side,quantity=quantity))
     async def positions(self):return self._rpc('positions')
     async def registration(self):return self._rpc('registration')
+    async def account_fees(self):
+        from .entry_cost_policy import validate_fee_snapshot
+        return validate_fee_snapshot(self.spec,self._rpc('account_fees'))
     async def open_orders(self):return self._rpc('open_orders')
     async def order_status(self,client_id):return self._rpc('order_status',client_id)
     async def fills(self,order_id):return self._rpc('fills',order_id)

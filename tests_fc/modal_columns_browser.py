@@ -50,7 +50,7 @@ def geometry(page, out):
         expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled()
         page.locator(f'#market-search-{n}').fill('')
         page.locator(f'#pair-select-{n}').select_option('DOGE')
-    page.locator('#config [name=quantity]').fill('10')
+    page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5')
     for width,height,name in ((1440,1100,'desktop'),(390,844,'mobile')):
         page.set_viewport_size({'width':width,'height':height})
         dialog=page.locator('#strategy-modal')
@@ -79,7 +79,7 @@ def connections(page, out, server, root):
     for n in (0,1):
         expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled()
         page.locator(f'#pair-select-{n}').select_option('DOGE')
-    page.locator('#config [name=quantity]').fill('10');page.locator('#quote').click()
+    page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5');page.locator('#quote').click()
     expect(page.locator('#save-config')).to_be_enabled();page.locator('#save-config').click()
     expect(page.locator('#config-message')).to_contain_text('сохраните')
     page.locator('#config-connections').click()
@@ -137,6 +137,8 @@ def main():
                 page.goto(server.origin)
                 page.locator('#login [name=password]').fill('synthetic-owner-password');page.locator('#login button').click()
                 expect(page.locator('#workspace')).to_be_visible()
+                page.evaluate("document.querySelector('.badge').textContent='SYNTHETIC · LOCALHOST · NO EXCHANGE';document.querySelector('#strategy-title').textContent='SYNTHETIC · новая стратегия'")
+                assert not any(page.locator('input[type=password]').evaluate_all('(els)=>els.map(e=>e.value)'))
                 scenario=sys.argv[1] if len(sys.argv)>1 else 'geometry'
                 if scenario=='connections':connections(page,out,server,root)
                 else:geometry(page,out)

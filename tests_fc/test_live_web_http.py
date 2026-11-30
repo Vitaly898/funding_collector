@@ -7,10 +7,20 @@ import pytest
 from funding_collector.web_auth import initialize_owner
 
 class Service:
-    def __init__(self,root):self.stops=0;self.calls=[]
-    def stop(self):self.stops+=1;return self.status()
+    def __init__(self,root):
+        self.stops=0;self.calls=[];self._meta=threading.RLock();self._epoch=0
+    def stop(self):
+        with self._meta:self.stops+=1;self._epoch+=1
+        return self.status()
     def status(self):return {'mode':'LIVE','configured':False,'running':False}
-    def configure(self,config):self.calls.append(config);return self.status()
+    def configure(self,config,*,epoch=None):
+        # Match LiveService's request-epoch contract; publication races are tested
+        # against the real service in test_configure_epoch_fence.py.
+        from funding_collector.domain import Reject
+        with self._meta:
+            if epoch is not None and epoch!=self._epoch:raise Reject('authority_revoked')
+            self.calls.append(config)
+        return self.status()
     def close(self):self.stop()
 
 @pytest.fixture

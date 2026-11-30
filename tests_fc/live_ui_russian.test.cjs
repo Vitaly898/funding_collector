@@ -3,11 +3,9 @@ const {test}=require('node:test');const assert=require('node:assert/strict');
 const fs=require('node:fs');const path=require('node:path');
 const html=fs.readFileSync(path.join(__dirname,'../funding_collector/live_ui/index.html'),'utf8');
 const app=require('../funding_collector/live_ui/app.js');
-test('manual strategy has Russian fields and collapsed IOC and raw diagnostics',()=>{
- for(const label of ['Первая биржа','Вторая биржа','Пара на первой бирже','Пара на второй бирже','Направление первой ноги','Объём'])assert.ok(html.includes(label),label);
- const advanced=html.match(/<details id="advanced-execution"[\s\S]*?<\/details>/)?.[0];
- assert.ok(advanced);assert.ok(!advanced.split('>')[0].includes('open'));
- assert.match(advanced,/name="protection_bps"[^>]*required/);
+test('new strategy has Russian total and step fields, no manual pricing; raw diagnostics stays collapsed',()=>{
+ for(const label of ['Первая биржа','Вторая биржа','Пара на первой бирже','Пара на второй бирже','Направление первой ноги','Общий объём','Размер заявки'])assert.ok(html.includes(label),label);
+ assert.doesNotMatch(html,/name="(?:offset_pct|protection_bps|maker_fee_bps|taker_fee_bps|reserve_bps|min_entry_edge_bps)"/);
  assert.match(html,/<details id="execution-diagnostics"><summary>Технический журнал<\/summary><pre id="raw-state">/);
  assert.ok(!html.includes('Primary symbol'));
 });

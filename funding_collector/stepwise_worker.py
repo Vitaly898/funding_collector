@@ -111,6 +111,18 @@ class StepwiseWorker(Worker):
             self._save(state, 'failure_requires_attention')
         return state
 
+    async def _verify_account_fees(self):
+        from .entry_cost_policy import read_fees, require_fee_bound
+        for venue in (self.primary,self.hedge):
+            spec=getattr(venue,'spec',None)
+            if spec and spec.stepwise and spec.stepwise.get('server_auto'):
+                require_fee_bound(spec,await read_fees(venue,spec))
+
+    async def _submit(self, child, label):
+        # Both account bounds must still hold before the next write-ahead order.
+        await self._verify_account_fees()
+        return await super()._submit(child,label)
+
     async def _start_next_step(self, state):
         await self._owned_baseline(state)
         samples = self.snapshots()

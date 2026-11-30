@@ -190,6 +190,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 s.service._authorization_lock=s.sessions.lock
                 s.service._authorization=lambda:s.sessions.validate(token)==csrf
+                if name=='configure':
+                    # Capture the original authority before potentially slow HTTP
+                    # validation; a lock/logout during it must not renew the epoch.
+                    with s.sessions.lock:
+                        if s.sessions.validate(token)!=csrf:raise Reject('authority_revoked')
+                        with s.service._meta:data['epoch']=s.service._epoch
+                # Legacy complete policies remain an internal/CLI contract, never
+                # an HTTP bypass for authenticated server-owned account fees.
+                if name=='configure' and isinstance(data['config'],dict) and data['config'].get('version')==2:
+                    from .entry_cost_policy import quantity_plan
+                    intent=data['config'].get('intent')
+                    if not isinstance(intent,dict):raise Reject('invalid automatic intent')
+                    quantity_plan(intent.get('stepwise'))
                 result=getattr(s.service,name)(**data)
                 if s.sessions.validate(token)!=csrf:
                     s.service.stop();status,result=401,{'error':'authentication_required'}
