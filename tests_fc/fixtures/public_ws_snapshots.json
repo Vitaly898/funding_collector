@@ -1,0 +1,302 @@
+{
+  "provenance": "Real public WS smoke, exact selected metadata, first 3 levels retained; timestamps preserved. See docs/websocket-prices.md.",
+  "deployments": [
+    {
+      "deployment": "hyperliquid-mainnet-native",
+      "selected": {
+        "symbol": "BTC",
+        "asset_id": 0,
+        "supported": true
+      },
+      "frames": [
+        {
+          "channel": "subscriptionResponse",
+          "data": {
+            "method": "subscribe",
+            "subscription": {
+              "type": "l2Book",
+              "coin": "BTC",
+              "nSigFigs": null,
+              "mantissa": null,
+              "fast": false
+            }
+          }
+        },
+        {
+          "channel": "l2Book",
+          "data": {
+            "coin": "BTC",
+            "time": 1795982402097,
+            "levels": [
+              [
+                {
+                  "px": "60474.0",
+                  "sz": "14.88034",
+                  "n": 50
+                },
+                {
+                  "px": "60473.0",
+                  "sz": "0.86969",
+                  "n": 3
+                },
+                {
+                  "px": "60472.0",
+                  "sz": "0.89266",
+                  "n": 8
+                }
+              ],
+              [
+                {
+                  "px": "60475.0",
+                  "sz": "0.10249",
+                  "n": 3
+                },
+                {
+                  "px": "60478.0",
+                  "sz": "0.00019",
+                  "n": 1
+                },
+                {
+                  "px": "60479.0",
+                  "sz": "0.006",
+                  "n": 1
+                }
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "deployment": "entropy-mainnet-io",
+      "selected": {
+        "symbol": "io:OAI",
+        "asset_id": 200000,
+        "supported": true
+      },
+      "frames": [
+        {
+          "channel": "subscriptionResponse",
+          "data": {
+            "method": "subscribe",
+            "subscription": {
+              "type": "l2Book",
+              "coin": "io:OAI",
+              "nSigFigs": null,
+              "mantissa": null,
+              "fast": false
+            }
+          }
+        },
+        {
+          "channel": "l2Book",
+          "data": {
+            "coin": "io:OAI",
+            "time": 1795982404865,
+            "levels": [
+              [
+                {
+                  "px": "1237.0",
+                  "sz": "0.994",
+                  "n": 1
+                },
+                {
+                  "px": "1236.7",
+                  "sz": "0.12",
+                  "n": 2
+                },
+                {
+                  "px": "1236.6",
+                  "sz": "0.484",
+                  "n": 1
+                }
+              ],
+              [
+                {
+                  "px": "1237.4",
+                  "sz": "0.079",
+                  "n": 1
+                },
+                {
+                  "px": "1237.5",
+                  "sz": "0.01",
+                  "n": 1
+                },
+                {
+                  "px": "1237.8",
+                  "sz": "0.08",
+                  "n": 1
+                }
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "deployment": "aster-mainnet",
+      "selected": {
+        "symbol": "ASTERUSDT",
+        "asset_id": "79722998071751139370229964265021770971490411985339314613289060799766951247357",
+        "supported": true
+      },
+      "frames": [
+        {
+          "e": "bookTicker",
+          "u": 681951677428,
+          "s": "ASTERUSDT",
+          "b": "0.50160",
+          "B": "4051.57",
+          "a": "0.50170",
+          "A": "10020.62",
+          "T": 1795982410350,
+          "E": 1795982410381
+        }
+      ]
+    },
+    {
+      "deployment": "extended-mainnet-starknet",
+      "selected": {
+        "symbol": "ENA-USD",
+        "asset_id": "359855675003405245145646005674311680",
+        "supported": true
+      },
+      "frames": [
+        {
+          "type": "SNAPSHOT",
+          "data": {
+            "t": "SNAPSHOT",
+            "m": "ENA-USD",
+            "b": [
+              {
+                "q": "730",
+                "p": "0.10092"
+              }
+            ],
+            "a": [
+              {
+                "q": "1010",
+                "p": "0.10094"
+              }
+            ],
+            "d": "1"
+          },
+          "ts": 1795982417961,
+          "seq": 1
+        }
+      ]
+    },
+    {
+      "deployment": "lighter-core-mainnet",
+      "selected": {
+        "symbol": "ENA",
+        "asset_id": 29,
+        "supported": true
+      },
+      "frames": [
+        {
+          "session_id": "ef9b0cd1-2988-47bb-8257-f8b20fc647f6",
+          "type": "connected"
+        },
+        {
+          "channel": "order_book:29",
+          "last_updated_at": 1795982419443261,
+          "offset": 4717595,
+          "order_book": {
+            "code": 0,
+            "asks": [
+              {
+                "price": "0.10108",
+                "size": "2935.0"
+              },
+              {
+                "price": "0.10109",
+                "size": "238570.1"
+              },
+              {
+                "price": "0.10110",
+                "size": "50859.4"
+              }
+            ],
+            "bids": [
+              {
+                "price": "0.10105",
+                "size": "116328.4"
+              },
+              {
+                "price": "0.10104",
+                "size": "98970.7"
+              },
+              {
+                "price": "0.10103",
+                "size": "61754.3"
+              }
+            ],
+            "offset": 4717595,
+            "nonce": 29302661936,
+            "last_updated_at": 1795982419443261,
+            "begin_nonce": 0
+          },
+          "timestamp": 1795982419467,
+          "type": "subscribed/order_book"
+        }
+      ]
+    },
+    {
+      "deployment": "lighter-rh-mainnet",
+      "selected": {
+        "symbol": "HYPE",
+        "asset_id": 2,
+        "supported": true
+      },
+      "frames": [
+        {
+          "session_id": "a0c8f52b-f6ad-4dbf-9ba7-96c1d01830ac",
+          "type": "connected"
+        },
+        {
+          "channel": "order_book:2",
+          "last_updated_at": 1795982420786603,
+          "offset": 12907954,
+          "order_book": {
+            "code": 0,
+            "asks": [
+              {
+                "price": "65.753",
+                "size": "69.224"
+              },
+              {
+                "price": "65.757",
+                "size": "15.207"
+              },
+              {
+                "price": "65.762",
+                "size": "91.238"
+              }
+            ],
+            "bids": [
+              {
+                "price": "65.742",
+                "size": "2.029"
+              },
+              {
+                "price": "65.741",
+                "size": "2.706"
+              },
+              {
+                "price": "65.740",
+                "size": "69.629"
+              }
+            ],
+            "offset": 12907954,
+            "nonce": 6417323012,
+            "last_updated_at": 1795982420786603,
+            "begin_nonce": 0
+          },
+          "timestamp": 1795982420853,
+          "type": "subscribed/order_book"
+        }
+      ]
+    }
+  ]
+}

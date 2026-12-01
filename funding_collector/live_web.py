@@ -54,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         for k,v in {'Content-Type':content_type,'Content-Length':str(len(raw)),'Cache-Control':'no-store',
                     'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
-                    'X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"}.items():self.send_header(k,v)
+                    'X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' wss://api.hyperliquid.xyz wss://mainnet.zklighter.elliot.ai wss://api.rh.lighter.xyz wss://fstream.asterdex.com wss://api.starknet.extended.exchange; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"}.items():self.send_header(k,v)
         if cookie:self.send_header('Set-Cookie',cookie)
         self.end_headers();self.wfile.write(raw);self.close_connection=True
     def cookie(self,name,value,*,clear=False):
@@ -100,9 +100,9 @@ class Handler(BaseHTTPRequestHandler):
         code=self.boundary()
         if code:return self.reply(code,{'error':'request_rejected'})
         path=self.path
-        if self.command=='GET' and path in ('/','/app.js','/style.css'):
-            name={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}[path]
-            return self.reply(200,(ASSETS/name).read_bytes(),content_type={'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8'}[path])
+        if self.command=='GET' and path in ('/','/app.js','/ws-prices.js','/style.css','/caret.svg'):
+            name={'/':'index.html','/app.js':'app.js','/ws-prices.js':'ws-prices.js','/style.css':'style.css','/caret.svg':'caret.svg'}[path]
+            return self.reply(200,(ASSETS/name).read_bytes(),content_type={'/':'text/html; charset=utf-8','/app.js':'text/javascript; charset=utf-8','/ws-prices.js':'text/javascript; charset=utf-8','/style.css':'text/css; charset=utf-8','/caret.svg':'image/svg+xml'}[path])
         if self.command=='GET' and path=='/api/health':return self.reply(200,{'ok':True})
         csrf=s.sessions.validate(self.token('fc_session'))
         if self.command=='GET' and path=='/api/auth/status':
@@ -132,6 +132,25 @@ class Handler(BaseHTTPRequestHandler):
             # Revoked tokens are unusable. Do not emit a delayed cookie deletion
             # that could overwrite a newer login's HttpOnly session cookie.
             return self.reply(200,dict(authenticated=False,csrf_token='',configured=True))
+        if self.command=='GET' and path.split('?',1)[0]=='/api/live/price':
+            from urllib.parse import parse_qsl
+            token=self.token('fc_session')
+            status,result=200,None
+            try:
+                if len(path)>512:raise ValueError()
+                fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=2))
+                if set(fields)!={'deployment','symbol'}:raise ValueError()
+                if not s.public_read_limit.allow():
+                    status,result=429,{'error':'rate_limited'}
+                else:result=s.service.price(**fields)
+            except Reject:status,result=409,{'error':'operation_refused'}
+            except (ValueError,TypeError,KeyError,UnicodeError):status,result=400,{'error':'invalid_request'}
+            except Exception:status,result=500,{'error':'operation_failed'}
+            # Revalidate on all outcomes, including parser/provider errors.
+            with s.sessions.lock:
+                if s.sessions.validate(token)!=csrf:
+                    return self.reply(401,{'error':'authentication_required'})
+                return self.reply(status,result)
         if self.command=='GET' and path.startswith('/api/live/markets/'):
             deployment=path.removeprefix('/api/live/markets/')
             if not deployment or '/' in deployment or '?' in deployment:
@@ -171,6 +190,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 s.service._authorization_lock=s.sessions.lock
                 s.service._authorization=lambda:s.sessions.validate(token)==csrf
+                if name=='configure':
+                    # Capture the original authority before potentially slow HTTP
+                    # validation; a lock/logout during it must not renew the epoch.
+                    with s.sessions.lock:
+                        if s.sessions.validate(token)!=csrf:raise Reject('authority_revoked')
+                        with s.service._meta:data['epoch']=s.service._epoch
+                # Legacy complete policies remain an internal/CLI contract, never
+                # an HTTP bypass for authenticated server-owned account fees.
+                if name=='configure' and isinstance(data['config'],dict) and data['config'].get('version')==2:
+                    from .entry_cost_policy import quantity_plan
+                    intent=data['config'].get('intent')
+                    if not isinstance(intent,dict):raise Reject('invalid automatic intent')
+                    quantity_plan(intent.get('stepwise'))
                 result=getattr(s.service,name)(**data)
                 if s.sessions.validate(token)!=csrf:
                     s.service.stop();status,result=401,{'error':'authentication_required'}
@@ -197,6 +229,7 @@ def make_server(root,*,host='127.0.0.1',port=8765,origin=None,service_factory=No
         server.owner=owner;server.service=(service_factory or LiveService)(root)
         server.sessions=Sessions(server.service.stop,ttl=session_ttl)
         server.login_limit=RateLimit(5,60);server.mutation_limit=RateLimit(12,60)
+        server.public_read_limit=RateLimit(60,60)
         server.kdf=threading.BoundedSemaphore(1)
         return server
     except BaseException:server.server_close();raise

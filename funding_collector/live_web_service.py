@@ -148,9 +148,12 @@ class LiveService:
         if self._closed:
             raise Reject('service_closed')
 
-    def configure(self, config):
+    def configure(self, config, *, epoch=None):
         import json
         from .supervised import load_config
+        with self._meta:
+            if epoch is None:epoch=self._epoch
+            self._fence_epoch(epoch)
         with self._operation:
             self._ensure_open()
             if self._running or (self._root / 'worker' / 'orders.sqlite3').exists():
@@ -164,7 +167,8 @@ class LiveService:
                 if not isinstance(leg,dict) or not isinstance(leg.get('identity'),dict):raise Reject('invalid_config')
                 fields=FIELDS | ({'fee_rate_cap'} if leg['identity'].get('deployment')=='extended-mainnet-starknet' else set())
                 if set(leg)!=fields or set(leg['identity'])!={'deployment','account','signer','api_key_index'}:raise Reject('invalid_config')
-            if not isinstance(config['intent'],dict) or set(config['intent'])!=INTENT:raise Reject('invalid_config')
+            expected_intent=INTENT if config['version']==1 else {'id','quantity','side','stepwise'}
+            if not isinstance(config['intent'],dict) or set(config['intent'])!=expected_intent:raise Reject('invalid_config')
             path=self._root/'config.pending'
             try:
                 fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -175,8 +179,11 @@ class LiveService:
                 for n,spec in enumerate(parsed.specs):
                     vault=self._root/f'vault-{n}'
                     if (vault/'key.json').exists() and KeyStore(vault).identity()!=spec.identity:raise Reject('identity_locked')
-                os.replace(path,self._root/'config.json')
-                with self._meta:self._config=parsed;self._checked=False
+                from .entry_cost_policy import SIDECAR
+                with self._custody_commit(epoch):
+                    os.replace(path,self._root/'config.json')
+                    (self._root/SIDECAR).unlink(missing_ok=True)
+                    self._config=parsed;self._checked=False
             except Exception:raise Reject('invalid_config') from None
             finally:path.unlink(missing_ok=True)
             return self.status()
@@ -185,6 +192,11 @@ class LiveService:
         self._ensure_open()
         from .live_markets import MarketDirectory
         return MarketDirectory(self._root/'market-directory').venue(deployment)
+
+    def price(self, deployment, symbol):
+        self._ensure_open()
+        from .live_markets import MarketDirectory
+        return MarketDirectory(self._root/'market-directory').price(deployment,symbol)
 
     def markets(self, primary, hedge):
         self._ensure_open()
@@ -283,7 +295,11 @@ class LiveService:
         for p in passphrases:bounded_secret(p,minimum=16)
         validate_public(self._config,reader=self._reader)
         self._fence(epoch)
-        sessions=open_sessions(self._config,self._root,session_factory=self._factory)
+        config=self._config
+        if readonly and config.auto_cost is not None:
+            from dataclasses import replace
+            config=replace(config,specs=tuple(replace(s,stepwise=None) for s in config.specs))
+        sessions=open_sessions(config,self._root,session_factory=self._factory)
         try:
             with self._meta:
                 self._fence_epoch(epoch);self._sessions=sessions
@@ -312,23 +328,39 @@ class LiveService:
         import asyncio
         from .domain import number
         epoch=self._begin()
+        sessions=[]
         try:
             sessions=self._open(passphrases,epoch,True)
             async def read():
-                rows=[]
+                rows=[];fees=[]
                 for s in sessions:
                     await s.registration()
                     positions=await s.positions();orders=await s.open_orders()
                     rows.append(dict(registration_valid=True,positions=[dict(symbol=str(p['symbol']),quantity=str(number(p['quantity']))) for p in positions],open_order_count=len(orders)))
-                return rows
-            rows=asyncio.run(read());self._fence(epoch)
-            with self._meta:self._checked=True
+                    if self._config.auto_cost is not None:
+                        from .entry_cost_policy import read_fees
+                        fees.append(await read_fees(s,self._config.specs[len(fees)]))
+                return rows,fees
+            rows,fees=asyncio.run(read())
+            resolved=self._config
+            if self._config.auto_cost is not None:
+                from .entry_cost_policy import materialize, require_fee_bound
+                if self._config.auto_cost:
+                    for spec,fee in zip(self._config.specs,fees):require_fee_bound(spec,fee)
+                else:
+                    import json
+                    resolved=materialize(self._config,json.loads((self._root/'config.json').read_bytes()),fees)
+            with self._custody_commit(epoch):
+                if resolved is not self._config:
+                    from .entry_cost_policy import persist_approval
+                    persist_approval(self._root,resolved.auto_cost)
+                self._config=resolved;self._checked=True
             return dict(self.status(),accounts=rows)
         except Exception:
             self._checked=False
             raise Reject('check_refused') from None
         finally:
-            self._dispose(self._sessions);self._sessions=[];self._operation.release()
+            self._dispose(sessions or self._sessions);self._sessions=[];self._operation.release()
 
     def start(self,passphrases,confirmation):
         from .signer_session import ACK
@@ -338,6 +370,7 @@ class LiveService:
         handoff=[]
         try:
             if confirmation!=ACK:raise Reject('fresh_confirmation_required')
+            if self._config.auto_cost is not None and (not self._checked or not self._config.auto_cost):raise Reject('fees_unavailable')
             if self._state is not None and self._state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):raise Reject('task_locked')
             self._fence(epoch)
             self._halt=threading.Event();ready=threading.Event()
@@ -371,12 +404,23 @@ class LiveService:
         from .signer_session import ACK
         async def run():
             for s in sessions:await s.registration()
+            if self._config.auto_cost is not None:
+                from .entry_cost_policy import read_fees, require_fee_bound
+                for s,spec in zip(sessions,self._config.specs):require_fee_bound(spec,await read_fees(s,spec))
             self._fence(epoch)
+            with self._meta:
+                self._fence_epoch(epoch);self._enabled=True
             worker_type=Worker
+            worker_options={}
+            if self._config.specs[0].stepwise:
+                from .stepwise_worker import StepwiseWorker
+                from .supervised import public_snapshot
+                worker_type=StepwiseWorker
+                worker_options['snapshots']=lambda:tuple((self._reader or public_snapshot)(spec) for spec in self._config.specs)
             if self._config.farming:
                 from .farming import FarmingWorker
                 worker_type=FarmingWorker
-            with worker_type(self._root/'worker',*sessions) as worker:
+            with worker_type(self._root/'worker',*sessions,**worker_options) as worker:
                 if self._config.farming: worker.add_farming(self._config.intent,self._config.farming)
                 else: worker.add(self._config.intent)
                 worker.arm(ACK,lifetime=self._config.lifetime)
@@ -398,7 +442,6 @@ class LiveService:
         try:
             sessions=self._open(handoff.pop(),epoch,False)
             self._fence(epoch)
-            with self._meta:self._enabled=True
             asyncio.run(run())
         except Exception:
             with self._meta:self._error='execution_refused'
@@ -408,7 +451,7 @@ class LiveService:
             with self._meta:
                 if self._timer is timer:
                     self._timer=None
-                    self._running=False;self._enabled=False
+                    self._running=False;self._enabled=False;self._checked=False
             ready.set()
 
     def _strategies(self):
@@ -424,6 +467,7 @@ class LiveService:
     def status(self):
         from .keystore import KeyStore
         from dataclasses import asdict
+        from .entry_cost_policy import projection
         with self._meta:
             connections=[asdict(KeyStore(self._root/f'vault-{n}').identity()) if (self._root/f'vault-{n}'/'key.json').exists()
                          else asdict(self._config.specs[n].identity) if self._config else None for n in (0,1)]
@@ -431,6 +475,7 @@ class LiveService:
                         connections=connections,
                         vaults=[dict(configured=(self._root / f'vault-{n}' / 'key.json').is_file()) for n in range(2)],
                         running=self._running, trading_enabled=self._enabled,
+                        entry_cost_policy=projection(self._config),
                         checked=self._checked, state=self._state, warning=WARNING,
                         last_error=self._error, farming=dict(configured=bool(self._config and self._config.farming),policy=self._config.farming if self._config else None, infinite_supported=False, supported_deployments=['hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet']))
 

@@ -56,6 +56,32 @@ class LighterPrivate:
             raise Reject('account positions identity mismatch')
         return [dict(symbol=p.symbol,quantity=str(number(p.position)*p.sign)) for p in raw.accounts[0].positions]
 
+    async def account_fees(self):
+        """Own-account perpetual rates; official typed accountLimits, no generic RPC.
+
+        https://docs.lighter.xyz/api/account/accountlimits
+        Fee ticks use 1e6 per unit (100 ticks per basis point), as trade fees do.
+        """
+        import time
+        from dataclasses import asdict
+        self.authority.require_read(self.identity)
+        client=self.signer.api_client
+        if (self.accounts.api_client is not client
+                or client.configuration.host.rstrip('/')!=DEPLOYMENTS[self.identity.deployment][0]
+                or self.signer.url!=DEPLOYMENTS[self.identity.deployment][0]
+                or self.signer.account_index!=int(self.identity.account)):
+            raise Reject('fee account/deployment mismatch')
+        raw=self._ok(await self._call(self.accounts.account_limits(
+            account_index=int(self.identity.account),authorization=self._auth(),_request_timeout=15)))
+        rates=[raw.current_maker_fee_tick,raw.current_taker_fee_tick]
+        if (any(type(v) is not int or not 0<=v<=10000 for v in rates)
+                or not isinstance(raw.user_tier,str) or not 1<=len(raw.user_tier)<=80):
+            raise Reject('unverified account fee ticks')
+        return dict(source='lighter.accountLimits',identity=asdict(self.identity),
+                    symbol=self.market.symbol,asset_id=self.market.market_id,product='linear_perpetual',
+                    unit='bps',maker_fee_bps=str(Decimal(rates[0])/100),
+                    taker_fee_bps=str(Decimal(rates[1])/100),tier=raw.user_tier,observed_at=time.time())
+
     async def open_orders(self):
         raw=self._ok(await self._call(self.signer.order_api.account_active_orders(
             authorization=self._auth(),account_index=int(self.identity.account))))

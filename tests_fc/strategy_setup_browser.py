@@ -25,13 +25,14 @@ def main():
     browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/opt/hermes/tools/chromium-1208/chrome-linux64/chrome'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process','--js-flags=--max-old-space-size=128'])
     page=browser.new_page(viewport={'width':1440,'height':1100})
     page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())
+    page.route_web_socket('**/*',lambda ws:ws.close())  # HTTP routing does not guard WebSockets.
     page.on('request',lambda r:requests.append(r.url.removeprefix(server.origin)))
     page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(server.origin);page.locator('#login [name=password]').fill('synthetic-owner-password');page.locator('#login button').click();expect(page.locator('#workspace')).to_be_visible()
     page.locator('#new-strategy').click();page.locator('#primary-deployment').select_option(CORE);page.locator('#hedge-deployment').select_option(RH)
     for n in (0,1):
      expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option('DOGE')
-    page.locator('#config [name=quantity]').fill('10');page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
+    page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5');page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
     before=len(requests);page.locator('#save-config').click();expect(page.locator('#config-message')).to_contain_text('Первая биржа')
     assert '/api/live/configure' not in requests[before:]
     assert page.locator('#config-message').evaluate('(e)=>e.closest("dialog").open')
@@ -41,7 +42,7 @@ def main():
     checks.append('missing connection: actionable modal error, zero configure requests, focus link')
     # API index error is handled before the request and refers to the right field.
     for n in (0,1):
-     page.locator(f'#leg-{n} [name=account]').fill(str(123+n));page.locator(f'#leg-{n} [name=signer]').fill(('a' if n==0 else 'b')*64)
+     page.locator(f'#leg-{n} [name=account]').fill(str(123+n))
     page.locator('#tab-trade').click();page.locator('#new-strategy').click()
     for n in (0,1):
      expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option('DOGE')
@@ -64,12 +65,18 @@ def main():
     for n in (0,1):
      expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option('DOGE')
     page.locator('#config [name=label]').fill('core-rh-regression');page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
+    for name,value in [('quantity','0'),('per_order_step',''),('per_order_step','11'),('per_order_step','0.01')]:
+     page.locator(f'#config [name={name}]').fill(value);before=len(requests)
+     page.locator('#save-config').click();expect(page.locator('#config-message')).to_contain_text('общий объём')
+     assert '/api/live/configure' not in requests[before:]
+     page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5')
+    checks.append('invalid total/empty or oversized step/over 100 steps: actionable error before fetch')
     before=len(requests);page.locator('#market-search-0').fill('no-match');page.locator('#market-search-button-0').click()
     expect(page.locator('#market-search-status-0')).to_contain_text('Ничего не найдено');assert page.locator('#pair-select-0').input_value()=='DOGE'
     expect(page.locator('#save-config')).to_be_enabled();assert not any('/markets/' in r or r=='/api/live/configure' for r in requests[before:])
     assert page.locator('#pair-select-1').input_value()=='DOGE'
     page.locator('#market-search-0').fill('doge');page.locator('#market-search-0').press('Enter')
-    expect(page.locator('#market-search-status-0')).to_contain_text('Найдено: 1')
+    expect(page.locator('#market-search-status-0')).to_have_text('')
     checks.append('per-venue search, no-results/Enter, selection/quote preserved, zero catalog/configure fetch')
     page.set_viewport_size({'width':390,'height':844});assert page.locator('#strategy-modal').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
     page.screenshot(path=str(out/'modal-mobile.png'),full_page=True);page.set_viewport_size({'width':1440,'height':1100})

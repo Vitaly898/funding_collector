@@ -15,9 +15,9 @@ def offline_config(**overrides):
     from funding_collector.live import Identity
     identities = [Identity('hyperliquid-mainnet-native', '0x'+'11'*20, '0x'+'22'*20),
                   Identity('lighter-core-mainnet', '123', 'a'*64, 4)]
-    values = dict(lifetime=30, poll_seconds=.01, farming=None,
+    values = dict(lifetime=30, poll_seconds=.01, farming=None, auto_cost=None,
                   intent={'id':'offline', 'side':'buy', 'quantity':'0.02'},
-                  specs=[SimpleNamespace(identity=identity, symbol='ETH') for identity in identities])
+                  specs=[SimpleNamespace(identity=identity, symbol='ETH', stepwise=None) for identity in identities])
     values.update(overrides)
     return SimpleNamespace(**values)
 

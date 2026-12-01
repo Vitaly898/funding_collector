@@ -25,6 +25,7 @@ def main():
                 browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/opt/hermes/tools/chromium-1208/chrome-linux64/chrome'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process'])
                 page=browser.new_page(viewport={'width':1440,'height':1100})
                 page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())
+                page.route_web_socket('**/*',lambda ws:ws.close())  # HTTP routing does not guard WebSockets.
                 page.on('request',lambda r:requests.append(r.url));page.on('pageerror',lambda e:errors.append(str(e)))
                 page.goto(server.origin)
                 page.locator('#login [name=password]').fill('synthetic-owner-password');page.locator('#login button').click()
@@ -33,12 +34,18 @@ def main():
                 for n,leg in enumerate(config()['legs']):
                     for field in ('account','signer','api_key_index'):
                         value=leg['identity'][field]
-                        if value is not None:page.locator(f'#leg-{n} [name={field}]').fill(str(value))
+                        if value is not None:
+                            control=page.locator(f'#leg-{n} [name={field}]')
+                            if field=='signer':
+                                # Public-identity fixture only: this catalog/configure suite
+                                # deliberately does not encrypt credentials or test onboarding.
+                                control.evaluate('(el,value)=>el.value=value',str(value))
+                            else:control.fill(str(value))
                 page.locator('#tab-trade').click();page.locator('#new-strategy').click()
                 expect(page.locator('#pair-select-0 option[value=XRP]')).to_have_count(1)
                 expect(page.locator('#pair-select-1 option[value=DOGE]')).to_be_enabled()
                 page.locator('#pair-select-0').select_option('XRP');page.locator('#pair-select-1').select_option('DOGE')
-                page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=label]').fill('dynamic-browser')
+                page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5');page.locator('#config [name=label]').fill('dynamic-browser')
                 expect(page.locator('#market-status')).to_contain_text('без списка разрешённых тикеров')
                 page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
                 assert not any('/api/live/configure' in u for u in requests)

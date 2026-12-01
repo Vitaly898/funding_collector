@@ -1,4 +1,5 @@
-"""Real localhost browser -> Auth/KeyStore/spawned signers/FarmingWorker.
+"""New UI farming refusal, then explicit persisted-legacy FarmingWorker replay.
+Real localhost browser -> Auth/KeyStore/spawned signers, not a NEW UI feature.
 Synthetic venue acceptance only. All non-loopback transport denied.
 """
 import json
@@ -37,6 +38,7 @@ def main():
                 browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/opt/hermes/tools/chromium-1208/chrome-linux64/chrome'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--disable-extensions','--no-zygote','--single-process'],timeout=30000)
                 page=browser.new_page(viewport={'width':1440,'height':1100})
                 page.route('**/*',lambda route:route.continue_() if route.request.url.startswith(server.origin+'/') else route.abort())
+                page.route_web_socket('**/*',lambda ws:ws.close())  # HTTP routing does not guard WebSockets.
                 page.on('request',lambda r:requests.append(r.url.split('?')[0]))
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 page.goto(server.origin);expect(page.locator('#login-panel')).to_be_visible()
@@ -46,13 +48,17 @@ def main():
                 page.locator('#new-strategy').click();page.locator('#volume-farming summary').click()
                 expect(page.locator('#farming-enabled')).not_to_be_checked()
                 expect(page.locator('[name=hold_seconds]')).to_be_disabled()
-                page.locator('#farming-enabled').check()
-                expect(page.locator('[name=hold_seconds]')).to_be_enabled()
-                page.locator('#primary-deployment').select_option('entropy-mainnet-io')
-                expect(page.locator('#farming-enabled')).to_be_disabled();expect(page.locator('#farming-enabled')).not_to_be_checked()
-                page.locator('#primary-deployment').select_option('hyperliquid-mainnet-native');page.locator('#farming-enabled').check()
-                checks.append('opt-in disabled by default; unsupported venue disables and clears opt-in')
-                page.locator('[name=max_cycles]').fill('2');page.locator('[name=min_delay_seconds]').fill('5');page.locator('[name=max_delay_seconds]').fill('5')
+                for select in ('#primary-deployment','#hedge-deployment'):
+                    deployments=page.locator(select+' option').evaluate_all('(els)=>els.map(e=>e.value)')
+                    for dep in deployments:
+                        page.locator(select).select_option(dep)
+                        expect(page.locator('#farming-enabled')).to_be_disabled()
+                        expect(page.locator('#farming-enabled')).not_to_be_checked()
+                        for name in ('hold_seconds','min_delay_seconds','max_delay_seconds','max_cycles','max_turnover','max_fees'):
+                            expect(page.locator('[name='+name+']')).to_be_disabled()
+                page.locator('#primary-deployment').select_option('hyperliquid-mainnet-native')
+                page.locator('#hedge-deployment').select_option('lighter-core-mainnet')
+                checks.append('NEW UI: farming unavailable for every venue on either leg, including native/Core/RH; no enabled policy controls')
                 page.locator('#farming-enabled').scroll_into_view_if_needed()
                 page.screenshot(path=str(OUT/'farming-controls-desktop.png'),full_page=True)
                 page.set_viewport_size({'width':390,'height':844})
@@ -62,25 +68,46 @@ def main():
                 page.set_viewport_size({'width':1440,'height':1100})
                 page.locator('#close-strategy').click();page.locator('#tab-connections').click()
                 for n,leg in enumerate(config()['legs']):
-                    for name in ['account','signer','api_key_index']:
+                    for name in ['account','api_key_index']:
                         v=leg['identity'][name]
                         if v is not None:page.locator('#leg-'+str(n)+' [name='+name+']').fill(str(v))
+                    form=page.locator('#setup-'+str(n));form.locator('[name=secret]').fill(KEYS[n]);form.locator('[name=passphrase]').fill(PASSWORD)
+                    with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
+                    assert response.value.status==200
+                    expect(page.locator('#leg-'+str(n)+' [name=signer]')).to_have_value(leg['identity']['signer'])
                 page.locator('#tab-trade').click();page.locator('#new-strategy').click()
                 expect(page.locator('#pair-select-0 option[value=ETH]')).to_have_count(1);expect(page.locator('#pair-select-1 option[value=ETH]')).to_have_count(1)
                 for n in range(2):page.locator('#pair-select-'+str(n)).select_option('ETH')
-                page.locator('#config [name=quantity]').fill('0.02');page.locator('#config [name=label]').fill('farming-browser')
-                page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
+                page.locator('#config [name=quantity]').fill('0.02');page.locator('#config [name=per_order_step]').fill('0.02');page.locator('#config [name=label]').fill('farming-browser')
+                with page.expect_response('**/api/live/quote') as quote_response:page.locator('#quote').click()
+                assert quote_response.value.status==200
+                quote=quote_response.value.json()
+                expect(page.locator('#save-config')).to_be_enabled()
                 with page.expect_response('**/api/live/configure') as response:page.locator('#save-config').click()
                 assert response.value.status==200
                 payload=json.loads(response.value.request.post_data)['config']
-                assert payload['farming']==dict(hold_seconds=60,min_delay_seconds=5,max_delay_seconds=5,max_cycles=2,max_turnover='25000',max_fees='1')
+                assert payload['version']==2 and 'farming' not in payload
                 assert payload['legs'][0]['asset_id']==17 and payload['legs'][1]['asset_id']==89
-                checks.append('real configure HTTP payload includes exact bounded farming policy and metadata IDs')
-                page.locator('#tab-connections').click()
-                for n,key in enumerate(KEYS):
-                    form=page.locator('#setup-'+str(n));form.locator('[name=secret]').fill(key);form.locator('[name=passphrase]').fill(PASSWORD)
-                    with page.expect_response('**/api/live/prepare') as response:form.locator('button').click()
-                    assert response.value.status==200
+                checks.append('NEW UI: real configure HTTP emits auto-cost v2 without farming and with exact metadata IDs')
+                # Exercise the real exported serializer without changing disabled
+                # DOM controls: even a forged opt-in cannot produce a policy.
+                import subprocess
+                builder=subprocess.run(['node','-e',"const a=require('./funding_collector/live_ui/app.js'); for(const mode of [undefined,'legacy','DN_PRIVATE_STEPWISE_PAIR_COST_V2']) { let refused=false; try {a.buildFarmingPolicy({farming_enabled:'on',mode});} catch(e) {refused=e.message==='UNSUPPORTED_FARMING';} if(!refused)process.exit(1); }"],capture_output=True,text=True,check=True,timeout=10)
+                checks.append('NEW serializer: forged farming opt-in/mode flags rejected, not a hidden legacy UI mode')
+
+                # INTERNAL PERSISTED-LEGACY FIXTURE ONLY, not a NEW UI feature.
+                legacy=json.loads(json.dumps(payload));legacy['version']=1
+                legacy['intent']={k:payload['intent'][k] for k in ('id','quantity','side')}
+                for n,name in enumerate(('primary','hedge')):
+                    legacy['intent'][name+'_price']=quote['legs'][n]['price']
+                    legacy['intent'][name+'_reference']=quote['legs'][n]['reference']
+                legacy['farming']=dict(hold_seconds=60,min_delay_seconds=5,max_delay_seconds=5,max_cycles=2,max_turnover='25000',max_fees='1')
+                server.service.configure(legacy)
+                assert json.loads((root/'config.json').read_text())==legacy
+                page.reload();expect(page.locator('#workspace')).to_be_visible()
+                assert not server.service.status()['running'] and not server.service.status()['trading_enabled']
+                assert not (root/'worker').exists()
+                checks.append('LEGACY persisted fixture: exact bounded farming policy and quoted metadata; reload never auto-arms')
                 assert all((root/f'vault-{n}'/'key.json').exists() for n in range(2))
                 checks.append('actual encrypted KeyStore with synthetic keys')
                 page.locator('#tab-trade').click();page.locator('#strategy-list button').click()
@@ -114,6 +141,9 @@ def main():
                 state=server.service.status();assert not state['running'] and not state['trading_enabled']
                 assert state['state']['residual_base']=='0.00'
                 from decimal import Decimal
+                assert state['state']['fees_by_currency']=={'USDC':'0.08'}
+                assert state['state']['farming']['cycle']==2
+                assert Decimal(state['state']['farming']['turnover_reserved'])<=Decimal(legacy['farming']['max_turnover'])
                 assert all(Decimal(state['state']['analytics'][leg]['signed_base'])==0 for leg in ('primary','hedge'))
                 for n in range(2):
                     orders=json.loads((root/f'signer-{n}'/'fake-exchange.json').read_text())
@@ -128,7 +158,7 @@ def main():
                 assert not server.service.status()['trading_enabled'];checks.append('logout locks authority and clears secrets; no browser storage')
                 assert not errors,errors;assert all(u.startswith(server.origin+'/') for u in requests)
                 browser.close()
-            result=dict(checks=checks,passed=len(checks),elapsed_seconds=round(time.monotonic()-started,3),page_errors=errors,mode='REAL_LOCALHOST_AUTH_KEYSTORE_SPAWNED_SIGNER_WORKER_SYNTHETIC_VENUES',clock='test-only offset; real monotonic authority expiry unchanged')
+            result=dict(checks=checks,passed=len(checks),elapsed_seconds=round(time.monotonic()-started,3),page_errors=errors,mode='LEGACY_PERSISTED_FARMING_COMPAT_NOT_NEW_UI_FEATURE',legacy_fixture=True,new_ui_farming='unavailable_all_venues',clock='test-only offset; real monotonic authority expiry unchanged')
             (OUT/'results.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n');print(json.dumps(result,ensure_ascii=False))
         finally:server.shutdown();server.server_close();thread.join(3)
 

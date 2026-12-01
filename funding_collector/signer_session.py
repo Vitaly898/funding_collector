@@ -36,6 +36,7 @@ class SessionSpec:
     artifacts: str
     fee_rate_cap: str | None = None
     allow_close: bool = False
+    stepwise: dict | None = None
 
     def __post_init__(self):
         asset=self.asset_id
@@ -55,6 +56,17 @@ class SessionSpec:
         return Authority(self.identity,self.symbol,self.asset_id,self.max_quantity,self.max_notional,self.max_slippage_bps,allow_close=self.allow_close)
 
 
+def stepwise_budget(spec):
+    """Bind all approved scope and cost assumptions, not only aggregate totals."""
+    import hashlib
+    from dataclasses import asdict
+    from decimal import ROUND_CEILING
+    policy=spec.stepwise['policy']
+    digest=hashlib.sha256(json.dumps(asdict(spec),sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return dict(grant_id=digest,total_quantity=policy['total_target'],total_notional=spec.max_notional,
+                max_orders=int((number(policy['total_target'])/number(policy['per_order_step'])).to_integral_value(rounding=ROUND_CEILING)))
+
+
 def _send(conn, value):
     raw=json.dumps(value,separators=(',',':')).encode()
     if len(raw)>LIMIT:raise Reject('signer frame too large')
@@ -63,6 +75,96 @@ def _send(conn, value):
 
 def _receive(conn):
     return json.loads(conn.recv_bytes(LIMIT))
+
+
+class StepwiseFillProof:
+    """Child-owned authenticated observations, bound to the exact reserved grant.
+
+    No RPC accepts evidence. Status and trades come from the scoped adapter, and
+    FULL sqlite commits survive signer restart. Contradictions poison evidence;
+    neither ACKs nor positions nor a parent-provided flag can confirm execution.
+    """
+    def __init__(self, spec, ledger):
+        self.spec, self.db = spec, ledger.db
+        self.grant = stepwise_budget(spec)['grant_id']
+        self.db.execute('CREATE TABLE IF NOT EXISTS stepwise_fills (id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
+        self.db.commit()
+
+    def save(self, ident, evidence):
+        self.db.execute('INSERT OR REPLACE INTO stepwise_fills VALUES (?,?)',
+                        (ident, json.dumps(evidence, sort_keys=True)))
+        self.db.commit()
+
+    def invalidate(self, *, client=None, order_id=None):
+        for ident, raw in self.db.execute('SELECT id, evidence FROM stepwise_fills').fetchall():
+            e = json.loads(raw)
+            if ident == client or (order_id is not None and e.get('order_id') == str(order_id)):
+                e.update(confirmed=False, invalid=True)
+                self.save(ident, e)
+
+    def status(self, ident, status):
+        row = self.db.execute('SELECT request FROM orders WHERE id=?', (ident,)).fetchone()
+        if row is None: raise Reject('status outside reserved child scope')
+        old = self.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?', (ident,)).fetchone()
+        e: dict = json.loads(old[0]) if old else dict(grant=self.grant, request=row[0], trades={}, invalid=False)
+        oid = status.get('order_id')
+        oid = str(oid) if oid is not None else None
+        filled = status.get('filled_base')
+        filled = str(number(filled)) if filled is not None else None
+        if (e['grant'] != self.grant or e['request'] != row[0]
+                or ('order_id' in e and e['order_id'] != oid)
+                or (filled is not None and (number(filled) < sum((number(f['quantity']) for f in e['trades'].values()), number('0'))
+                                            or number(filled) > number(json.loads(row[0])['quantity'])))):
+            e['invalid'] = True
+        if e.get('confirmed') and str(status['status']).lower() != 'filled': e['invalid'] = True
+        e.update(status=str(status['status']).lower(), order_id=oid, filled_base=filled, confirmed=False)
+        self.save(ident, e)
+        if e['invalid']: raise Reject('changed authoritative order identity/history')
+
+    def fills(self, order_id, rows):
+        matches = [(ident, json.loads(raw)) for ident, raw in
+                   self.db.execute('SELECT id, evidence FROM stepwise_fills')
+                   if json.loads(raw).get('order_id') == str(order_id)]
+        if len(matches) != 1: raise Reject('fills require one authenticated reserved order status')
+        ident, e = matches[0]
+        try:
+            if e['invalid']: raise Reject('invalidated fill history')
+            current = {r['id']: dict(r) for r in rows}
+            if len(current) != len(rows) or any(not k for k in current): raise Reject('duplicate/missing trade ID')
+            for key, old in e['trades'].items():
+                new = current.get(key)
+                economic = lambda f: {k: v for k, v in f.items() if k != 'executed_at'}
+                if new is None or economic(old) != economic(new): raise Reject('trade history lost/changed')
+                if 'executed_at' in old:
+                    if 'executed_at' in new and old['executed_at'] != new['executed_at']: raise Reject('trade time changed')
+                    new['executed_at'] = old['executed_at']
+            for other, raw in self.db.execute('SELECT id, evidence FROM stepwise_fills'):
+                if other != ident and set(current).intersection(json.loads(raw)['trades']): raise Reject('trade reused across children')
+            target = number(json.loads(e['request'])['quantity'], True)
+            total = sum((number(f['quantity'], True) for f in current.values()), number('0'))
+            if total > target: raise Reject('trade overfill')
+            reported = e['filled_base']
+            complete = e['status'] == 'filled' and total == target
+            if complete and reported is not None and number(reported) != target:
+                raise Reject('status/trade conservation mismatch')
+            e.update(trades=current, confirmed=complete)
+            self.save(ident, e)
+        except Exception:
+            self.invalidate(client=ident)
+            raise
+
+
+def require_stepwise_fill_proof(db, spec, ident, request):
+    """Read-only boundary check; old/absent evidence is never a confirmation."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stepwise_fills'").fetchone():
+        raise Reject('child has no authenticated full-fill proof')
+    row = db.execute('SELECT evidence FROM stepwise_fills WHERE id=?', (ident,)).fetchone()
+    if row is None: raise Reject('child has no authenticated full-fill proof')
+    e = json.loads(row[0])
+    if (e['grant'] != stepwise_budget(spec)['grant_id'] or json.loads(e['request']) != request
+            or not e['confirmed'] or e['invalid'] or e['status'] != 'filled' or e['order_id'] is None
+            or sum((number(f['quantity'], True) for f in e['trades'].values()), number('0')) != number(request['quantity'], True)):
+        raise Reject('child lacks exact authenticated full-fill proof')
 
 
 def _child(conn, spec, factory, until, parent_pid, read_only=False):
@@ -78,18 +180,41 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
         timer.daemon=True;timer.start()
         secret=bytearray(conn.recv_bytes(MAX_SECRET_BYTES))
         async def run_bridge(bridge,snapshot):
+            proof = None
+            fee_observation = None
             if not read_only:
                 bridge.authority.arm(ACK,lifetime=max(1,min(900,int(until-time.monotonic()))))
             m=bridge.market
             if (bridge.identity!=spec.identity or (m.symbol,m.market_id)!=(spec.symbol,spec.asset_id)):
                 raise Reject('factory scope mismatch')
+            if not read_only and getattr(getattr(bridge, 'ledger', None), 'budget', None) and not spec.stepwise:
+                raise Reject('saved aggregate grant requires identical stepwise authorization')
+            if spec.stepwise and not read_only:
+                from decimal import ROUND_CEILING
+                from .supervised import public_snapshot
+                from .live import Identity
+                counter_data=dict(spec.stepwise['counter'])
+                counter_data['identity']=Identity(**counter_data['identity'])
+                counter_spec=SessionSpec(**counter_data)
+                def grant_guard(order):
+                    if spec.stepwise.get('server_auto'):
+                        from .entry_cost_policy import require_fee_bound
+                        require_fee_bound(spec,fee_observation)
+                    own=snapshot();counter=public_snapshot(counter_spec)
+                    step = validate_stepwise_order(spec,bridge,own,counter,order)
+                    validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
+                    validate_snapshot(bridge,own,order)
+                    bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
+                bridge.ledger.bind_budget(stepwise_budget(spec),guard=grant_guard)
+                proof = StepwiseFillProof(spec, bridge.ledger)
             _send(conn,dict(ok=True,market=dict(symbol=m.symbol,market_id=m.market_id,size_step=str(m.size_step))))
             while time.monotonic()<until:
                 request=_receive(conn)
+                method, arg = None, None
                 try:
                     if not isinstance(request,dict) or set(request)!={'method','arg'}:raise Reject('typed RPC required')
                     method,arg=request['method'],request['arg']
-                    if read_only and method not in ('positions','open_orders','registration'):
+                    if read_only and method not in ('positions','open_orders','registration','account_fees'):
                         raise Reject('read-only signer forbids execution')
                     if method=='submit':
                         if not isinstance(arg,dict) or set(arg)!=set(Order.__dataclass_fields__):raise Reject('typed order required')
@@ -97,6 +222,9 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                         bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                         # Guard is implemented below; hydration tests never contact network.
                         validate_snapshot(bridge,snapshot(),order)
+                        if spec.stepwise and spec.stepwise.get('server_auto'):
+                            from .entry_cost_policy import read_fees, require_fee_bound
+                            fee_observation=require_fee_bound(spec,await read_fees(bridge,spec))
                         result=await bridge.submit(order)
                         # ACK only, never return arbitrary SDK payload/tx signature/auth.
                         result={k:result[k] for k in ('status','filled_base','order_id','client_order_index') if k in result}
@@ -105,13 +233,21 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                     elif method=='registration' and arg is None:
                         await bridge.registration()
                         result=True
+                    elif method=='account_fees' and arg is None:
+                        from .entry_cost_policy import read_fees
+                        result=await read_fees(bridge,spec)
                     elif method in ('positions','open_orders') and arg is None:
                         result=await getattr(bridge,method)()
                         if method=='positions':result=[dict(symbol=r['symbol'],quantity=str(number(r['quantity']))) for r in result]
                         else:result=[{} for _ in result]  # worker needs only emptiness
                     elif method=='order_status' and isinstance(arg,str) and len(arg)<=80:
-                        result=await bridge.order_status(arg)
-                        result={k:result[k] for k in ('status','order_id','filled_base') if k in result}
+                        try:
+                            result=await bridge.order_status(arg)
+                            result={k:result[k] for k in ('status','order_id','filled_base') if k in result}
+                            if proof: proof.status(arg, result)
+                        except Exception:
+                            if proof: proof.invalidate(client=arg)
+                            raise
                     elif method=='fills' and type(arg) in (int,str):
                         rows=await bridge.fills(arg)
                         fee_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(spec.identity.deployment,'USDC')
@@ -121,9 +257,11 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                         for source,fill in zip(rows,result):
                             if source.get('executed_at') is not None:
                                 fill['executed_at']=str(number(source['executed_at'],True))
+                        if proof: proof.fills(arg, result)
                     else:raise Reject('operation not allowlisted')
                     _send(conn,dict(ok=True,result=result))
                 except Exception:
+                    if proof and method == 'fills': proof.invalidate(order_id=arg)
                     _send(conn,dict(ok=False))  # never serialize exception strings
         async def serve():
             try:
@@ -144,6 +282,107 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
         try:_send(conn,dict(ok=False))
         except BaseException:pass
     finally:conn.close()
+
+
+def validate_stepwise_order(spec, bridge, own, counter, order):
+    """Signer-side fresh pair-cost gate and exact deterministic child scope."""
+    from .stepwise import quantities,price_step
+    from .stepwise_worker import client_id
+    g=spec.stepwise
+    if not g:raise Reject('explicit stepwise grant required')
+    counter_spec=g['counter'];cm=counter[0]
+    if (cm.symbol,cm.market_id)!=(counter_spec['symbol'],counter_spec['asset_id']):raise Reject('countervenue metadata identity changed')
+    plan=quantities(g['policy'],(own[0],cm))
+    matches=[n for n in range(len(plan)) if order.client_id==client_id(g['scope'],g['intent_id'],n,g['role'])]
+    if len(matches)!=1:raise Reject('order outside exact deterministic child grant')
+    step=matches[0];primary=g['role']=='primary'
+    side=g['side'] if primary else ('sell' if g['side']=='buy' else 'buy')
+    if (order.side!=side or order.quantity!=plan[step] or order.reduce_only
+            or order.kind!=('LIMIT' if primary else 'MARKET')):raise Reject('child role/quantity mismatch')
+    if primary:
+        quote=price_step(g['policy'],g['side'],order.quantity,own,counter,deployment=spec.identity.deployment)
+        if quote is None or (side=='buy' and order.price>quote['primary_price']) or (side=='sell' and order.price<quote['primary_price']):
+            raise Reject('fresh after-cost entry edge outside grant')
+    return step
+
+
+def paired_stepwise_spec(spec):
+    """Reconstruct the reciprocal immutable grant, including its original journal."""
+    from dataclasses import asdict, replace
+    from .live import Identity
+    data = dict(spec.stepwise['counter'])
+    data['identity'] = Identity(**data['identity'])
+    grant = dict(spec.stepwise, role='hedge' if spec.stepwise['role']=='primary' else 'primary',
+                 counter=asdict(replace(spec, stepwise=None)))
+    return replace(SessionSpec(**data), stepwise=grant)
+
+
+def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confirmed=False):
+    """Read only the exact bound counter journal; absence is NOT an empty grant."""
+    import sqlite3
+    from pathlib import Path
+    root = Path(spec.journal)
+    path = root/'orders.sqlite3'
+    if root.is_symlink() or path.is_symlink() or not path.is_file():
+        raise Reject('counter grant journal unavailable; no maker')
+    db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)
+    try:
+        scope = db.execute('SELECT value FROM scope WHERE id=1').fetchone()
+        if not scope or json.loads(scope[0]) != list(spec.identity.nonce_scope):
+            raise Reject('counter journal scope mismatch')
+        has_budget = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budget'").fetchone()
+        budget = db.execute('SELECT value FROM budget WHERE id=1').fetchone() if has_budget else None
+        if budget is None and allow_unbound_empty and not db.execute('SELECT 1 FROM orders').fetchone():
+            return []  # read-only account-check can have initialized an empty legacy ledger
+        if not budget or json.loads(budget[0]) != stepwise_budget(spec):
+            raise Reject('counter immutable grant mismatch')
+        rows = [(ident, json.loads(raw), status) for ident, raw, status in
+                db.execute('SELECT id, request, status FROM orders')]
+        if require_confirmed:
+            for ident, request, _ in rows: require_stepwise_fill_proof(db, spec, ident, request)
+        return rows
+    finally:
+        db.close()
+
+
+def validate_stepwise_reservation(spec, ledger, own, counter, order, step):
+    """Called inside own BEGIN IMMEDIATE, before reserve/sign/send.
+
+    Both journals must already be bound. Hedge n requires fully confirmed primary n;
+    primary n requires exactly n fully confirmed predecessors on BOTH legs. Thus a
+    concurrent hedge cannot consume the checked remainder before primary n is
+    committed (and a second primary writer cannot acquire the owned ledger).
+    PENDING/UNKNOWN never free budget and block a new maker. No counter writer
+    is instantiated and no lock is dropped to read its committed observations.
+    """
+    from .stepwise import quantities, check_remaining_budget
+    from .stepwise_worker import client_id
+    paired = paired_stepwise_spec(spec)
+    own_rows = [(ident, json.loads(raw), status) for ident, raw, status in
+                ledger.db.execute('SELECT id, request, status FROM orders')]
+    counter_rows = read_stepwise_reservations(paired, require_confirmed=True)
+    for ident, request, _ in own_rows:
+        require_stepwise_fill_proof(ledger.db, spec, ident, request)
+    primary = spec.stepwise['role']=='primary'
+    for leg, rows, count in ((spec, own_rows, step), (paired, counter_rows, step if primary else step+1)):
+        plan = quantities(leg.stepwise['policy'], (own[0], counter[0]))
+        expected = {client_id(leg.stepwise['scope'], leg.stepwise['intent_id'], n, leg.stepwise['role']): plan[n]
+                    for n in range(count)}
+        if len(rows)!=count or {ident for ident, _, _ in rows}!=set(expected):
+            raise Reject('nonsequential or ambiguous paired reservations')
+        side = leg.stepwise['side']
+        if leg.stepwise['role']=='hedge': side = 'sell' if side=='buy' else 'buy'
+        for ident, request, status in rows:
+            if (status in ('PENDING','UNKNOWN','REJECTED') or number(request['quantity'], True)!=expected[ident]
+                    or request['side']!=side or request['kind']!=('LIMIT' if leg.stepwise['role']=='primary' else 'MARKET')
+                    or request['reduce_only']!='False'):
+                raise Reject('unresolved or mismatched paired reservation')
+    check_remaining_budget(spec.authority(), order.quantity, order.price, [r for _, r, _ in own_rows])
+    if primary:
+        side = 'sell' if order.side=='buy' else 'buy'
+        depth = counter[1].walk(side, order.quantity, time.time(), 3)
+        counter[0].validate(order.quantity, depth['worst_price'])
+        check_remaining_budget(paired.authority(), order.quantity, depth['worst_price'], [r for _, r, _ in counter_rows])
 
 
 def make_close_quote(bridge, snapshot, arg):
@@ -255,6 +494,9 @@ class SignerSession:
     async def close_quote(self,side,quantity):return self._rpc('close_quote',dict(side=side,quantity=quantity))
     async def positions(self):return self._rpc('positions')
     async def registration(self):return self._rpc('registration')
+    async def account_fees(self):
+        from .entry_cost_policy import validate_fee_snapshot
+        return validate_fee_snapshot(self.spec,self._rpc('account_fees'))
     async def open_orders(self):return self._rpc('open_orders')
     async def order_status(self,client_id):return self._rpc('order_status',client_id)
     async def fills(self,order_id):return self._rpc('fills',order_id)
