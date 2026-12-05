@@ -134,7 +134,9 @@ def test_persisted_approval_tampering_is_rejected(tmp_path,monkeypatch,tamper):
         target=root/'original-policy.json';path.rename(target);path.symlink_to(target)
     else:
         saved=json.loads(path.read_text())
-        if tamper=='policy':saved['policy']['reserve_bps']='0'
+        if tamper=='policy':
+            assert saved['policy']['reserve_bps']!='1'
+            saved['policy']['reserve_bps']='1'
         else:saved['sources'][1]['identity']['account']='999'
         path.write_text(json.dumps(saved))
     with pytest.raises(Reject):LiveService(root)

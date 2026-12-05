@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 import time
 from .domain import Reject, number
-from .stepwise import MODE
+from .stepwise import MODE, DIRECTIONAL
 
 VERSION='SERVER_ENTRY_COST_V1'
 REQUEST_FIELDS={'mode','total_target','per_order_step','max_steps'}
@@ -73,12 +73,14 @@ def config_digest(raw):
     return hashlib.sha256(json.dumps(raw,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
 
 
-def materialize(config, raw, sources, *, fresh=True):
+def materialize(config, raw, sources, *, fresh=True, pricing_rule=DIRECTIONAL):
     if len(sources)!=2:raise Reject('two fee sources required')
     sources=[validate_fee_snapshot(s,r,fresh=fresh) for s,r in zip(config.specs,sources)]
     request=raw['intent']['stepwise'];quantity_plan(request)
     policy=dict(request,maker_fee_bps=sources[0]['maker_fee_bps'],taker_fee_bps=sources[1]['taker_fee_bps'],
                 reserve_bps=RESERVE_BPS,min_entry_edge_bps=MIN_ENTRY_EDGE_BPS)
+    if pricing_rule is not None:
+        policy.update(pricing_rule=pricing_rule,reserve_bps='0',min_entry_edge_bps='0')
     from .stepwise import validate_policy
     validate_policy(policy)
     original=tuple(replace(s,stepwise=None) for s in config.specs)
@@ -104,7 +106,10 @@ def load_approval(config, raw, root):
     if (not isinstance(saved,dict) or set(saved)!={'version','config_digest','sources','policy'}
             or saved['version']!=VERSION or saved['config_digest']!=config_digest(raw)):
         raise Reject('fee policy configuration mismatch')
-    resolved=materialize(config,raw,saved['sources'],fresh=False)
+    from .stepwise import validate_policy
+    validate_policy(saved['policy'])
+    resolved=materialize(config,raw,saved['sources'],fresh=False,
+                         pricing_rule=saved['policy'].get('pricing_rule'))
     if resolved.auto_cost!=saved:raise Reject('fee policy mismatch')
     return resolved
 

@@ -164,6 +164,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401,{'error':'authentication_required'})
             if refused:return self.reply(409,{'error':'operation_refused'})
             return self.reply(200,result)
+        if self.command=='GET' and path=='/api/live/entry-sources':
+            token=self.token('fc_session')
+            status,result=200,None
+            try:result=s.service.entry_sources()
+            except Reject:status,result=409,{'error':'operation_refused'}
+            except Exception:status,result=500,{'error':'operation_failed'}
+            # Original request authority fences success AND errors after slow reads.
+            with s.sessions.lock:
+                if s.sessions.validate(token)!=csrf:
+                    return self.reply(401,{'error':'authentication_required'})
+                return self.reply(status,result)
         if self.command=='GET' and path=='/api/live/status':return self.reply(200,s.service.status())
         operations={
             '/api/live/markets':('markets',{'primary','hedge'}),

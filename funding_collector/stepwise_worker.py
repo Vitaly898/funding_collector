@@ -33,9 +33,10 @@ def client_id(scope, intent_id, step, role):
 
 
 class StepwiseWorker(Worker):
-    def __init__(self, *args, snapshots, **kwargs):
+    def __init__(self, *args, snapshots, hedge_snapshot=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.snapshots = snapshots
+        self.hedge_snapshot = hedge_snapshot or (lambda: self.snapshots()[1])
         self._parent = None
 
     def add(self, intent):
@@ -185,7 +186,34 @@ class StepwiseWorker(Worker):
         complete = await self._observe(child, 'primary')
         if complete and state['status'] not in ('ATTENTION', 'UNKNOWN'):
             await self._owned_baseline(state)
+            if state['intent']['stepwise'].get('pricing_rule') == 'DIRECTIONAL_V1':
+                self._refresh_hedge(state, child)
             await self._submit(child, 'hedge')
+
+    def _refresh_hedge(self, state, child):
+        """Use current executable depth after fill; never wait for entry edge again.
+
+        Only an unsent IOC can be repriced. Its exact price is saved before the
+        existing write-ahead submission and remains inside the original grant.
+        """
+        from .stepwise import check_remaining_budget
+        if 'hedge' in child['orders']:
+            raise Reject('cannot reprice an attempted hedge')
+        sample = self.hedge_snapshot()
+        market, book, _ = sample
+        if (market.symbol, market.market_id) != (self.hedge.market.symbol, self.hedge.market.market_id):
+            raise Reject('fresh hedge scope mismatch')
+        quantity = number(child['primary_filled'], True)
+        side = 'sell' if state['intent']['side'] == 'buy' else 'buy'
+        depth = book.walk(side, quantity, time.time(), 3)
+        price = depth['worst_price']
+        market.validate(quantity, price)
+        reserved = [dict(quantity=c['intent']['quantity'], price=c['intent']['hedge_price'])
+                    for c in state['children'] if 'hedge' in c['orders']]
+        check_remaining_budget(self.hedge.authority, quantity, price, reserved, depth_price=price)
+        reference = (book.sides['bids'][0][0] + book.sides['asks'][0][0]) / 2
+        child['intent'].update(hedge_price=str(price), hedge_reference=str(reference))
+        self._save(state, 'hedge_refreshed_after_fill')
 
     async def _observe_hedge(self, state):
         child = state['children'][-1]

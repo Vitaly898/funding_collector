@@ -72,12 +72,13 @@ def main():
      page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5')
     checks.append('invalid total/empty or oversized step/over 100 steps: actionable error before fetch')
     before=len(requests);page.locator('#market-search-0').fill('no-match');page.locator('#market-search-button-0').click()
-    expect(page.locator('#market-search-status-0')).to_contain_text('Ничего не найдено');assert page.locator('#pair-select-0').input_value()=='DOGE'
-    expect(page.locator('#save-config')).to_be_enabled();assert not any('/markets/' in r or r=='/api/live/configure' for r in requests[before:])
+    expect(page.locator('#market-search-status-0')).to_contain_text('Ничего не найдено');expect(page.locator('#pair-select-0')).to_have_value('')
+    expect(page.locator('#save-config')).to_be_disabled();assert not any('/markets/' in r or r=='/api/live/configure' for r in requests[before:])
     assert page.locator('#pair-select-1').input_value()=='DOGE'
     page.locator('#market-search-0').fill('doge');page.locator('#market-search-0').press('Enter')
-    expect(page.locator('#market-search-status-0')).to_have_text('')
-    checks.append('per-venue search, no-results/Enter, selection/quote preserved, zero catalog/configure fetch')
+    expect(page.locator('#pair-select-0 option[value=DOGE]')).to_be_enabled();expect(page.locator('#pair-select-0')).to_have_value('')
+    checks.append('per-venue search/Enter clears nonmatching selection and quote; zero catalog/configure fetch')
+    page.locator('#pair-select-0').select_option('DOGE');page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
     page.set_viewport_size({'width':390,'height':844});assert page.locator('#strategy-modal').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
     page.screenshot(path=str(out/'modal-mobile.png'),full_page=True);page.set_viewport_size({'width':1440,'height':1100})
     with page.expect_response('**/api/live/configure') as response:page.locator('#save-config').click()

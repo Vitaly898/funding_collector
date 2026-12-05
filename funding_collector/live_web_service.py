@@ -188,6 +188,16 @@ class LiveService:
             finally:path.unlink(missing_ok=True)
             return self.status()
 
+    def entry_sources(self):
+        """Explicit read-only public observations; never initializes private sessions."""
+        with self._meta:
+            self._ensure_open()
+            if not hasattr(self, '_entry_source_directory'):
+                from .entry_sources import EntrySourceDirectory
+                self._entry_source_directory = EntrySourceDirectory()
+            directory = self._entry_source_directory
+        return directory.snapshot()
+
     def venue_markets(self, deployment):
         self._ensure_open()
         from .live_markets import MarketDirectory
@@ -301,6 +311,8 @@ class LiveService:
             config=replace(config,specs=tuple(replace(s,stepwise=None) for s in config.specs))
         sessions=open_sessions(config,self._root,session_factory=self._factory)
         try:
+            if not readonly:
+                for session in sessions:session.wake_event=self._wake
             with self._meta:
                 self._fence_epoch(epoch);self._sessions=sessions
             for s,p in zip(sessions,passphrases):
@@ -373,7 +385,9 @@ class LiveService:
             if self._config.auto_cost is not None and (not self._checked or not self._config.auto_cost):raise Reject('fees_unavailable')
             if self._state is not None and self._state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):raise Reject('task_locked')
             self._fence(epoch)
+            import multiprocessing
             self._halt=threading.Event();ready=threading.Event()
+            self._wake=multiprocessing.get_context('spawn').Event()
             timer=threading.Timer(self._config.lifetime,lambda:self.stop(_timer=timer))
             timer.daemon=True
             with self._meta:
@@ -417,6 +431,7 @@ class LiveService:
                 from .supervised import public_snapshot
                 worker_type=StepwiseWorker
                 worker_options['snapshots']=lambda:tuple((self._reader or public_snapshot)(spec) for spec in self._config.specs)
+                worker_options['hedge_snapshot']=lambda:(self._reader or public_snapshot)(self._config.specs[1])
             if self._config.farming:
                 from .farming import FarmingWorker
                 worker_type=FarmingWorker
@@ -426,6 +441,8 @@ class LiveService:
                 worker.arm(ACK,lifetime=self._config.lifetime)
                 try:
                     while not self._halt.is_set():
+                        # Clear before reading authoritative state, never after it.
+                        self._wake.clear()
                         self._fence(epoch)
                         if not all(s.alive for s in sessions):raise Reject('signer_expired')
                         if self._config.farming:
@@ -437,7 +454,7 @@ class LiveService:
                         with self._meta:self._state=projected
                         ready.set()
                         if state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):break
-                        await asyncio.to_thread(self._halt.wait,self._config.poll_seconds)
+                        await asyncio.to_thread(self._wake.wait,self._config.poll_seconds)
                 finally:worker.armed=False
         try:
             sessions=self._open(handoff.pop(),epoch,False)
@@ -490,6 +507,8 @@ class LiveService:
             timer=self._timer
             halt=getattr(self,'_halt',None)
             if halt:halt.set()
+            wake=getattr(self,'_wake',None)
+            if wake is not None:wake.set()
             thread=self._thread
             if thread is not None and thread.ident is None:
                 self._running=False

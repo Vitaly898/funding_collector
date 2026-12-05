@@ -6,6 +6,8 @@ The native signer library is process-global: one dedicated workload per process.
 """
 import asyncio
 import hashlib
+import threading
+import time
 from decimal import Decimal
 from .domain import Reject,number
 from .live import DEPLOYMENTS,OrderLedger
@@ -23,6 +25,8 @@ class LighterPrivate:
                 or market.contract_type!='linear_perpetual' or market.raw.get('market_type')!='perp'):
             raise Reject('Core SDK deployment/account/API-key/market mismatch')
         self.signer,self.accounts,self.identity,self.market,self.authority=signer,account_api,identity,market,authority
+        self._native_lock=threading.RLock()
+        self._order_stream=None
         self.ledger=OrderLedger(journal,identity)
         self.ledger.db.execute('CREATE TABLE IF NOT EXISTS client_map (n INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL)')
         self.ledger.db.commit()
@@ -32,9 +36,18 @@ class LighterPrivate:
 
     def _auth(self):
         self.authority.require_read(self.identity)
-        token,error=self.signer.create_auth_token_with_expiry(deadline=60,api_key_index=self.identity.api_key_index)
+        with self._native_lock:
+            token,error=self.signer.create_auth_token_with_expiry(deadline=60,api_key_index=self.identity.api_key_index)
         if error or not token:raise Reject('Core auth unavailable')
         return token
+
+    def start_order_stream(self, wake_event):
+        """Signer-local notifications only: all fill proof stays on the REST path."""
+        from .lighter_order_stream import OrderStream
+        if self._order_stream is not None:return
+        self._order_stream=OrderStream(self.identity.deployment,int(self.identity.account),
+            self.market.market_id,self._auth,lambda:time.monotonic()<self.authority._until,wake_event)
+        self._order_stream.start()
 
     def _mapped(self, client_id, *, create=False):
         db=self.ledger.db
@@ -102,6 +115,7 @@ class LighterPrivate:
 
     async def order_status(self, client_id):
         n=self._mapped(client_id)
+        if self._order_stream is not None:self._order_stream.track(n)
         active=self._ok(await self._call(self.signer.order_api.account_active_orders(
             authorization=self._auth(),account_index=int(self.identity.account),market_id=self.market.market_id)))
         rows=list(active.orders)+await self._pages(self.signer.order_api.account_inactive_orders,'orders',market_id=self.market.market_id)
@@ -136,15 +150,20 @@ class LighterPrivate:
         self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
         self.market.validate(order.quantity,order.price)
         n=self._mapped(order.client_id,create=True)
+        if self._order_stream is not None:self._order_stream.track(n)
         # Before any new signature fetch authoritative nextNonce. Never retry a reserved ID.
         raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),
                                                         api_key_index=self.identity.api_key_index)))
+        self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
         nonce=self.ledger.reserve(order,raw.nonce)
         base=order.quantity/self.market.size_step;px=order.price/self.market.price_step
         if base!=base.to_integral_value() or px!=px.to_integral_value() or not 0 < px < 2**32 or not 0 < base < 2**63:
             raise Reject('Core integer price/base units overflow')
         try:
-            tx_type,tx_info,tx_hash,error=self.signer.sign_create_order(market_index=self.market.market_id,
+            self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
+            with self._native_lock:
+                self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
+                tx_type,tx_info,tx_hash,error=self.signer.sign_create_order(market_index=self.market.market_id,
                 client_order_index=n,base_amount=int(base),price=int(px),is_ask=order.side=='sell',
                 order_type=0 if order.kind=='LIMIT' else 1,time_in_force=2 if order.kind=='LIMIT' else 0,
                 reduce_only=order.reduce_only,trigger_price=0,order_expiry=-1 if order.kind=='LIMIT' else 0,
@@ -152,6 +171,7 @@ class LighterPrivate:
                 self_trade_behavior_mode=0,self_trade_equality_mode=0,skip_nonce=0,
                 nonce=nonce,api_key_index=self.identity.api_key_index)
             if error or not tx_info:raise ValueError('signing failed')
+            self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
             raw=await self._call(self.signer.tx_api.send_tx(tx_type=tx_type,tx_info=tx_info))
             self._ok(raw)
             self.ledger.status(order.client_id,'ACK_ONLY')
@@ -161,4 +181,6 @@ class LighterPrivate:
             return dict(status='UNKNOWN',filled_base=None,client_order_index=n)
 
     def close(self):
+        stream,self._order_stream=self._order_stream,None
+        if stream is not None:stream.close()
         self.ledger.close()
