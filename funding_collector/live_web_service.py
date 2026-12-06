@@ -11,6 +11,7 @@ import stat
 import threading
 
 from .domain import Reject
+from .execution_log import lifecycle, emit_lifecycle
 
 WARNING = 'possible_remaining_exposure: lock does not cancel orders or flatten positions'
 
@@ -106,6 +107,9 @@ class LiveService:
         result={k:s[k] for k in ('status','phase','intent','primary_filled','hedge_filled','residual_base')}
         result['fees_by_currency']={k:str(number(v)) for k,v in s.get('fees_by_currency',{}).items() if k in ('USD','USDC','USDT')}
         result['fills']={label:[dict({k:r[k] for k in ('id','quantity','price','fee','fee_currency')},executed_at=r.get('executed_at')) for r in s['fills'][label]] for label in ('primary','hedge')}
+        from .execution_failure import validate_failure
+        failure=validate_failure(s.get('failure'))
+        if failure is not None:result['failure']=failure
         result['analytics']=strategy_analytics(s)
         result['journal']=[{k:e[k] for k in ('sequence','event','at')} for e in s['journal']]
         if loaded:
@@ -362,6 +366,7 @@ class LiveService:
             with self._meta:
                 if self._runtime_lease is not runtime[1] or not self._runtime_ready(runtime[0]):raise Reject('runtime_locked')
 
+    @lifecycle('preflight_started', 'preflight_succeeded', 'preflight_refused')
     def check(self,passphrases,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None):
         import asyncio
         from .domain import number
@@ -431,6 +436,7 @@ class LiveService:
         import hashlib
         return hashlib.sha256((self._root/'config.json').read_bytes()).hexdigest()
 
+    @lifecycle(succeeded='launch_accepted', refused='start_refused')
     def launch(self, strategy_id, positions_flat_confirmed, *, authority_id, epoch):
         """The checkbox authorizes a fresh preflight; it is never evidence of flatness."""
         from .domain import number
@@ -465,6 +471,7 @@ class LiveService:
             passwords.clear()
             with self._meta:self._clear_runtime()
 
+    @lifecycle(refused='start_refused')
     def start(self,passphrases,confirmation,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None):
         from .signer_session import ACK
         import time
@@ -540,6 +547,7 @@ class LiveService:
                 if self._config.farming: worker.add_farming(self._config.intent,self._config.farming)
                 else: worker.add(self._config.intent)
                 worker.arm(ACK,lifetime=self._config.lifetime)
+                emit_lifecycle('worker_started')
                 try:
                     while not self._halt.is_set():
                         # Clear before reading authoritative state, never after it.
@@ -554,7 +562,9 @@ class LiveService:
                             projected=self._project(state)
                         with self._meta:self._state=projected
                         ready.set()
-                        if state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):break
+                        if state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):
+                            emit_lifecycle('worker_failed' if state['status'] in ('UNKNOWN','ATTENTION') else 'worker_finished')
+                            break
                         await asyncio.to_thread(self._wake.wait,self._config.poll_seconds)
                 finally:worker.armed=False
         try:
@@ -562,6 +572,7 @@ class LiveService:
             self._fence(epoch)
             asyncio.run(run())
         except Exception:
+            emit_lifecycle('worker_failed')
             with self._meta:self._error='execution_refused'
         finally:
             self._dispose(sessions)
@@ -683,6 +694,7 @@ class LiveService:
         with self._meta:
             # Timer ownership and revocation are atomic, including queued callbacks.
             if _timer is not None and self._timer is not _timer:return self.status()
+            emit_lifecycle('execution_revoked')
             self._epoch += 1
             self._clear_runtime()
             self._enabled = False

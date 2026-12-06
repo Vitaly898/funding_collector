@@ -314,6 +314,8 @@ def main(argv=None):
                 if password!=getpass.getpass('Repeat owner password: '):raise ValueError()
             initialize_owner(args.root,password);del password
             print('Owner initialized; execution locked.');return 0
+        from .execution_log import configure_execution_logging
+        configure_execution_logging()
         server=make_server(args.root,host=args.host,port=args.port,origin=args.origin)
         import signal
         def shutdown(*_):raise KeyboardInterrupt()
