@@ -85,7 +85,9 @@ def tooltips(page, out):
     assert page.locator('#volume-farming :popover-open').count()==0
     page.locator('#close-strategy').click()
     page.locator('#tab-connections').click()
+    page.locator('#create-connection').click()
     for n in (0,1):
+        page.locator('#connection-slot').select_option(str(n))
         page.locator(f'#connection-deployment-{n}').select_option('lighter-core-mainnet')
         account = page.locator(f'#leg-{n} [name=account]')
         expect(account).to_have_accessible_name('Account Index · числовой индекс аккаунта Lighter')
@@ -96,6 +98,7 @@ def tooltips(page, out):
         page.locator(f'#connection-deployment-{n}').select_option('extended-mainnet-starknet')
         expect(account).to_have_accessible_name('Номер аккаунта Extended')
         page.locator(f'#connection-deployment-{n}').select_option('lighter-core-mainnet')
+    page.locator('#connection-slot').select_option('0')
     for width,height in ((1440,1100),(390,844)):
         page.set_viewport_size({'width':width,'height':height})
         slot=page.locator('#leg-0 .help-button'); slot.scroll_into_view_if_needed()
@@ -110,6 +113,7 @@ def tooltips(page, out):
         page.screenshot(path=str(out/f'connections-help-{width}.png'))
 
         page.keyboard.press('Escape')
+    page.locator('#cancel-connection').click()
     page.locator('#tab-diagnostics').click()
     page.get_by_text('Технические ограничения', exact=True).click()
     diagnostic=page.locator('#diagnostics .help-button');diagnostic.focus()
@@ -125,6 +129,7 @@ def tooltips(page, out):
     # Revoke through the real UI without a pointerdown outside the popover:
     # auth cleanup must close top-layer help even when it was opened by hover.
     page.locator('#tab-connections').click()
+    page.locator('#create-connection').click()
     slot=page.locator('#leg-0 .help-button')
     slot.hover()
     active=page.locator('#'+slot.get_attribute('aria-describedby'))

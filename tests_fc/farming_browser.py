@@ -68,6 +68,9 @@ def main():
                 page.set_viewport_size({'width':1440,'height':1100})
                 page.locator('#close-strategy').click();page.locator('#tab-connections').click()
                 for n,leg in enumerate(config()['legs']):
+                    page.locator('#create-connection').click()
+                    page.locator('#connection-slot').select_option(str(n))
+                    page.locator(f'#connection-deployment-{n}').select_option(leg['identity']['deployment'])
                     for name in ['account','api_key_index']:
                         v=leg['identity'][name]
                         if v is not None:page.locator('#leg-'+str(n)+' [name='+name+']').fill(str(v))
@@ -111,9 +114,9 @@ def main():
                 assert all((root/f'vault-{n}'/'key.json').exists() for n in range(2))
                 checks.append('actual encrypted KeyStore with synthetic keys')
                 from tests_fc.simple_launch_browser_helpers import unlock_runtime,launch_strategy,open_diagnostics
-                unlock_runtime(page,PASSWORD)
+                assert all(v['configured'] and v['automatic_ready'] for v in server.service.status()['vaults'])
                 assert not (root/'worker').exists()
-                checks.append('session unlock is non-trading; legacy strategy starts through simple confirmed modal')
+                checks.append('managed custody ready after reload without runtime unlock; legacy strategy starts through simple confirmed modal')
                 launch_strategy(page)
                 open_diagnostics(page)
                 expect(page.locator('#farming-progress')).to_contain_text('Удержание',timeout=15000)

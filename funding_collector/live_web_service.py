@@ -285,7 +285,10 @@ class LiveService:
             if self._config and self._config.specs[leg].identity!=identity:raise Reject('identity_locked')
             self._fence(epoch)
             vault=KeyStore(self._root/f'vault-{leg}')
-            try:vault.create(identity,secret,passphrase,commit_context=lambda:self._custody_commit(epoch))
+            try:
+                vault.create(identity,secret,passphrase,commit_context=lambda:self._custody_commit(epoch))
+                from .managed_custody import ManagedCustody
+                with self._custody_commit(epoch):ManagedCustody(self._root).enroll(leg,passphrase)
             finally:vault.lock()
             self._checked=False
             return self.status()
@@ -303,7 +306,10 @@ class LiveService:
             secret=self._credential_secret(spec.identity.deployment,secret)
             self._fence(epoch)
             vault=KeyStore(self._root/f'vault-{leg}')
-            try:vault.create(spec.identity,secret,passphrase,commit_context=lambda:self._custody_commit(epoch))
+            try:
+                vault.create(spec.identity,secret,passphrase,commit_context=lambda:self._custody_commit(epoch))
+                from .managed_custody import ManagedCustody
+                with self._custody_commit(epoch):ManagedCustody(self._root).enroll(leg,passphrase)
             finally:vault.lock()
             self._checked=False
             return self.status()
@@ -436,6 +442,10 @@ class LiveService:
                 if self._running:raise Reject('strategy_running')
                 if positions_flat_confirmed is not True:raise Reject('positions_not_flat')
                 if not isinstance(strategy_id,str) or not self._config or strategy_id!=self._config.intent['id']:raise Reject('strategy_mismatch')
+            if not self._runtime_ready(authority_id):
+                self._automatic_runtime(authority_id,epoch)
+            with self._meta:
+                self._fence_epoch(epoch)
                 if not self._runtime_ready(authority_id):raise Reject('runtime_locked')
                 digest=self._config_digest()
                 lease=self._runtime_lease
@@ -597,6 +607,20 @@ class LiveService:
             self._clear_runtime();return False
         return authority_id is not None and authority_id==lease['authority_id']
 
+    def _automatic_runtime(self, authority_id, epoch):
+        import re
+        from .managed_custody import ManagedCustody
+        self._fence(epoch)
+        if not isinstance(authority_id,str) or not re.fullmatch('[0-9a-f]{64}',authority_id):raise Reject('runtime_locked')
+        passwords=[]
+        try:
+            custody=ManagedCustody(self._root)
+            passwords=[custody.password(n) for n in (0,1)]
+            self._fence(epoch)
+            # Keep validation, lease scope and lifecycle exactly as the legacy path.
+            self.unlock_runtime(passwords,authority_id=authority_id,epoch=epoch)
+        finally:passwords.clear()
+
     def unlock_runtime(self, passphrases, *, authority_id, epoch):
         """Validate custody only: no SDK construction, public read, or execution ARM."""
         import re,time
@@ -618,6 +642,9 @@ class LiveService:
                 finally:vault.lock()
             with self._custody_commit(epoch):
                 if identities!=self._vault_fingerprints():raise Reject('runtime_locked')
+                from .managed_custody import ManagedCustody
+                custody=ManagedCustody(self._root)
+                for n,password in enumerate(passphrases):custody.enroll(n,password)
                 lease=dict(passphrases=[bytearray(p.encode()) for p in passphrases],
                            identities=identities,authority_id=authority_id,epoch=epoch,
                            deadline=time.monotonic()+300,expires_at=time.time()+300)
@@ -637,6 +664,7 @@ class LiveService:
         from dataclasses import asdict
         from .entry_cost_policy import projection
         from .strategy_archive import blocked
+        from .managed_custody import ManagedCustody
         with self._meta:
             connections=[asdict(KeyStore(self._root/f'vault-{n}').identity()) if (self._root/f'vault-{n}'/'key.json').exists()
                          else asdict(self._config.specs[n].identity) if self._config else None for n in (0,1)]
@@ -644,7 +672,8 @@ class LiveService:
             return dict(mode='LIVE', runtime_unlock=dict(ready=runtime_ready,expires_at=self._runtime_lease['expires_at'] if runtime_ready else None), strategies=self._strategies(), configured=self._config is not None,
                         deletion_warning='archive_reconciliation_required' if self._archive_incomplete or blocked(self._root) else None,
                         connections=connections,
-                        vaults=[dict(configured=(self._root / f'vault-{n}' / 'key.json').is_file()) for n in range(2)],
+                        fee_rate_caps=[getattr(s,'fee_rate_cap',None) for s in self._config.specs] if self._config else [None,None],
+                        vaults=[dict(configured=(self._root / f'vault-{n}' / 'key.json').is_file(), automatic_ready=ManagedCustody(self._root).ready(n)) for n in range(2)],
                         running=self._running, trading_enabled=self._enabled,
                         entry_cost_policy=projection(self._config),
                         checked=self._checked, state=self._state, warning=WARNING,

@@ -21,7 +21,7 @@ function fixture(){
  const dialog=Object.assign(node(),{open:false,showModal(){this.open=true;},close(){this.open=false;this.dispatchEvent(new Event('close'));}});
  const checkbox=Object.assign(node(),{checked:false,required:true});const submit=node(),message=node(),link=node(),cancel=node();
  const calls=[];let resolve;const client={authenticated:true,generation:1,mutate:(name,body)=>{calls.push({name,body});return new Promise(r=>resolve=r);}};
- const renders=[];let row={strategies:[{id:'a'},{id:'b'}],runtime_unlock:{ready:true,expires_at:Date.now()/1000+60},running:false};
+ const renders=[];let row={strategies:[{id:'a'},{id:'b'}],vaults:[{automatic_ready:true},{automatic_ready:true}],runtime_unlock:{ready:false,expires_at:0},running:false};
  const flow=UI.createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onResult:r=>renders.push(r)});
  flow.update(row);return {flow,dialog,checkbox,submit,message,link,cancel,calls,client,renders,resolve:r=>resolve(r),row};
 }
@@ -33,17 +33,17 @@ test('opening is read-only, unchecked required consent blocks submit, duplicate 
  f.resolve({strategies:[]});await pending;assert.equal(f.dialog.open,false);assert.equal(f.checkbox.checked,false);assert.equal(f.renders.length,1);
 });
 test('locked modal opens with correction path; cancel and late target/session responses never repaint',async()=>{
- const f=fixture();f.row.runtime_unlock.ready=false;f.flow.update(f.row);f.flow.open('a');assert.equal(f.dialog.open,true);assert.equal(f.link.hidden,false);assert.match(f.message.textContent,/Разблокируйте ключи в Подключениях/);
+ const f=fixture();f.row.vaults[0].automatic_ready=false;f.flow.update(f.row);f.flow.open('a');assert.equal(f.dialog.open,true);assert.equal(f.link.hidden,false);assert.match(f.message.textContent,/готовность ключей в Подключениях/);
  f.checkbox.checked=true;await f.flow.submit();assert.equal(f.calls.length,0);
- f.row.runtime_unlock.ready=true;f.flow.update(f.row);f.cancel.dispatchEvent(new Event('click'));assert.equal(f.dialog.open,false);assert.equal(f.checkbox.checked,false);
+ f.row.vaults[0].automatic_ready=true;f.flow.update(f.row);f.cancel.dispatchEvent(new Event('click'));assert.equal(f.dialog.open,false);assert.equal(f.checkbox.checked,false);
  f.flow.open('a');f.checkbox.checked=true;const pending=f.flow.submit();f.flow.update({...f.row,strategies:[{id:'b'}]});f.flow.open('b');f.resolve({strategies:[{id:'a'}]});await pending;assert.equal(f.renders.length,0);assert.equal(f.checkbox.checked,false);
  f.checkbox.checked=true;const second=f.flow.submit();f.client.generation++;f.flow.reset();f.resolve({strategies:[{id:'b'}]});await second;assert.equal(f.renders.length,0);assert.equal(f.dialog.open,false);
 });
 test('queued close from previous opening cannot dismiss a reopened target',()=>{
  const f=fixture();f.flow.open('a');f.flow.reset();f.flow.open('b');f.dialog.dispatchEvent(new Event('close'));assert.equal(f.dialog.open,true);f.checkbox.checked=true;f.checkbox.dispatchEvent(new Event('change'));assert.equal(f.submit.disabled,false);
 });
-test('delete shares target/session fence, expiry blocks launch, running blocks deletion',async()=>{
- const f=fixture();f.row.runtime_unlock.expires_at=0;f.flow.update(f.row);f.flow.open('a');f.checkbox.checked=true;await f.flow.submit();assert.equal(f.calls.length,0);
+test('delete shares target/session fence, unknown credentials block launch, running blocks deletion',async()=>{
+ const f=fixture();f.row.vaults=[];f.flow.update(f.row);f.flow.open('a');f.checkbox.checked=true;await f.flow.submit();assert.equal(f.calls.length,0);
  const d=fixture();const flow=UI.createLaunchFlow({client:d.client,dialog:d.dialog,submit:d.submit,message:d.message,cancel:d.cancel,action:'delete-strategy',onResult:r=>d.renders.push(r)});
  flow.update(d.row);flow.open('a');const pending=flow.submit();assert.deepEqual(d.calls[0],{name:'delete-strategy',body:{strategy_id:'a',confirmed:true}});d.resolve({strategies:[]});await pending;assert.equal(d.renders.length,1);
  flow.update({...d.row,running:true});flow.open('b');assert.equal(d.dialog.open,false);
@@ -60,5 +60,5 @@ test('actual markup replaces legacy page and forms with accessible compact nativ
  assert.match(html,/<dialog id="launch-modal" aria-labelledby="launch-title">/);assert.match(html,/id="launch-title">Подтверждаешь запуск\?/);
  assert.match(html,/<input id="positions-flat" name="positions_flat_confirmed" type="checkbox" required>/);assert.match(html,/Открытых позиций нет/);
  const modal=html.split('<dialog id="launch-modal"')[1].split('</dialog>')[0];assert.doesNotMatch(modal,/password|passphrase|fee|ARM/);
- assert.match(html,/id="runtime-unlock"/);assert.match(html,/Разблокировать ключи для запуска/);
+ assert.match(html,/id="runtime-unlock"/);assert.match(html,/Обновить сохранённые подключения/);
 });

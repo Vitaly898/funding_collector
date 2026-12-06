@@ -25,7 +25,8 @@ OWNER = 'synthetic-owner-password'
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     row = dict(mode='LIVE', running=False, state=None, checked=False, trading_enabled=False,
-               connections=[], vaults=[], runtime_unlock=dict(ready=True, expires_at=time.time()+300),
+               connections=[dict(deployment=d,account=str(100+n),signer='synthetic-hidden',api_key_index=3) for n,d in enumerate(('lighter-core-mainnet','lighter-rh-mainnet'))],
+               vaults=[dict(configured=True,automatic_ready=True) for _ in range(2)], runtime_unlock=dict(ready=False, expires_at=None),
                strategies=[dict(id='synthetic-a', status='CONFIGURED', intent=dict(side='buy', quantity='.2'),
                                 legs=[dict(deployment='lighter-core-mainnet', symbol='ETH'),
                                       dict(deployment='lighter-rh-mainnet', symbol='ETH')]),
@@ -87,6 +88,7 @@ def main():
                             elif path.endswith('/unlock-runtime'):
                                 assert len(body['passphrases']) == 2
                                 row['runtime_unlock'] = dict(ready=True, expires_at=time.time()+300)
+                                row['vaults'] = [dict(configured=True,automatic_ready=True) for _ in range(2)]
                             else:
                                 assert body == {}
                                 row['running'] = False
@@ -165,6 +167,14 @@ def main():
                     checks.append('single exact launch payload; running Delete disabled; card Stop locks and shows stopped status')
 
                     first.get_by_role('button', name='Запустить', exact=True).click()
+                    expect(page.locator('#launch-connections')).to_be_hidden()
+                    page.locator('#positions-flat').check()
+                    expect(page.locator('#confirm-launch')).to_be_enabled()
+                    page.locator('#cancel-launch').click()
+                    assert not [c for c in calls if c['path'].endswith('/unlock-runtime')]
+                    row['vaults'] = [dict(configured=True,automatic_ready=False) for _ in range(2)]
+                    page.reload();expect(page.locator('#workspace')).to_be_visible()
+                    first.get_by_role('button', name='Запустить', exact=True).click()
                     expect(page.locator('#launch-connections')).to_be_visible()
                     page.locator('#positions-flat').check()
                     expect(page.locator('#confirm-launch')).to_be_disabled()
@@ -176,9 +186,10 @@ def main():
                     for field in ('primary_passphrase', 'hedge_passphrase'):
                         form.locator('[name='+field+']').fill('synthetic-unlock-passphrase')
                     form.locator('button[type=submit]').click()
-                    expect(page.locator('#runtime-status')).to_contain_text('Операция выполнена')
+                    expect(page.locator('#connection-migration-modal')).to_be_hidden()
+                    expect(page.locator('#migrate-connections')).to_be_hidden()
                     assert page.locator('input[type=password]').evaluate_all('es=>es.every(e=>!e.value)')
-                    checks.append('locked correction link; two-passphrase one-time unlock; fields cleared')
+                    checks.append('automatic relaunch readiness without unlock; explicit one-time legacy migration; fields cleared')
 
                     page.locator('#tab-trade').click()
                     page.set_viewport_size(dict(width=390, height=844))
