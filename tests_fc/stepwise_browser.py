@@ -75,6 +75,15 @@ def main():
                         assert response.value.status == 200
                         expect(page.locator(f'#leg-{n} [name=signer]')).to_have_value(leg['identity']['signer'])
                     checks.append('actual accounts-first encrypted prepare; no fee reads or orders')
+                    unlock = page.locator('#runtime-unlock')
+                    for field in ('primary_passphrase', 'hedge_passphrase'):
+                        unlock.locator(f'[name={field}]').fill(PASSWORD)
+                    with page.expect_response('**/api/live/unlock-runtime', timeout=60000) as response:
+                        unlock.locator('button[type=submit]').click()
+                    assert response.value.status == 200
+                    assert response.value.json()['runtime_unlock']['ready'] is True
+                    assert not (root / 'worker').exists() and not (root / 'signer-0').exists()
+                    checks.append('one-time Connections unlock validates encrypted vaults without exchange I/O or ARM')
                     page.locator('#tab-trade').click()
                     page.locator('#new-strategy').click()
                     for n, leg in enumerate(config['legs']):
@@ -105,23 +114,29 @@ def main():
                     assert server.service.status()['entry_cost_policy']['state'] == 'UNRESOLVED'
                     assert not (root / 'worker').exists() and not (root / 'signer-0').exists()
                     checks.append('default form without mode/cost inputs; short v2 request; unresolved configure no SDK')
-                    page.locator('#strategy-list button').click()
-                    for name in ('primary_passphrase', 'hedge_passphrase'):
-                        page.locator(f'#check [name={name}]').fill(PASSWORD)
-                    with page.expect_response('**/api/live/check') as response:
-                        page.locator('#check button').click()
+                    assert page.locator('#strategy-detail,#arming,#check,#start').count() == 0
+                    page.locator('#strategy-list').get_by_role('button', name='Запустить', exact=True).click()
+                    modal = page.locator('#launch-modal')
+                    expect(modal).to_be_visible()
+                    expect(modal.get_by_role('heading', name='Подтверждаешь запуск?', exact=True)).to_be_visible()
+                    confirm = modal.get_by_role('checkbox', name='Открытых позиций нет', exact=True)
+                    expect(confirm).not_to_be_checked()
+                    expect(modal.get_by_role('button', name='Запустить', exact=True)).to_be_disabled()
+                    assert not (root / 'worker').exists() and not (root / 'signer-0').exists()
+                    assert modal.locator('input[type=password]').count() == 0
+                    page.screenshot(path=str(OUT / 'synthetic-launch-desktop.png'))
+                    confirm.check()
+                    with page.expect_response('**/api/live/launch', timeout=60000) as response:
+                        modal.get_by_role('button', name='Запустить', exact=True).click()
                     assert response.value.status == 200
-                    assert server.service.status()['entry_cost_policy']['state'] == 'VERIFIED'
-                    assert all(not rows for rows in signer_orders(root))
-                    checks.append('explicit read-only check executes authenticated AccountLimits SDK, trusted policy, zero orders')
-                    page.locator('#arming details summary').click()
-                    for name in ('primary_passphrase', 'hedge_passphrase'):
-                        page.locator(f'#start [name={name}]').fill(PASSWORD)
-                    page.locator('#start [name=confirmation]').fill('ARM EXACT SCOPED ORDERS')
-                    with page.expect_response('**/api/live/start') as response:
-                        page.locator('#start button').click()
-                    assert response.value.status == 200
-                    expect(page.locator('#ledger').get_by_role('heading', name='synthetic-stepwise · Исполнено', exact=True)).to_be_visible(timeout=60000)
+                    assert json.loads(response.value.request.post_data) == dict(
+                        strategy_id=payload['intent']['id'], positions_flat_confirmed=True)
+                    resolved = server.service.status()['entry_cost_policy']
+                    assert resolved['state'] == 'VERIFIED'
+                    assert resolved['policy']['pricing_rule'] == 'OWN_VENUE_OFFSET_V1'
+                    assert resolved['policy']['maker_offset_bps'] == '10'
+                    expect(page.locator('#strategy-list')).to_contain_text('Исполнено', timeout=60000)
+                    checks.append('one modal consent → fresh authenticated SDK preflight → own-venue offset policy → actual guarded SDK worker')
                     deadline = time.monotonic() + 5
                     while server.service.status()['running'] and time.monotonic() < deadline:
                         time.sleep(.05)
@@ -153,8 +168,9 @@ def main():
                         assert D(s['analytics'][leg]['average_price']) == notional / quantity
                         assert s['analytics'][leg]['realized_pnl'] is None
                     assert all(not v for v in page.locator('input[type=password]').evaluate_all('es=>es.map(e=>e.value)'))
-                    page.locator('#arming details').evaluate('e=>e.open=false')
-                    page.locator('#monitor').scroll_into_view_if_needed()
+                    page.locator('#tab-trade').click()
+                    page.locator('#strategy-list').scroll_into_view_if_needed()
+                    assert state['runtime_unlock']['ready'] is False
                     page.screenshot(path=str(OUT / 'synthetic-complete-desktop.png'), full_page=True)
                     page.set_viewport_size(dict(width=390, height=844))
                     page.screenshot(path=str(OUT / 'synthetic-complete-mobile.png'), full_page=True)

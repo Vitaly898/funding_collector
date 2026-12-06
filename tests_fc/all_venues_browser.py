@@ -89,20 +89,16 @@ def main():
      if pair[1]==EXT:assert data['legs'][1]['asset_id']=='9007199254740993' and data['legs'][1]['fee_rate_cap']=='0.0005'
      else:assert type(data['legs'][1]['asset_id']) is str
      assert len(list(root.glob('vault-*/key.json')))==2
-     page.locator('#tab-trade').click();page.locator('#strategy-list button').click()
-     for field in ('primary_passphrase','hedge_passphrase'):page.locator('#check [name='+field+']').fill(PASSWORD)
-     with page.expect_response('**/api/live/check',timeout=45000) as response:page.locator('#check button').click()
+     from tests_fc.simple_launch_browser_helpers import unlock_runtime,launch_strategy
+     assert page.locator('#strategy-detail,#arming,#check,#start').count()==0
+     unlock_runtime(page,PASSWORD)
+     response=launch_strategy(page,expected_status=409)
      assert data['version']==2 and set(data['intent']['stepwise'])=={'mode','total_target','per_order_step','max_steps'}
-     assert response.value.status==400 and response.value.json()=={'error':'invalid_request'},response.value.json()
+     assert response.json()=={'error':'operation_refused'}
      status=server.service.status()
      assert not status['checked'] and not status['state'] and not status['running'] and not status['trading_enabled']
-     # Exercise the actual new UI ARM action too: unsupported auto fees must
-     # refuse before any worker, orders, or durable budget can be created.
-     page.locator('#arming > details > summary').click()
-     for field in ('primary_passphrase','hedge_passphrase'):page.locator('#start [name='+field+']').fill(PASSWORD)
-     page.locator('#start [name=confirmation]').fill('ARM EXACT SCOPED ORDERS')
-     with page.expect_response('**/api/live/start',timeout=45000) as response:page.locator('#start button').click()
-     assert response.value.status==400 and response.value.json()=={'error':'invalid_request'},response.value.json()
+     # The normal new modal must fail closed on unsupported auto fees, without orders.
+     page.keyboard.press('Escape')
      status=server.service.status()
      assert not status['checked'] and not status['state'] and not status['running'] and not status['trading_enabled']
      assert not (root/'worker').exists()
@@ -119,18 +115,10 @@ def main():
      server.service.configure(legacy)
      assert json.loads((root/'config.json').read_text())==legacy
      page.reload();expect(page.locator('#workspace')).to_be_visible()
-     page.locator('#strategy-list button').click()
      assert not server.service.status()['running'] and not server.service.status()['trading_enabled']
      assert not (root/'worker').exists()
-     for field in ('primary_passphrase','hedge_passphrase'):page.locator('#check [name='+field+']').fill(PASSWORD)
-     with page.expect_response('**/api/live/check',timeout=45000) as response:page.locator('#check button').click()
-     assert response.value.status==200,response.value.json()
-     assert server.service.status()['checked'] and not server.service.status()['state']
-     page.locator('#arming > details > summary').click()
-     for field in ('primary_passphrase','hedge_passphrase'):page.locator('#start [name='+field+']').fill(PASSWORD)
-     page.locator('#start [name=confirmation]').fill('ARM EXACT SCOPED ORDERS')
-     with page.expect_response('**/api/live/start',timeout=45000) as response:page.locator('#start button').click()
-     assert response.value.status==200,response.value.json()
+     unlock_runtime(page,PASSWORD)
+     launch_strategy(page)
      deadline=time.monotonic()+35
      while time.monotonic()<deadline:
       state=server.service.status()['state']
@@ -147,7 +135,7 @@ def main():
      finally:db.close()
      assert len(durable['orders'])==2 and durable['status']=='COMPLETED_CONFIRMED'
      assert state['fees_by_currency']==({'USDC':'0.01','USDT':'0.01'} if pair[1]==ASTER else {'USDC':'0.01','USD':'0.009'})
-     expect(page.locator('#ledger')).to_contain_text('Исполнено',timeout=10000)
+     expect(page.locator('#strategy-list')).to_contain_text('Исполнено',timeout=10000)
      page.screenshot(path=str(out/(pair[1]+'-completed.png')),full_page=True)
      before=json.dumps(state,sort_keys=True);time.sleep(.3);assert json.dumps(server.service.status()['state'],sort_keys=True)==before
      assert page.evaluate('localStorage.length+sessionStorage.length')==0

@@ -110,20 +110,16 @@ def main():
                 checks.append('LEGACY persisted fixture: exact bounded farming policy and quoted metadata; reload never auto-arms')
                 assert all((root/f'vault-{n}'/'key.json').exists() for n in range(2))
                 checks.append('actual encrypted KeyStore with synthetic keys')
-                page.locator('#tab-trade').click();page.locator('#strategy-list button').click()
-                for name in ['primary_passphrase','hedge_passphrase']:page.locator('#check [name='+name+']').fill(PASSWORD)
-                with page.expect_response('**/api/live/check') as response:page.locator('#check button').click()
-                assert response.value.status==200 and not (root/'worker').exists()
-                checks.append('real spawned readonly signer check has no Worker/orders')
-                page.locator('#arming details summary').click()
-                for name in ['primary_passphrase','hedge_passphrase']:page.locator('#start [name='+name+']').fill(PASSWORD)
-                page.locator('#start [name=confirmation]').fill('ARM EXACT SCOPED ORDERS')
-                with page.expect_response('**/api/live/start') as response:page.locator('#start button').click()
-                assert response.value.status==200
+                from tests_fc.simple_launch_browser_helpers import unlock_runtime,launch_strategy,open_diagnostics
+                unlock_runtime(page,PASSWORD)
+                assert not (root/'worker').exists()
+                checks.append('session unlock is non-trading; legacy strategy starts through simple confirmed modal')
+                launch_strategy(page)
+                open_diagnostics(page)
                 expect(page.locator('#farming-progress')).to_contain_text('Удержание',timeout=15000)
                 assert server.service.status()['state']['phase']=='HOLDING'
                 for n in range(2):assert len(json.loads((root/f'signer-{n}'/'fake-exchange.json').read_text()))==1
-                page.locator('#arming details').evaluate('(el)=>el.open=false')
+                assert page.locator('#strategy-detail,#arming').count()==0
                 page.screenshot(path=str(OUT/'holding.png'),full_page=True)
                 checks.append('actual spawned signer/Worker primary then hedge; holding starts only after fills')
                 offset[0]=61

@@ -56,6 +56,8 @@ class LiveService:
         self._epoch = 0
         self._thread = None
         self._timer = None
+        self._runtime_lease = None
+        self._lease_timer = None
         self._guard_paths()
         self._fd = os.open(self._root / 'service.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
@@ -68,6 +70,9 @@ class LiveService:
             self._fd = None
             raise Reject('service_busy') from None
         try:
+            from .strategy_archive import recover
+            recover(self._root)
+            self._archive_incomplete=False
             if (self._root/'config.json').exists():
                 from .supervised import load_config
                 self._config=load_config(self._root/'config.json',self._root)
@@ -156,6 +161,9 @@ class LiveService:
             self._fence_epoch(epoch)
         with self._operation:
             self._ensure_open()
+            from .strategy_archive import tombstoned
+            if self._archive_incomplete:raise Reject('archive_reconciliation_required')
+            if isinstance(config,dict) and isinstance(config.get('intent'),dict) and tombstoned(self._root,config['intent'].get('id')):raise Reject('strategy_mismatch')
             if self._running or (self._root / 'worker' / 'orders.sqlite3').exists():
                 raise Reject('configuration_locked')
             if not isinstance(config, dict) or set(config) not in ({'version','legs','intent','lifetime','poll_seconds'}, {'version','legs','intent','lifetime','poll_seconds','farming'}):
@@ -178,7 +186,9 @@ class LiveService:
                 from .keystore import KeyStore
                 for n,spec in enumerate(parsed.specs):
                     vault=self._root/f'vault-{n}'
-                    if (vault/'key.json').exists() and KeyStore(vault).identity()!=spec.identity:raise Reject('identity_locked')
+                    if (vault/'key.json').exists() and KeyStore(vault).identity()!=spec.identity:
+                        with self._meta:self._clear_runtime()
+                        raise Reject('identity_locked')
                 from .entry_cost_policy import SIDECAR
                 with self._custody_commit(epoch):
                     os.replace(path,self._root/'config.json')
@@ -224,6 +234,8 @@ class LiveService:
         if not self._operation.acquire(blocking=False):raise Reject('operation_busy')
         try:
             self._ensure_open();self._guard_paths()
+            from .strategy_archive import blocked
+            if self._archive_incomplete or (require_config and blocked(self._root)):raise Reject('archive_reconciliation_required')
             if (require_config and self._config is None) or self._running:raise Reject('operation_refused')
             return self._epoch
         except BaseException:self._operation.release();raise
@@ -298,13 +310,14 @@ class LiveService:
         except Exception:raise Reject('setup_refused') from None
         finally:self._operation.release()
 
-    def _open(self,passphrases,epoch,readonly):
+    def _open(self,passphrases,epoch,readonly,*,runtime=None):
         from .supervised import validate_public,open_sessions
         from .web_auth import bounded_secret
         if not isinstance(passphrases,list) or len(passphrases)!=2:raise Reject('two_passphrases_required')
         for p in passphrases:bounded_secret(p,minimum=16)
         validate_public(self._config,reader=self._reader)
         self._fence(epoch)
+        self._require_runtime(runtime)
         config=self._config
         if readonly and config.auto_cost is not None:
             from dataclasses import replace
@@ -317,9 +330,11 @@ class LiveService:
                 self._fence_epoch(epoch);self._sessions=sessions
             for s,p in zip(sessions,passphrases):
                 self._fence(epoch)
+                self._require_runtime(runtime)
                 if readonly:s.unlock_readonly(p,lifetime=min(120,self._config.lifetime))
                 else:s.unlock(p,confirmation='ARM EXACT SCOPED ORDERS',lifetime=self._config.lifetime)
                 self._fence(epoch)
+                self._require_runtime(runtime)
         except BaseException:
             self._dispose(sessions)
             with self._meta:
@@ -336,13 +351,21 @@ class LiveService:
                 try:s.vault.lock()
                 except Exception:pass
 
-    def check(self,passphrases):
+    def _require_runtime(self, runtime):
+        if runtime is not None:
+            with self._meta:
+                if self._runtime_lease is not runtime[1] or not self._runtime_ready(runtime[0]):raise Reject('runtime_locked')
+
+    def check(self,passphrases,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None):
         import asyncio
         from .domain import number
         epoch=self._begin()
         sessions=[]
         try:
-            sessions=self._open(passphrases,epoch,True)
+            if expected_epoch is not None:self._fence(expected_epoch)
+            if expected_config_digest is not None and self._config_digest()!=expected_config_digest:raise Reject('strategy_mismatch')
+            self._require_runtime(expected_runtime)
+            sessions=self._open(passphrases,epoch,True,**({'runtime':expected_runtime} if expected_runtime is not None else {}))
             async def read():
                 rows=[];fees=[]
                 for s in sessions:
@@ -374,13 +397,78 @@ class LiveService:
         finally:
             self._dispose(sessions or self._sessions);self._sessions=[];self._operation.release()
 
-    def start(self,passphrases,confirmation):
+    def delete_strategy(self, strategy_id, confirmed, *, authority_id, epoch):
+        """Remove only the current stopped intent; preserve every audit/budget byte."""
+        from .strategy_archive import archive, tombstoned, writers_stopped
+        self._fence(epoch)
+        if confirmed is not True or not isinstance(strategy_id,str) or not strategy_id:raise Reject('strategy_mismatch')
+        with self._meta:
+            if self._running or (self._thread and self._thread.is_alive()):raise Reject('strategy_running')
+        self._begin(require_config=False)
+        try:
+            self._fence(epoch)
+            if tombstoned(self._root,strategy_id):return self.status(authority_id=authority_id)
+            if not self._config or self._config.intent['id']!=strategy_id:raise Reject('strategy_mismatch')
+            with writers_stopped(self._root):
+                with self._custody_commit(epoch):
+                    self._clear_runtime()
+                    self._archive_incomplete=True
+                    archive(self._root,strategy_id,checkpoint=getattr(self,'_archive_checkpoint',lambda stage:None))
+                    self._config=None;self._state=None;self._checked=False;self._error=None
+                    self._archive_incomplete=False
+            return self.status(authority_id=authority_id)
+        finally:
+            with self._meta:self._clear_runtime()
+            self._operation.release()
+
+    def _config_digest(self):
+        import hashlib
+        return hashlib.sha256((self._root/'config.json').read_bytes()).hexdigest()
+
+    def launch(self, strategy_id, positions_flat_confirmed, *, authority_id, epoch):
+        """The checkbox authorizes a fresh preflight; it is never evidence of flatness."""
+        from .domain import number
+        from .signer_session import ACK
+        passwords=[]
+        try:
+            self._fence(epoch)
+            with self._meta:
+                if self._running:raise Reject('strategy_running')
+                if positions_flat_confirmed is not True:raise Reject('positions_not_flat')
+                if not isinstance(strategy_id,str) or not self._config or strategy_id!=self._config.intent['id']:raise Reject('strategy_mismatch')
+                if not self._runtime_ready(authority_id):raise Reject('runtime_locked')
+                digest=self._config_digest()
+                lease=self._runtime_lease
+                passwords=[p.decode() for p in lease['passphrases']]
+            checked=self.check(passwords,expected_config_digest=digest,expected_epoch=epoch,expected_runtime=(authority_id,lease))
+            for row in checked['accounts']:
+                if any(number(p['quantity'])!=0 for p in row['positions']):raise Reject('positions_not_flat')
+                if row['open_order_count']!=0:raise Reject('open_orders_present')
+            self._fence(epoch)
+            self.start(passwords,ACK,expected_config_digest=digest,expected_epoch=epoch,
+                       expected_runtime=(authority_id,lease))
+            with self._meta:self._clear_runtime(lease)
+            return self.status(authority_id=authority_id)
+        except Reject:raise
+        except Exception:raise Reject('operation_refused') from None
+        finally:
+            passwords.clear()
+            with self._meta:self._clear_runtime()
+
+    def start(self,passphrases,confirmation,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None):
         from .signer_session import ACK
         import time
         epoch=self._begin()
         timer=None
         handoff=[]
         try:
+            if expected_epoch is not None:
+                self._fence(expected_epoch)
+                if epoch!=expected_epoch:raise Reject('authority_revoked')
+            if expected_config_digest is not None and self._config_digest()!=expected_config_digest:raise Reject('strategy_mismatch')
+            if expected_runtime is not None:
+                with self._meta:
+                    if self._runtime_lease is not expected_runtime[1] or not self._runtime_ready(expected_runtime[0]):raise Reject('runtime_locked')
             if confirmation!=ACK:raise Reject('fresh_confirmation_required')
             if self._config.auto_cost is not None and (not self._checked or not self._config.auto_cost):raise Reject('fees_unavailable')
             if self._state is not None and self._state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):raise Reject('task_locked')
@@ -397,21 +485,24 @@ class LiveService:
             # Linux PDEATHSIG follows the spawning thread, not just its process.
             # Spawn signers in the durable worker, never the short-lived HTTP handler.
             handoff=[passphrases]
-            self._thread=threading.Thread(target=self._run,args=(handoff,epoch,ready,timer),daemon=True,name='live-worker')
+            self._thread=threading.Thread(target=self._run,args=(handoff,epoch,ready,timer,expected_runtime),daemon=True,name='live-worker')
             self._thread.start()
             with self._meta:
                 if self._timer is timer:timer.start()
             if not ready.wait(45):self.stop();raise Reject('start_timeout')
             if self._error:raise Reject('start_refused')
             return self.status()
-        except Exception:
+        except Exception as error:
             handoff.clear()
             if timer is not None:self.stop(_timer=timer)
             self._dispose(self._sessions)
+            if expected_runtime is not None and isinstance(error,Reject) and error.args in (
+                ('runtime_locked',), ('strategy_mismatch',), ('authority_revoked',)):
+                raise Reject(error.args[0]) from None
             raise Reject('start_refused') from None
         finally:self._operation.release()
 
-    def _run(self,handoff,epoch,ready,timer):
+    def _run(self,handoff,epoch,ready,timer,runtime=None):
         import asyncio,time
         sessions=[]
         from .live_worker import Worker
@@ -457,7 +548,7 @@ class LiveService:
                         await asyncio.to_thread(self._wake.wait,self._config.poll_seconds)
                 finally:worker.armed=False
         try:
-            sessions=self._open(handoff.pop(),epoch,False)
+            sessions=self._open(handoff.pop(),epoch,False,**({'runtime':runtime} if runtime is not None else {}))
             self._fence(epoch)
             asyncio.run(run())
         except Exception:
@@ -481,14 +572,77 @@ class LiveService:
             analytics=state['analytics'] if state else strategy_analytics(dict(intent=self._config.intent)),
             observed_at=state.get('observed_at') if state else None)]
 
-    def status(self):
+    def _clear_runtime(self, expected=None):
+        """Called under _meta. Timer identity prevents revoking a newer lease."""
+        if expected is not None and self._runtime_lease is not expected:return
+        if self._lease_timer:self._lease_timer.cancel();self._lease_timer=None
+        if self._runtime_lease:
+            for value in self._runtime_lease['passphrases']:value[:]=b'\0'*len(value)
+        self._runtime_lease=None
+
+    def _vault_fingerprints(self):
+        from .keystore import KeyStore, _aad
+        import hashlib
+        return tuple(hashlib.sha256(_aad(KeyStore(self._root/f'vault-{n}').identity())).hexdigest() for n in (0,1))
+
+    def _runtime_ready(self, authority_id):
+        import time
+        lease=self._runtime_lease
+        if lease is None:return False
+        try:
+            if (time.monotonic()>=lease['deadline'] or lease['epoch']!=self._epoch
+                    or lease['identities']!=self._vault_fingerprints()):
+                self._clear_runtime();return False
+        except Exception:
+            self._clear_runtime();return False
+        return authority_id is not None and authority_id==lease['authority_id']
+
+    def unlock_runtime(self, passphrases, *, authority_id, epoch):
+        """Validate custody only: no SDK construction, public read, or execution ARM."""
+        import re,time
+        from .keystore import KeyStore
+        from .web_auth import bounded_secret
+        current=self._begin(require_config=False)
+        try:
+            with self._meta:self._clear_runtime()
+            self._fence(epoch)
+            if current!=epoch or not isinstance(authority_id,str) or not re.fullmatch('[0-9a-f]{64}',authority_id):raise Reject('runtime_locked')
+            if not isinstance(passphrases,list) or len(passphrases)!=2:raise Reject('runtime_locked')
+            for password in passphrases:bounded_secret(password,minimum=16)
+            identities=self._vault_fingerprints()
+            for n,password in enumerate(passphrases):
+                vault=KeyStore(self._root/f'vault-{n}')
+                try:
+                    vault.unlock(vault.identity(),password,lifetime=1)
+                    self._fence(epoch)
+                finally:vault.lock()
+            with self._custody_commit(epoch):
+                if identities!=self._vault_fingerprints():raise Reject('runtime_locked')
+                lease=dict(passphrases=[bytearray(p.encode()) for p in passphrases],
+                           identities=identities,authority_id=authority_id,epoch=epoch,
+                           deadline=time.monotonic()+300,expires_at=time.time()+300)
+                self._runtime_lease=lease
+                def expire():
+                    with self._meta:self._clear_runtime(lease)
+                self._lease_timer=threading.Timer(300,expire)
+                self._lease_timer.daemon=True;self._lease_timer.start()
+            return self.status(authority_id=authority_id)
+        except Exception:
+            with self._meta:self._clear_runtime()
+            raise Reject('runtime_locked') from None
+        finally:self._operation.release()
+
+    def status(self, *, authority_id=None):
         from .keystore import KeyStore
         from dataclasses import asdict
         from .entry_cost_policy import projection
+        from .strategy_archive import blocked
         with self._meta:
             connections=[asdict(KeyStore(self._root/f'vault-{n}').identity()) if (self._root/f'vault-{n}'/'key.json').exists()
                          else asdict(self._config.specs[n].identity) if self._config else None for n in (0,1)]
-            return dict(mode='LIVE', strategies=self._strategies(), configured=self._config is not None,
+            runtime_ready=self._runtime_ready(authority_id)
+            return dict(mode='LIVE', runtime_unlock=dict(ready=runtime_ready,expires_at=self._runtime_lease['expires_at'] if runtime_ready else None), strategies=self._strategies(), configured=self._config is not None,
+                        deletion_warning='archive_reconciliation_required' if self._archive_incomplete or blocked(self._root) else None,
                         connections=connections,
                         vaults=[dict(configured=(self._root / f'vault-{n}' / 'key.json').is_file()) for n in range(2)],
                         running=self._running, trading_enabled=self._enabled,
@@ -501,6 +655,7 @@ class LiveService:
             # Timer ownership and revocation are atomic, including queued callbacks.
             if _timer is not None and self._timer is not _timer:return self.status()
             self._epoch += 1
+            self._clear_runtime()
             self._enabled = False
             self._checked = False
             sessions=list(self._sessions)

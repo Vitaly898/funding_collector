@@ -66,7 +66,7 @@ def test_far_directional_quote_passes_authority_without_relaxing_hedge(tmp_path,
     raw, config, sources = approved_fixture(tmp_path)
     raw['intent']['side'] = side
     config = replace(config, intent=dict(config.intent, side=side))
-    spec = materialize(config, raw, sources).specs[0]
+    spec = materialize(config, raw, sources, pricing_rule='DIRECTIONAL_V1').specs[0]
     own = sample(asset=spec.asset_id)
     counter = sample(bid, ask, asset=spec.stepwise['counter']['asset_id'])
     q = price_step(spec.stepwise['policy'], side, D('.1'), own, counter)
@@ -191,7 +191,7 @@ def test_directional_signer_tampering_rejected_before_reservation(tmp_path, faul
     raw, config, sources = approved_fixture(tmp_path)
     side = 'sell' if fault == 'actual_notional' else 'buy'
     config = replace(config, intent=dict(config.intent, side=side))
-    spec = materialize(config, raw, sources).specs[0]
+    spec = materialize(config, raw, sources, pricing_rule='DIRECTIONAL_V1').specs[0]
     own = sample(asset=spec.asset_id)
     counter = sample('110','111',asset=spec.stepwise['counter']['asset_id']) if side == 'sell' or fault == 'cross_own' else sample('90','91',asset=spec.stepwise['counter']['asset_id'])
     q = price_step(spec.stepwise['policy'], side, D('.1'), own, counter)
@@ -231,7 +231,7 @@ def test_directional_never_relaxes_ioc_reference(tmp_path, role, kind):
     from funding_collector.live import Order
     from funding_collector.domain import Reject
     raw, config, sources = approved_fixture(tmp_path)
-    spec = materialize(config, raw, sources).specs[0]
+    spec = materialize(config, raw, sources, pricing_rule='DIRECTIONAL_V1').specs[0]
     spec = replace(spec, stepwise=dict(spec.stepwise, role=role))
     own = sample(asset=spec.asset_id)
     bridge = NS(market=own[0], authority=spec.authority())

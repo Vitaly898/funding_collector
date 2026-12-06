@@ -186,7 +186,7 @@ class StepwiseWorker(Worker):
         complete = await self._observe(child, 'primary')
         if complete and state['status'] not in ('ATTENTION', 'UNKNOWN'):
             await self._owned_baseline(state)
-            if state['intent']['stepwise'].get('pricing_rule') == 'DIRECTIONAL_V1':
+            if state['intent']['stepwise'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'):
                 self._refresh_hedge(state, child)
             await self._submit(child, 'hedge')
 

@@ -205,7 +205,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                     # Its immutable fill proof is still required below, but a maker
                     # public outage must not block the risk-reducing opposite IOC.
                     directional_hedge = (spec.stepwise['role']=='hedge'
-                                         and spec.stepwise['policy'].get('pricing_rule')=='DIRECTIONAL_V1')
+                                         and spec.stepwise['policy'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'))
                     counter=None if directional_hedge else public_snapshot(counter_spec)
                     step = validate_stepwise_order(spec,bridge,own,counter,order)
                     validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
@@ -300,7 +300,7 @@ def validate_stepwise_order(spec, bridge, own, counter, order):
     g=spec.stepwise
     if not g:raise Reject('explicit stepwise grant required')
     if counter is None:
-        if g['role']!='hedge' or g['policy'].get('pricing_rule')!='DIRECTIONAL_V1':
+        if g['role']!='hedge' or g['policy'].get('pricing_rule') not in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'):
             raise Reject('fresh countervenue required outside directional hedge')
         # Fixed quantities come from the approved policy, validated against the
         # current hedge market only; never invent substitute maker metadata.
@@ -374,7 +374,7 @@ def validate_stepwise_reservation(spec, ledger, own, counter, order, step):
     from .stepwise import quantities, check_remaining_budget
     from .stepwise_worker import client_id
     if counter is None and (spec.stepwise['role']!='hedge'
-                            or spec.stepwise['policy'].get('pricing_rule')!='DIRECTIONAL_V1'):
+                            or spec.stepwise['policy'].get('pricing_rule') not in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1')):
         raise Reject('fresh countervenue required outside directional hedge')
     markets = (own[0],) if counter is None else (own[0], counter[0])
     paired = paired_stepwise_spec(spec)
@@ -431,12 +431,22 @@ def validate_snapshot(bridge, snapshot, order, *, stepwise_spec=None):
     depth = book.walk(order.side, order.quantity, time.time(), 3)
     bid, ask = book.sides['bids'][0][0], book.sides['asks'][0][0]
     midpoint = (bid + ask) / 2
-    from .stepwise import DIRECTIONAL, validate_policy
+    from .stepwise import DIRECTIONAL, OWN_VENUE_OFFSET, validate_policy
     grant = stepwise_spec.stepwise if stepwise_spec is not None else None
     directional_maker = (grant is not None and grant['role'] == 'primary'
                          and grant['policy'].get('pricing_rule') == DIRECTIONAL
                          and order.kind == 'LIMIT')
-    if directional_maker:
+    own_offset_maker = (grant is not None and grant['role'] == 'primary'
+                        and grant['policy'].get('pricing_rule') == OWN_VENUE_OFFSET
+                        and order.kind == 'LIMIT')
+    if own_offset_maker:
+        validate_policy(grant['policy'])
+        # The worker and signer read different fresh snapshots. Keep the existing
+        # reference deviation ceiling; exact equality would reject every small tick.
+        # The independent paired guard still enforces the current own-offset price.
+        if abs(order.reference_price / depth['vwap'] - 1) * 10000 > bridge.authority.max_slippage_bps:
+            raise Reject('own maker reference differs from fresh executable own VWAP')
+    elif directional_maker:
         validate_policy(grant['policy'])
         if order.reference_price != order.price:
             raise Reject('directional maker reference must equal passive limit')

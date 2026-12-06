@@ -1,0 +1,90 @@
+"""Deterministic archive crash/recovery and immutable-ledger acceptance."""
+import json
+import os
+import sqlite3
+import pytest
+from funding_collector.live_web_service import LiveService
+from funding_collector.domain import Reject
+from funding_collector.live import OrderLedger
+from tests_fc.test_supervised import config, PASSWORD
+from tests_fc.test_live_worker import pair
+from tests_fc.test_simple_launch_backend import OWNER, make_history
+
+
+@pytest.mark.parametrize('point',['manifest','config.json','entry-cost-policy.json','worker','signer-0','signer-1'])
+def test_crash_recovery_finishes_group_before_loading_any_config(tmp_path,point):
+    root=tmp_path/'private';service=LiveService(root)
+    service.configure(config());make_history(service,sent=True)
+    for n,venue in enumerate(pair()):
+        ledger=OrderLedger(root/f'signer-{n}',venue.identity)
+        ledger.bind_budget(dict(grant_id='old-immutable-grant',total_quantity='1',total_notional='5000',max_orders=2))
+        ledger.db.execute('INSERT INTO orders VALUES (?,?,?,?)',('old-intent','{}',27,'UNKNOWN'));ledger.db.commit();ledger.close()
+    sidecar=root/'entry-cost-policy.json';sidecar.write_bytes(b'{"old_approval":true}');sidecar.chmod(0o600)
+    snapshots={str(p.relative_to(root)):p.read_bytes() for path in ('config.json','entry-cost-policy.json','worker','signer-0','signer-1') for p in ([root/path] if (root/path).is_file() else (root/path).rglob('*')) if p.is_file()}
+    class Crash(BaseException):pass
+    def checkpoint(stage):
+        if stage==point:raise Crash()
+    service._archive_checkpoint=checkpoint
+    with pytest.raises(Crash):service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
+    with pytest.raises(Reject,match='archive_reconciliation_required'):service.configure(config())
+    service.close();service=LiveService(root)
+    try:
+        assert service.status()['strategies']==[] and not service.status()['configured']
+        assert service.status()['deletion_warning']=='archive_reconciliation_required'
+        directory=list((root/'archives').iterdir())[0]
+        assert (directory/'complete.json').exists()
+        for path,data in snapshots.items():assert (directory/path).read_bytes()==data
+        assert all(not (root/name).exists() for name in ('config.json','worker','signer-0','signer-1','entry-cost-policy.json'))
+        fresh=config();fresh['intent']['id']='new-after-crash';service.configure(fresh)
+        with pytest.raises(Reject,match='archive_reconciliation_required'):service.start([PASSWORD]*2,'ARM EXACT SCOPED ORDERS')
+        service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
+        assert service.status()['strategies'][0]['id']=='new-after-crash'
+    finally:service.close()
+
+
+@pytest.mark.parametrize('confirmed',[False,1,'true',None])
+def test_delete_requires_exact_true_and_exact_current_id(tmp_path,confirmed):
+    service=LiveService(tmp_path/'private');service.configure(config())
+    try:
+        original=(service.root/'config.json').read_bytes()
+        with pytest.raises(Reject):service.delete_strategy(config()['intent']['id'],confirmed,authority_id=OWNER,epoch=service._epoch)
+        assert (service.root/'config.json').read_bytes()==original
+        with pytest.raises(Reject):service.delete_strategy('foreign-id',True,authority_id=OWNER,epoch=service._epoch)
+        assert (service.root/'config.json').read_bytes()==original
+    finally:service.close()
+
+
+def test_delete_refuses_running_and_live_database_writer(tmp_path):
+    service=LiveService(tmp_path/'private');service.configure(config())
+    try:
+        service._running=True
+        with pytest.raises(Reject,match='strategy_running'):service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
+        service._running=False
+        with OrderLedgerContext(service.root/'signer-0',pair()[0].identity):
+            with pytest.raises(Reject,match='strategy_running'):service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
+        assert (service.root/'config.json').exists() and not (service.root/'archives').exists()
+    finally:service._running=False;service.close()
+
+
+class OrderLedgerContext:
+    def __init__(self,*args):self.ledger=OrderLedger(*args)
+    def __enter__(self):return self.ledger
+    def __exit__(self,*args):self.ledger.close()
+
+
+@pytest.mark.parametrize('missing',['nonce_without_request','pending_without_orders'])
+def test_missing_reservation_or_fill_proof_is_not_an_empty_reset(tmp_path,missing):
+    service=LiveService(tmp_path/'private');service.configure(config());make_history(service)
+    try:
+        if missing=='nonce_without_request':
+            with OrderLedgerContext(service.root/'signer-0',pair()[0].identity) as ledger:
+                ledger.db.execute('UPDATE scope SET nonce=27 WHERE id=1');ledger.db.commit()
+        else:
+            db=sqlite3.connect(service.root/'worker'/'orders.sqlite3')
+            row=json.loads(db.execute('SELECT data FROM tasks').fetchone()[0]);row['phase']='PRIMARY_PENDING'
+            db.execute('UPDATE tasks SET data=?',(json.dumps(row),));db.commit();db.close()
+        result=service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
+        assert result['deletion_warning']=='archive_reconciliation_required'
+        fresh=config();fresh['intent']['id']='not-a-proof-reset';service.configure(fresh)
+        with pytest.raises(Reject,match='archive_reconciliation_required'):service.check([PASSWORD]*2)
+    finally:service.close()

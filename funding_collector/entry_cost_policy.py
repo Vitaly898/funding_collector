@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 import time
 from .domain import Reject, number
-from .stepwise import MODE, DIRECTIONAL
+from .stepwise import MODE, DIRECTIONAL, OWN_VENUE_OFFSET, MAKER_OFFSET_BPS
 
 VERSION='SERVER_ENTRY_COST_V1'
 REQUEST_FIELDS={'mode','total_target','per_order_step','max_steps'}
@@ -73,7 +73,7 @@ def config_digest(raw):
     return hashlib.sha256(json.dumps(raw,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
 
 
-def materialize(config, raw, sources, *, fresh=True, pricing_rule=DIRECTIONAL):
+def materialize(config, raw, sources, *, fresh=True, pricing_rule=OWN_VENUE_OFFSET):
     if len(sources)!=2:raise Reject('two fee sources required')
     sources=[validate_fee_snapshot(s,r,fresh=fresh) for s,r in zip(config.specs,sources)]
     request=raw['intent']['stepwise'];quantity_plan(request)
@@ -81,6 +81,8 @@ def materialize(config, raw, sources, *, fresh=True, pricing_rule=DIRECTIONAL):
                 reserve_bps=RESERVE_BPS,min_entry_edge_bps=MIN_ENTRY_EDGE_BPS)
     if pricing_rule is not None:
         policy.update(pricing_rule=pricing_rule,reserve_bps='0',min_entry_edge_bps='0')
+    if pricing_rule == OWN_VENUE_OFFSET:
+        policy['maker_offset_bps'] = MAKER_OFFSET_BPS
     from .stepwise import validate_policy
     validate_policy(policy)
     original=tuple(replace(s,stepwise=None) for s in config.specs)
