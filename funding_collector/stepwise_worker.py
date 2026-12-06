@@ -13,10 +13,10 @@ import json
 import time
 from decimal import Decimal
 
-from .domain import Reject, number
+from .domain import Reject, number, exact_sum
 from .live import Order
 from .live_worker import Worker
-from .stepwise import MODE, price_step, quantities, validate_policy
+from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth
 
 TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ATTENTION', 'UNKNOWN'}
 CHILD_MODE = 'STEP_CHILD_V2'
@@ -54,7 +54,7 @@ class StepwiseWorker(Worker):
         if total != number(intent['stepwise']['total_target'], True):
             raise Reject('total alias mismatch')
         for venue in (self.primary, self.hedge):
-            if total > venue.authority.max_quantity:
+            if not independent(intent['stepwise']) and total > venue.authority.max_quantity:
                 raise Reject('aggregate target exceeds scope')
 
         existing = self.db.execute(
@@ -185,10 +185,10 @@ class StepwiseWorker(Worker):
             side = state['intent']['side']
             if label == 'hedge':
                 side = 'sell' if side == 'buy' else 'buy'
-            depth = sample[1].walk(side, quantity, time.time(), 3)
+            depth = executable_depth(state['intent']['stepwise'], sample[1], side, quantity)
             sample[0].validate(quantity, depth['worst_price'])
             price = number(child['intent'][label + '_price'], True)
-            if label == 'hedge' and ((side == 'buy' and price < depth['worst_price'])
+            if not independent(state['intent']['stepwise']) and label == 'hedge' and ((side == 'buy' and price < depth['worst_price'])
                                      or (side == 'sell' and price > depth['worst_price'])):
                 raise Reject('saved hedge protection cannot cover fresh full step')
             sample[0].validate(quantity, price)
@@ -201,7 +201,7 @@ class StepwiseWorker(Worker):
         complete = await self._observe(child, 'primary')
         if complete and state['status'] not in ('ATTENTION', 'UNKNOWN'):
             await self._owned_baseline(state)
-            if state['intent']['stepwise'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'):
+            if independent(state['intent']['stepwise']) or state['intent']['stepwise'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'):
                 self._refresh_hedge(state, child)
             await self._submit(child, 'hedge')
 
@@ -220,7 +220,7 @@ class StepwiseWorker(Worker):
             raise Reject('fresh hedge scope mismatch')
         quantity = number(child['primary_filled'], True)
         side = 'sell' if state['intent']['side'] == 'buy' else 'buy'
-        depth = book.walk(side, quantity, time.time(), 3)
+        depth = executable_depth(state['intent']['stepwise'], book, side, quantity)
         price = depth['worst_price']
         market.validate(quantity, price)
         reserved = [dict(quantity=c['intent']['quantity'], price=c['intent']['hedge_price'])
@@ -233,6 +233,9 @@ class StepwiseWorker(Worker):
     async def _observe_hedge(self, state):
         child = state['children'][-1]
         complete = await self._observe(child, 'hedge')
+        if independent(state['intent']['stepwise']) and not complete and number(child['hedge_filled'])>0:
+            child.update(status='ATTENTION',reason='partial IOC; no additional hedge or resubmit')
+            self._save(child,'failure_requires_attention')
         if not complete or state['status'] in ('ATTENTION', 'UNKNOWN'):
             return
         await self._owned_baseline(state)
@@ -264,6 +267,11 @@ class StepwiseWorker(Worker):
 
     async def _owned_baseline(self, state):
         """Only between resting orders: inventory must equal our confirmed fills."""
+        if independent(state['intent']['stepwise']):
+            # Operation execution is established ONLY by reserved order + trades.
+            # Preexisting positions and unrelated orders are operator-owned risk,
+            # never proof of a fill and never an account-wide flatness barrier.
+            return
         direction = 1 if state['intent']['side'] == 'buy' else -1
         for label, venue in (('primary', self.primary), ('hedge', self.hedge)):
             positions = await venue.positions()
@@ -323,13 +331,13 @@ class StepwiseWorker(Worker):
             if len({row['id'] for row in rows}) != len(rows):
                 raise Reject('trade identity reused across children')
             parent['fills'][label] = rows
-            parent[label + '_filled'] = str(sum(
-                (number(row['quantity'], True) for row in rows), Decimal(0)
+            parent[label + '_filled'] = str(exact_sum(
+                number(row['quantity'], True) for row in rows
             ))
-        direction = 1 if parent['intent']['side'] == 'buy' else -1
-        parent['residual_base'] = str(direction * (
-            number(parent['primary_filled']) - number(parent['hedge_filled'])
-        ))
+        residual = exact_sum((number(parent['primary_filled']),
+                              number(parent['hedge_filled']).copy_negate()))
+        parent['residual_base'] = str(residual if parent['intent']['side'] == 'buy'
+                                      else residual.copy_negate())
         fees = {}
         for rows in parent['fills'].values():
             for fill in rows:

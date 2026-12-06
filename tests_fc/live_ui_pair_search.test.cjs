@@ -17,7 +17,7 @@ test('search does not pin an unrelated selected instrument and preserves literal
  assert.equal(ui.filterMarketRows(rows,'').length,3);
 });
 test('directional waiting is neutral, records fresh hedge and describes both waiting legs accurately',()=>{
- assert.equal(ui.statusText('WAITING'),'Ожидает свежую ликвидность и допустимую цену лимитки');
+ assert.equal(ui.statusText('WAITING'),'Ожидает благоприятный спред и допустимую цену лимитки');
  const text=ui.stepwiseSummary({status:'WAITING',phase:'READY',intent:{stepwise:{pricing_rule:'DIRECTIONAL_V1',total_target:'2',per_order_step:'1'}}});
  assert.doesNotMatch(text,/после затрат|покрывают|покрыты/);
  assert.match(ui.eventText('hedge_refreshed_after_fill'),/свеж|обновл/i);

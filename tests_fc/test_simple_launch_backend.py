@@ -93,7 +93,7 @@ def make_history(s, *, sent=False):
     return (s.root/'worker'/'orders.sqlite3').read_bytes()
 
 
-def test_archived_unknown_history_blocks_distinct_strategy_even_after_restart(tmp_path):
+def test_archived_unknown_history_allows_distinct_strategy_even_after_restart(tmp_path):
     root=tmp_path/'private';s=LiveService(root)
     s.configure(config());old=make_history(s,sent=True)
     s.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=s._epoch)
@@ -101,14 +101,13 @@ def test_archived_unknown_history_blocks_distinct_strategy_even_after_restart(tm
     assert len(archived)==1 and archived[0].read_bytes()==old
     fresh=config();fresh['intent']['id']='not-a-budget-reset'
     s.configure(fresh)
-    with pytest.raises(Reject,match='archive_reconciliation_required'):
-        s.start([PASSWORD]*2,'ARM EXACT SCOPED ORDERS')
+    assert s.status()['deletion_warning'] is None
     s.close();s=LiveService(root)
     try:
-        assert s.status()['deletion_warning']=='archive_reconciliation_required'
-        with pytest.raises(Reject,match='archive_reconciliation_required'):
-            s.check([PASSWORD]*2)
+        assert s.status()['deletion_warning'] is None
+        assert s.status()['configured'] and not s.status()['running']
         assert not (root/'worker').exists()
+        assert archived[0].read_bytes()==old
     finally:s.close()
 
 
@@ -159,7 +158,7 @@ def test_checkbox_is_exact_true_not_truthy(service,bad,expected):
     ([{'symbol':'ETH','quantity':'1'}],[],'positions_not_flat'),
     ([{'symbol':'OTHER','quantity':'-0.1'}],[],'positions_not_flat'),
     ([],[{'foreign':'open-order'}],'open_orders_present')])
-def test_launch_requires_actual_both_account_flatness_and_zero_foreign_orders(service,inventory,orders,expected):
+def test_launch_accepts_operator_responsibility_for_existing_inventory_and_orders(service,inventory,orders,expected):
     sessions=[];armed=[]
     class Private(Session):
         async def positions(self):return inventory
@@ -168,10 +167,10 @@ def test_launch_requires_actual_both_account_flatness_and_zero_foreign_orders(se
     def factory(v,s):
         item=Private(v,s);sessions.append(item);return item
     service._factory=factory;service.configure(config());unlock(service)
-    with pytest.raises(Reject,match=expected):
-        service.launch(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
-    assert len(sessions)==2 and all(s.closed for s in sessions) and not armed
-    assert not (service.root/'worker').exists()
+    # Browser consent no longer claims or requires account flatness. This is a
+    # saved legacy Worker, whose own legacy baseline may still stop execution.
+    service.launch(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
+    assert len(sessions)==4 and all(s.closed for s in sessions[:2]) and armed
     assert service._runtime_lease is None
 
 

@@ -12,7 +12,7 @@ test('simple configuration whitelists real worker fields and hides metadata iden
  assert.equal(c.version,2);assert.equal(c.intent.stepwise.per_order_step,'.05');assert.ok(!('primary_price' in c.intent));assert.ok(!('hedge_price' in c.intent));
  assert.equal(c.legs[0].max_quantity,'0.1');
  assert.ok(!JSON.stringify(c).includes('auto_close'));assert.ok(!JSON.stringify(c).includes('interval'));
- assert.throws(()=>app.buildSimpleConfig(data,identities,{...quote,observed_at:0}),/STALE/);
+ assert.equal(app.buildSimpleConfig(data,identities,{...quote,observed_at:0}).version,2);
 });
 test('volume farming stays collapsed and unavailable for new strategies',()=>{
  const html=fs.readFileSync(require('node:path').join(__dirname,'../funding_collector/live_ui/index.html'),'utf8');

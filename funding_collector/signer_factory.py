@@ -174,6 +174,9 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
                                     session=session,fee_rate=spec.fee_rate_cap)
         else:
             raise Reject('unsupported hydration')
+        if authority.independent:
+            from pathlib import Path
+            bridge.ledger.bind_nonce_history(Path(spec.journal).parent)
         def snapshot():
             if identity.deployment=='aster-mainnet':return aster_snapshot(public,spec)
             if identity.deployment=='extended-mainnet-starknet':return extended_snapshot(public,spec)

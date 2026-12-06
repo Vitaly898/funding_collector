@@ -99,8 +99,8 @@ class RateLimit:
 
 class Sessions:
     """One absolute-TTL owner session. Timers revoke authority without HTTP traffic."""
-    def __init__(self,on_revoke,*,ttl=900):
-        if not 0<ttl<=900:raise ValueError('invalid ttl')
+    def __init__(self,on_revoke,*,ttl=3600):
+        if not 0<ttl<=3600:raise ValueError('invalid ttl')
         self.ttl=ttl;self.on_revoke=on_revoke
         self.lock=threading.RLock();self.record=None;self.timer=None;self.generation=0
         self.challenge_key=secrets.token_bytes(32)

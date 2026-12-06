@@ -17,7 +17,9 @@ def offline_config(**overrides):
                   Identity('lighter-core-mainnet', '123', 'a'*64, 4)]
     values = dict(lifetime=30, poll_seconds=.01, farming=None, auto_cost=None,
                   intent={'id':'offline', 'side':'buy', 'quantity':'0.02'},
-                  specs=[SimpleNamespace(identity=identity, symbol='ETH', stepwise=None) for identity in identities])
+                  specs=[SimpleNamespace(identity=identity, symbol='ETH', stepwise=None,
+                                         authority=lambda: SimpleNamespace(independent=False))
+                         for identity in identities])
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -27,7 +29,7 @@ def test_open_does_not_invert_session_and_metadata_locks(tmp_path, monkeypatch, 
     from funding_collector import supervised
     service = LiveService(tmp_path/'private')
     service._config = offline_config()
-    auth = Sessions(service.stop)
+    auth = Sessions(service.revoke_browser)
     token, _ = auth.issue()
     epoch = service._epoch
     created = threading.Event()
@@ -46,9 +48,11 @@ def test_open_does_not_invert_session_and_metadata_locks(tmp_path, monkeypatch, 
             authorizing.set()
             assert revoking.wait(1)
         return auth.validate(token) is not None
-    service._authorization = authorized
     failures = []
     def opening():
+        # Request authority is captured in the HTTP/request thread, not shared
+        # through a process-wide callback that another login could replace.
+        service._authorization = authorized
         try:
             service._open(['offline-passphrase']*2, epoch, True)
         except Reject:
@@ -123,7 +127,8 @@ def timer_lifecycle(tmp_path, monkeypatch):
     service._config = offline_config()
     timers = []
     legs = [SimpleNamespace(vault=SimpleNamespace(lock=Mock()), close=Mock(),
-                            unlock=Mock(), alive=True) for _ in range(2)]
+                            unlock=Mock(), alive=True,
+                            authority=SimpleNamespace(independent=False)) for _ in range(2)]
     for leg in legs:
         async def registration():
             return True
@@ -163,18 +168,9 @@ def timer_lifecycle(tmp_path, monkeypatch):
 def test_failed_start_timer_cannot_revoke_retry(timer_lifecycle, monkeypatch):
     from funding_collector import supervised
     service, timers, legs = timer_lifecycle
-    real_thread = threading.Thread
-    first_start = True
-    class FastFailureThread(real_thread):
-        def start(self):
-            nonlocal first_start
-            failed_run = first_start
-            first_start = False
-            super().start()
-            if failed_run:
-                self.join(1)
-                assert not self.is_alive(), 'failed worker did not finish before start returned'
-    monkeypatch.setattr(threading, 'Thread', FastFailureThread)
+    # The worker now starts within the authorization commit lock. Do not join
+    # it from Thread.start() while that lock is held: the real worker must acquire
+    # it before opening sessions. start() itself waits for the failure handoff.
     def fail_open(*a, **k):
         raise Reject('offline_failure')
     monkeypatch.setattr(supervised, 'open_sessions', fail_open)

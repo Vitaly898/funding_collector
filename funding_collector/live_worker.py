@@ -13,7 +13,7 @@ from decimal import Decimal
 import hashlib
 import json
 import time
-from .domain import Reject,number
+from .domain import Reject,number,exact_sum
 from .live import Order,OrderLedger,validate_private_pair
 
 MODE='DN_PRIVATE_FULL_LIMIT_ONE_IOC_V1'
@@ -42,6 +42,11 @@ class Worker:
     def arm(self, confirmation, *, lifetime):
         self.primary.authority.arm(confirmation,lifetime=lifetime)
         self.hedge.authority.arm(confirmation,lifetime=lifetime)
+        self.armed=True
+
+    def arm_operation(self, confirmation):
+        self.primary.authority.arm_operation(confirmation)
+        self.hedge.authority.arm_operation(confirmation)
         self.armed=True
 
     def add(self, intent):
@@ -135,7 +140,7 @@ class Worker:
         for f in fills:
             expected_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(venue.identity.deployment,'USDC')
             if f['id'] in seen or f['fee_currency']!=expected_currency:raise Reject('invalid fee/fill identity')
-            seen.add(f['id']);total+=number(f['quantity'],True)
+            seen.add(f['id']);total=exact_sum((total,number(f['quantity'],True)))
             number(f['price'],True);number(f['fee'])
             if 'executed_at' in f:
                 number(f['executed_at'],True)
@@ -157,8 +162,8 @@ class Worker:
         target=number(s['intent']['quantity'] if label=='primary' else s['primary_filled'])
         if total>target:raise Reject('confirmed order overfill; no automatic flatten')
         s['fills'][label]=fills;s[label+'_filled']=str(total)
-        direction = Decimal(1) if s['intent']['side'] == 'buy' else Decimal(-1)
-        s['residual_base']=str(direction*(number(s['primary_filled'])-number(s['hedge_filled'])))
+        residual=exact_sum((number(s['primary_filled']),number(s['hedge_filled']).copy_negate()))
+        s['residual_base']=str(residual if s['intent']['side']=='buy' else residual.copy_negate())
         currencies={}
         for rows in s['fills'].values():
             for f in rows:

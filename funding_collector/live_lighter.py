@@ -46,13 +46,17 @@ class LighterPrivate:
         from .lighter_order_stream import OrderStream
         if self._order_stream is not None:return
         self._order_stream=OrderStream(self.identity.deployment,int(self.identity.account),
-            self.market.market_id,self._auth,lambda:time.monotonic()<self.authority._until,wake_event)
+            self.market.market_id,self._auth,lambda:self.authority._until is None or time.monotonic()<self.authority._until,wake_event)
         self._order_stream.start()
 
     def _mapped(self, client_id, *, create=False):
         db=self.ledger.db
         if create:
-            db.execute('INSERT OR IGNORE INTO client_map(id) VALUES (?)',(client_id,));db.commit()
+            if self.ledger.nonce_history is not None:
+                n=self.ledger.client_index(client_id)
+                db.execute('INSERT OR IGNORE INTO client_map(n,id) VALUES (?,?)',(n,client_id))
+            else:db.execute('INSERT OR IGNORE INTO client_map(id) VALUES (?)',(client_id,))
+            db.commit()
         row=db.execute('SELECT n FROM client_map WHERE id=?',(client_id,)).fetchone()
         if not row or not 1 <= row[0] < 2**48:raise Reject('unmapped/out-of-range Core client id')
         return row[0]

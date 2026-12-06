@@ -8,7 +8,9 @@ from funding_collector.web_auth import initialize_owner
 
 class Service:
     def __init__(self,root):
-        self.stops=0;self.calls=[];self._meta=threading.RLock();self._epoch=0
+        self.revocations=0;self.stops=0;self.calls=[];self._meta=threading.RLock();self._epoch=0
+    def revoke_browser(self):
+        with self._meta:self.revocations+=1;self._epoch+=1
     def stop(self):
         with self._meta:self.stops+=1;self._epoch+=1
         return self.status()
@@ -61,12 +63,13 @@ def test_login_private_gate_csrf_logout(server):
     assert request(s,'/api/live/configure','POST',{'config':{}},cookie)[0]==403
     assert request(s,'/api/live/configure','POST',{'config':{}},cookie,csrf)[0]==200
     assert s.service.calls==[{}]
-    before=s.service.stops
+    before=s.service.revocations
     code,headers,row=request(s,'/api/auth/logout','POST',{},cookie,csrf)
     assert code==200
     # Server revocation is authoritative; a late response must not clear a newer login cookie.
     assert 'Set-Cookie' not in headers
-    assert s.service.stops>before
+    assert s.service.revocations>before
+    assert s.service.stops==0
     assert request(s,'/api/live/status',cookie=cookie)[0]==401
 
 def test_old_logout_cannot_revoke_new_login(server,monkeypatch):
@@ -105,9 +108,10 @@ def test_success_response_is_sent_after_kdf_slot_is_released(server,monkeypatch)
 
 def test_expiry_actively_fences(server):
     cookie,csrf=login(server)
-    before=server.service.stops
+    before=server.service.revocations
     time.sleep(.55)
-    assert server.service.stops>before
+    assert server.service.revocations>before
+    assert server.service.stops==0
     assert request(server,'/api/live/status',cookie=cookie)[0]==401
 
 @pytest.mark.parametrize('headers',[{'Host':'evil.test'},{'Origin':'https://evil.test'},{'Transfer-Encoding':'chunked'},{'Content-Length':'17000'}])

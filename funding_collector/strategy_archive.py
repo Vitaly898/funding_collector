@@ -1,8 +1,8 @@
 """Journaled, fail-closed archival of the fixed strategy state group.
 
 A durable manifest is the commit point. Recovery MUST run before loading config.
-No vault/owner/lock paths are movable. History with any execution evidence is a
-permanent conservative account barrier; this module never reconciles exchanges.
+No vault/owner/lock or account/key nonce-history paths are movable. The operator
+accepts responsibility for forgotten exposure; this module never contacts venues.
 """
 from contextlib import contextmanager
 import fcntl
@@ -82,7 +82,9 @@ def tombstoned(root, strategy_id):
 
 
 def blocked(root):
-    return any(m['blocked'] or not (p/'complete.json').exists() for p,m in manifests(root))
+    # Historical execution evidence is archival, not authority over a new intent.
+    # Incomplete/corrupt filesystem transactions still fail closed.
+    return any(not (p/'complete.json').exists() for p,m in manifests(root))
 
 
 def _task_evidence(row):

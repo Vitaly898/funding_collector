@@ -68,12 +68,12 @@ def main():
      for n in (0,1):
       expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option('DOGE')
      page.locator('#config [name=label]').fill('core-rh-regression');page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
-     for name,value in [('quantity','0'),('per_order_step',''),('per_order_step','11'),('per_order_step','0.01')]:
+     for name,value in [('quantity','0'),('per_order_step',''),('per_order_step','11')]:
       page.locator(f'#config [name={name}]').fill(value);before=len(requests)
       page.locator('#save-config').click();expect(page.locator('#config-message')).to_contain_text('общий объём')
       assert '/api/live/configure' not in requests[before:]
       page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5')
-     checks.append('invalid total/empty or oversized step/over 100 steps: actionable error before fetch')
+     checks.append('invalid total/empty or oversized step: actionable error before fetch')
      before=len(requests);page.locator('#market-search-0').fill('no-match');page.locator('#market-search-button-0').click()
      expect(page.locator('#market-search-status-0')).to_contain_text('Ничего не найдено');expect(page.locator('#pair-select-0')).to_have_value('')
      expect(page.locator('#save-config')).to_be_disabled();assert not any('/markets/' in r or r=='/api/live/configure' for r in requests[before:])

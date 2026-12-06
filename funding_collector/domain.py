@@ -16,6 +16,58 @@ def number(value, positive=False):
     return result
 
 
+# Resource ceiling, NOT a business quantity/notional limit. This comfortably
+# covers every 48-character/18-fraction policy quantity and native API precision.
+# Bound input text, coefficient digits, fixed-point width and aligned width
+# before any coefficient loop, integer conversion or power expansion.
+DECIMAL_REPRESENTATION_LIMIT = 4096
+
+
+def quantity_parts(values):
+    """Return finite Decimal tuples and a resource-bounded common exponent."""
+    parts = []
+    for value in values:
+        if isinstance(value, str) and len(value) > DECIMAL_REPRESENTATION_LIMIT:
+            raise Reject('decimal representation exceeds resource limit')
+        part = number(value).as_tuple()
+        exponent = part.exponent
+        if (len(part.digits) > DECIMAL_REPRESENTATION_LIMIT
+                or abs(exponent) > DECIMAL_REPRESENTATION_LIMIT
+                or max(0, len(part.digits) + exponent) - min(0, exponent)
+                > DECIMAL_REPRESENTATION_LIMIT):
+            raise Reject('decimal representation exceeds resource limit')
+        parts.append(part)
+    exponent = min((part.exponent for part in parts), default=0)
+    if any(len(part.digits) + part.exponent - exponent > DECIMAL_REPRESENTATION_LIMIT
+           for part in parts):
+        raise Reject('decimal representation exceeds resource limit')
+    return parts, exponent
+
+
+def exact_sum(values):
+    """Sum finite base quantities without applying the ambient Decimal context.
+
+    Align integer coefficients at the finest operand exponent. Constructing the
+    result from a tuple (unlike arithmetic, normalize or unary +/-) is exact.
+    """
+    parts, exponent = quantity_parts(values)
+    if not parts:
+        return Decimal(0)
+    total = 0
+    for part in parts:
+        coefficient = 0
+        for digit in part.digits:
+            coefficient = coefficient * 10 + digit
+        if coefficient:
+            total += (-coefficient if part.sign else coefficient) * 10 ** (int(part.exponent) - exponent)
+        # Includes carry growth in a many-operand sum, before further expansion.
+        if abs(total) >= 10 ** DECIMAL_REPRESENTATION_LIMIT:
+            raise Reject('decimal representation exceeds resource limit')
+    result = Decimal((int(total < 0), Decimal(abs(total)).as_tuple().digits, exponent))
+    quantity_parts((result,))
+    return result
+
+
 class Instrument:
     """Verified normalized units. Only linear, unit-base, USD quote supported.
 

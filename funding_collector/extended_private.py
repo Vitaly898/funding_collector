@@ -253,6 +253,13 @@ class ExtendedPrivate:
         if str(row.account_id) != self.identity.account or row.market != self.instrument.symbol:
             raise Reject('Extended row account/market identity mismatch')
 
+    def _accountwide_row_selected(self, row):
+        # These endpoints are account-wide. Independent preflight ignores other
+        # markets, but never a wrong account; scoped order/trade reads stay strict.
+        if str(row.account_id) != self.identity.account:
+            raise Reject('Extended row account/market identity mismatch')
+        return not self.authority.independent or row.market == self.instrument.symbol
+
     async def positions(self):
         from x10.models.position import PositionModel
         await self._guard()
@@ -261,6 +268,7 @@ class ExtendedPrivate:
             raise Reject('Extended positions truncated')
         out = []
         for row in response.data:
+            if not self._accountwide_row_selected(row): continue
             self._row_scope(row)
             if str(row.status) != 'OPENED' or str(row.side) not in ('LONG','SHORT'):
                 raise Reject('Extended position status/side mismatch')
@@ -313,6 +321,7 @@ class ExtendedPrivate:
             raise Reject('Extended open orders truncated')
         out = []
         for row in response.data:
+            if not self._accountwide_row_selected(row): continue
             self._validate_order_row(row)
             if str(row.status) not in ('NEW','PARTIALLY_FILLED','UNTRIGGERED'):
                 raise Reject('Extended unexpected open order status')
@@ -384,12 +393,15 @@ class ExtendedPrivate:
                 raise ValueError('unrepresentable settlement units')
         except Exception:
             raise Reject('Extended exact settlement precision required') from None
-        fees = (await self._request('GET', 'user/fees', list[TradingFeeModel],
-                                   params={'market':self.instrument.symbol})).data
-        if (len(fees) != 1 or fees[0].market != self.instrument.symbol
-                or not 0 <= number(fees[0].taker_fee_rate) <= self.fee_rate
-                or number(fees[0].builder_fee_rate) != 0):
-            raise Reject('Extended fee scope/cap mismatch')
+        if not self.authority.independent:
+            fees = (await self._request('GET', 'user/fees', list[TradingFeeModel],
+                                       params={'market':self.instrument.symbol})).data
+            if (len(fees) != 1 or fees[0].market != self.instrument.symbol
+                    or not 0 <= number(fees[0].taker_fee_rate) <= self.fee_rate
+                    or number(fees[0].builder_fee_rate) != 0):
+                raise Reject('Extended fee scope/cap mismatch')
+        # Independent orders retain the exchange-mandatory signed fee cap, not
+        # a claim about observed account fees and not an application cost gate.
         # Fetches may have consumed the authority lifetime. Recheck before WAL.
         self.authority.check(self.identity, self.market.symbol, self.market.market_id, order)
         # SDK's nonce generator uses uint32. A durable monotone counter seeded

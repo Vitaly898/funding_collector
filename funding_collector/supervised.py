@@ -74,7 +74,8 @@ def load_config(path, root):
         else:validate_policy(i['stepwise'])
         total=number(i['quantity'],True)
         if total!=number(i['stepwise']['total_target'],True):raise Reject('target alias mismatch')
-        if any(total>s.authority().max_quantity for s in specs):raise Reject('target exceeds aggregate quantity grant')
+        from .stepwise import independent
+        if not independent(i['stepwise']) and any(total>s.authority().max_quantity for s in specs):raise Reject('target exceeds aggregate quantity grant')
         if automatic:
             from .entry_cost_policy import load_approval
             unresolved=Config(tuple(specs),dict(i),c['lifetime'],float(c['poll_seconds']),auto_cost={})
@@ -192,7 +193,8 @@ def validate_public(c, *, reader=None):
             plan=quantities(i['stepwise'],[market]) if spec.stepwise else quantity_plan(i['stepwise'],[market])
             for q in {plan[0],plan[-1]}:
                 side=i['side'] if n==0 else ('sell' if i['side']=='buy' else 'buy')
-                depth=sample[1].walk(side,q,time.time(),3)
+                from .stepwise import executable_depth
+                depth=executable_depth(i['stepwise'],sample[1],side,q)
                 market.validate(q,depth['worst_price'])
                 from .stepwise import check_remaining_budget
                 check_remaining_budget(spec.authority(), q, depth['worst_price'])
@@ -218,7 +220,8 @@ def validate_public(c, *, reader=None):
                                deployment=c.specs[0].identity.deployment)
             for n, (spec, sample, rows) in enumerate(zip(c.specs, samples, reservations)):
                 side = c.intent['side'] if n==0 else ('sell' if c.intent['side']=='buy' else 'buy')
-                depth = sample[1].walk(side, quantity, time.time(), 3)
+                from .stepwise import executable_depth
+                depth = executable_depth(c.intent['stepwise'], sample[1], side, quantity)
                 price = quote['primary_price'] if n==0 and quote else depth['worst_price']
                 check_remaining_budget(spec.authority(), quantity, price, [r for _, r, _ in rows], depth_price=depth['worst_price'])
     if any(s.identity.deployment=='entropy-mainnet-io' for s in c.specs):

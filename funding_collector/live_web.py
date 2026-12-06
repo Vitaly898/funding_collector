@@ -1,7 +1,7 @@
 """Loopback-only single-owner live UI. Separate from the legacy paper HTTP app.
 
 make_server(root, *, host='127.0.0.1', port=8765, origin=None,
-            service_factory=None, session_ttl=900) -> HTTPServer
+            service_factory=None, session_ttl=3600) -> HTTPServer
 The factory seam supplies a service only, never bypasses owner authentication.
 """
 import argparse
@@ -58,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
         if cookie:self.send_header('Set-Cookie',cookie)
         self.end_headers();self.wfile.write(raw);self.close_connection=True
     def cookie(self,name,value,*,clear=False):
-        return f'{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={0 if clear else 900}'+('; Secure' if self.server.secure else '')
+        return f'{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={0 if clear else self.server.sessions.ttl}'+('; Secure' if self.server.secure else '')
     def cookies(self):
         values=self.headers.get_all('Cookie',[])
         if len(values)>1:raise ValueError()
@@ -260,21 +260,23 @@ class Handler(BaseHTTPRequestHandler):
                 # an HTTP bypass for authenticated server-owned account fees.
                 if name=='configure' and isinstance(data['config'],dict) and data['config'].get('version')==2:
                     from .entry_cost_policy import quantity_plan
+                    from .stepwise import independent,validate_policy
                     intent=data['config'].get('intent')
                     if not isinstance(intent,dict):raise Reject('invalid automatic intent')
-                    quantity_plan(intent.get('stepwise'))
+                    policy=intent.get('stepwise')
+                    validate_policy(policy) if independent(policy) else quantity_plan(policy)
                 result=getattr(s.service,name)(**data)
                 if isinstance(result,dict) and 'runtime_unlock' in result:
                     import hashlib
                     result['runtime_unlock']=s.service.status(authority_id=hashlib.sha256(token.encode()).hexdigest())['runtime_unlock']
                 if s.sessions.validate(token)!=csrf:
-                    s.service.stop();status,result=401,{'error':'authentication_required'}
+                    status,result=401,{'error':'authentication_required'}
                 else:status=200
         finally:s.kdf.release()
         return self.reply(status,result)
 
 
-def make_server(root,*,host='127.0.0.1',port=8765,origin=None,service_factory=None,session_ttl=900):
+def make_server(root,*,host='127.0.0.1',port=8765,origin=None,service_factory=None,session_ttl=3600):
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     if host!='127.0.0.1':raise ValueError('loopback bind required')
     owner=OwnerAuth(root)
@@ -290,7 +292,7 @@ def make_server(root,*,host='127.0.0.1',port=8765,origin=None,service_factory=No
         server.secure=server.origin.startswith('https://')
         from .live_web_service import LiveService
         server.owner=owner;server.service=(service_factory or LiveService)(root)
-        server.sessions=Sessions(server.service.stop,ttl=session_ttl)
+        server.sessions=Sessions(server.service.revoke_browser,ttl=session_ttl)
         server.login_limit=RateLimit(5,60);server.mutation_limit=RateLimit(12,60)
         server.public_read_limit=RateLimit(60,60)
         server.kdf=threading.BoundedSemaphore(1)

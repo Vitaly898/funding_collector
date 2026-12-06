@@ -169,10 +169,10 @@ class KeyStore:
     @property
     def unlocked(self):
         with self.__mutex:
-            if time.monotonic()>=self.__until:self.lock()
+            if self.__until is not None and time.monotonic()>=self.__until:self.lock()
             return self.__secret is not None
 
-    def handoff(self, identity, connection, on_lock):
+    def handoff(self, identity, connection, on_lock, *, operation=False):
         """Internal trusted pipe only. Purge parent buffer; retain revocation timer.
 
         This is not export/serialization support. Python/crypto immutable copies
@@ -186,6 +186,11 @@ class KeyStore:
             try:connection.send_bytes(self.__secret)
             finally:
                 self.__secret[:]=b'\0'*len(self.__secret);self.__secret=None
+            # Only the already-spawned backend receives this capability. No
+            # secret is retained in the vault, and explicit lock still revokes it.
+            if operation and self.__timer:
+                self.__timer.cancel();self.__timer=None
+                self.__until=None
 
     def lock(self):
         with self.__mutex:
