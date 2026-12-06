@@ -19,9 +19,9 @@ test('connection validation retains deployment-specific identities and never tri
  const extended={deployment:'extended-mainnet-starknet',account:'23',signer:'0xabc',api_key_index:''};
  assert.equal(validateConnection(extended).signer,'0xabc');
 });
-test('search is per-list, case-insensitive, preserves exact symbols and selected nonmatching row',()=>{
+test('search is per-list, case-insensitive, preserves exact symbols and excludes nonmatching selection',()=>{
  const rows=[{symbol:'ETH',label:'ETH',base:'ETH',supported:true},{symbol:'kPEPE',label:'kPEPE',base:'kPEPE',supported:true},{symbol:'io:OAI',label:'io:OAI',base:'OAI',supported:false}];
- assert.deepEqual(filterMarketRows(rows,' pepe ','ETH'),[rows[0],rows[1]]);
+ assert.deepEqual(filterMarketRows(rows,' pepe ','ETH'),[rows[1]]);
  assert.deepEqual(filterMarketRows(rows,'oai',''),[rows[2]]);
  assert.deepEqual(filterMarketRows(rows,'unmatched',''),[]);
  assert.deepEqual(filterMarketRows(rows,'',''),rows);

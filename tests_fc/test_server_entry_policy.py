@@ -62,7 +62,10 @@ def test_explicit_check_materializes_trusted_policy_and_persists_grant(tmp_path,
         assert state['checked'] and state['entry_cost_policy']['state']=='VERIFIED'
         assert all(row.closed for row in sessions)
         policy=s._config.intent['stepwise']
-        assert policy==dict(c['intent']['stepwise'],maker_fee_bps='0.25',taker_fee_bps='3',reserve_bps='10',min_entry_edge_bps='5')
+        assert policy==dict(c['intent']['stepwise'],maker_fee_bps='0.25',taker_fee_bps='3',
+                            reserve_bps='0',min_entry_edge_bps='0',pricing_rule='OWN_VENUE_OFFSET_V1',maker_offset_bps='10')
+        assert state['entry_cost_policy']['policy']==policy
+        assert all(row['source']=='lighter.accountLimits' for row in state['entry_cost_policy']['sources'])
         assert s._config.specs[0].stepwise and s._config.specs[1].stepwise
         from funding_collector.signer_session import stepwise_budget
         grants=[stepwise_budget(spec) for spec in s._config.specs]

@@ -1,9 +1,51 @@
 'use strict';
 (function(root){
+const liveErrors={
+ runtime_locked:'Проверьте готовность ключей в Подключениях.',
+ positions_not_flat:'На аккаунтах есть позиции. Сверьте позиции на биржах перед запуском.',
+ open_orders_present:'На аккаунтах есть открытые ордера. Сверьте заявки на биржах перед запуском.',
+ strategy_mismatch:'Стратегия изменилась. Обновите список и повторите действие.',
+ strategy_running:'Стратегия работает. Сначала остановите исполнение.',
+ archive_reconciliation_required:'Нужна ручная сверка истории предыдущей стратегии. Новый запуск заблокирован.'
+};
+function liveErrorText(error){return liveErrors[error.message]||(error.message==='RATE_LIMITED'?'Слишком часто. Подождите минуту.':'Операция отклонена. Обновите статус и проверьте подключения.');}
+// Dialog ownership includes the actual strategy ID and authentication generation.
+function createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onResult,onPending=()=>{},action='launch'}){
+ let row={},target=null,serial=0,pending=false;
+ const launch=action==='launch';
+ const known=id=>(row.strategies||[]).some(s=>s.id===id);
+ const ready=()=>row.vaults?.length===2&&row.vaults.every(v=>v?.automatic_ready===true);
+ function sync(){
+  const locked=launch&&!ready();
+  if(link)link.hidden=!locked;
+  if(locked)message.textContent=liveErrors.runtime_locked;
+  else if(message.textContent===liveErrors.runtime_locked)message.textContent='';
+  submit.disabled=pending||!target||!known(target)||row.running===true||(launch&&(!checkbox.checked||locked));
+ }
+ function reset(){serial++;target=null;pending=false;if(checkbox)checkbox.checked=false;message.textContent='';if(dialog.open)dialog.close();sync();onPending(false);}
+ function open(id){if(pending||!known(id)||row.running===true)return;reset();target=id;sync();dialog.showModal();}
+ function update(value){row=value;if(target&&(!known(target)||row.running===true)){reset();return;}sync();}
+ async function send(){
+  sync();if(submit.disabled)return;
+  const id=target,version=++serial,epoch=client.generation;
+  const active=()=>version===serial&&epoch===client.generation&&client.authenticated&&target===id&&known(id);
+  pending=true;sync();onPending(true);message.textContent=launch?'Проверка аккаунтов и запуск…':'Удаление стратегии…';
+  try{
+   const result=await client.mutate(action,launch?{strategy_id:id,positions_flat_confirmed:true}:{strategy_id:id,confirmed:true});
+   if(active()){reset();onResult(result);}
+  }catch(error){if(active()&&error.message!=='STALE'){if(error.message==='runtime_locked')row={...row,vaults:[]};message.textContent=liveErrorText(error);}}
+  finally{if(version===serial){pending=false;sync();onPending(false);}}
+ }
+ if(checkbox)checkbox.addEventListener('change',sync);
+ cancel.addEventListener('click',reset);
+ dialog.addEventListener('cancel',event=>{event.preventDefault();reset();});
+ dialog.addEventListener('close',()=>{if(!dialog.open&&target)reset();});
+ return {open,update,reset,submit:send,get pending(){return pending;}};
+}
 function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
- let authenticated=false,csrf='',generation=0,boot=null,poll=null;
- const allowed=new Set(['configure','prepare','setup','check','start','lock','markets','quote']);
- function reset(){authenticated=false;csrf='';boot=null;poll=null;onAuth(false);}
+ let authenticated=false,csrf='',generation=0,boot=null,poll=null,sourceFlight=null;
+ const allowed=new Set(['configure','prepare','setup','check','start','lock','markets','quote','unlock-runtime','launch','delete-strategy']);
+ function reset(){authenticated=false;csrf='';boot=null;poll=null;sourceFlight=null;onAuth(false);}
  async function request(path,body,epoch=generation,token=csrf,{signal,isCurrent=()=>true}={}){
   const options={credentials:'same-origin',redirect:'error',cache:'no-store',headers:{}};
   if(signal)options.signal=signal;
@@ -12,7 +54,7 @@ function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
   const data=await response.json();
   if(epoch!==generation||!isCurrent()||signal?.aborted)throw Error('STALE');
   if(response.status===401){if(path==='/api/auth/login')throw Error('LOGIN_FAILED');generation++;reset();throw Error('AUTH_REQUIRED');}
-  if(!response.ok)throw Error(response.status===429?'RATE_LIMITED':'OPERATION_REFUSED');
+  if(!response.ok)throw Error(response.status===429?'RATE_LIMITED':response.status===409&&Object.hasOwn(liveErrors,data?.error)?data.error:'OPERATION_REFUSED');
   return data;
  }
  function bootstrap(){
@@ -25,7 +67,7 @@ function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
  }
  async function login(password){
   if(!csrf)await bootstrap();
-  generation++;poll=null;const epoch=generation;
+  generation++;poll=null;sourceFlight=null;const epoch=generation;
   const data=await request('/api/auth/login',{password},epoch);
   authenticated=true;csrf=data.csrf_token;onAuth(true);return data;
  }
@@ -51,7 +93,13 @@ function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
   if(!authenticated)throw Error('AUTH_REQUIRED');
   return request('/api/live/price?deployment='+encodeURIComponent(deployment)+'&symbol='+encodeURIComponent(symbol),undefined,generation,csrf,options);
  }
- return {bootstrap,login,logout,status,mutate,markets,price,get authenticated(){return authenticated;},get generation(){return generation;}};
+ function entrySources(){
+  if(!authenticated)return Promise.reject(Error('AUTH_REQUIRED'));
+  if(sourceFlight)return sourceFlight;
+  const pending=request('/api/live/entry-sources').finally(()=>{if(sourceFlight===pending)sourceFlight=null;});
+  sourceFlight=pending;return pending;
+ }
+ return {bootstrap,login,logout,status,mutate,markets,price,entrySources,get authenticated(){return authenticated;},get generation(){return generation;}};
 }
 function createMarketLoader({client,onChange}){
  const flights=new Map(),versions=[0,0];let epoch=0;
@@ -102,7 +150,7 @@ function configErrorText(error){
 }
 function filterMarketRows(rows,query,selected=''){
  const term=String(query||'').trim().toLowerCase();
- return rows.filter(row=>row.symbol===selected||[row.symbol,row.label,row.base].some(v=>String(v||'').toLowerCase().includes(term)));
+ return rows.filter(row=>[row.symbol,row.label,row.base].some(v=>String(v||'').toLowerCase().includes(term)));
 }
 function serializeSetupSecret(data,extended){
  return extended?{api_key:data.api_key,stark_private_key:data.stark_private_key,stark_public_key:data.stark_public_key,vault:decimalInteger(data.vault,'18446744073709551615')}:data.secret;
@@ -128,6 +176,82 @@ function buildSimpleConfig(common,identities,quote,feeCaps=[]){
   // Costs are resolved and verified by the server, never guessed by the browser.
   return {version:2,legs,intent:{id:common.id,quantity:common.quantity,side:common.side,stepwise:policy},lifetime:Number(common.lifetime),poll_seconds:Number(common.poll_seconds)};
 }
+function entrySourceNumber(value){return typeof value==='number'&&Number.isFinite(value)?String(Number(value.toFixed(4))):'—';}
+function entrySourceURL(value){
+ // Only the two supplied pages are links; upstream row text is never markup.
+ return ['https://fund.thevsedefi.xyz/screener','https://rwa.perpetualpulse.xyz/xau-perp/100k'].includes(value)?value:null;
+}
+function renderEntrySources(doc,host,data){
+ host.replaceChildren();
+ const el=(tag,text,parent=host)=>{const node=doc.createElement(tag);if(text!==undefined)node.textContent=text;parent.append(node);return node;};
+ const num=entrySourceNumber,pct=v=>typeof v==='number'&&Number.isFinite(v)?num(v*100)+'%':'—';
+ function source(title,value,url){
+  const box=el('article');box.className='entry-source';el('h3',title,box);
+  const link=el('a','Открыть источник',box);link.href=entrySourceURL(url);link.target='_blank';link.rel='noopener noreferrer';
+  const s=value||{};
+  el('p',({ok:'OK · снимок источника',stale:'Устарело',unavailable:'Недоступно'})[s.state]||'Состояние неизвестно',box);
+  el('p','as_of: '+(s.as_of||'—'),box);
+  if(s.error)el('p','Ошибка источника: '+s.error,box);
+  if(s.truncated)el('p','Усечено upstream',box);
+  if(s.limited)el('p','Ограниченное покрытие',box);
+  return box;
+ }
+ function table(box,headers,rows,values){
+  const wrap=el('div',undefined,box);wrap.className='entry-table-scroll';wrap.setAttribute('tabindex','0');
+  const t=el('table',undefined,wrap),head=el('thead',undefined,t),tr=el('tr',undefined,head);
+  headers.forEach(h=>el('th',h,tr));const body=el('tbody',undefined,t);
+  rows.forEach(r=>{const row=el('tr',undefined,body);values(r).forEach(v=>el('td',v??'—',row));});
+  if(!rows.length)el('p','Нет строк',box);
+  return wrap;
+ }
+ const sources=data?.sources||{},cost=sources.execution_cost||{},fund=sources.funding||{};
+ const c=source('RWAPulse · издержки',cost,'https://rwa.perpetualpulse.xyz/xau-perp/100k');
+ el('p','Ограниченное покрытие: LGT / HL / EXT. RH отсутствует; Core не заменяет RH. Каждый актив и venue — отдельная строка, не эквивалент хеджа.',c);
+ el('p','Taker all-in · 100k USD: текущий снимок и Медиана 7д, bps. Фиксированные 10k / 100k / 1m не масштабируются линейно и не являются ценами реальных ордеров. Maker-пара стратегии — не эти taker-издержки.',c);
+ const label=el('label','Фильтр актива или venue',c),filter=el('input',undefined,label);filter.type='search';filter.autocomplete='off';filter.setAttribute('aria-label','Фильтр издержек');
+ const count=el('p','',c),holder=el('div',undefined,c);
+ const markets=Array.isArray(cost.markets)?cost.markets:[];
+ function costs(){
+  holder.replaceChildren();const term=String(filter.value||'').trim().toLowerCase();
+  const venueLabel=r=>[r.venue,r.listing?.builder_name,r.listing?.venue_symbol].filter(Boolean).join(' · ');
+  const rows=markets.filter(r=>[r.asset,venueLabel(r)].some(v=>String(v||'').toLowerCase().includes(term)));
+  count.textContent='Показаны '+Math.min(rows.length,30)+' из '+rows.length+' · всего получено '+markets.length;
+  table(holder,['Актив','Venue','Рынок','100k сейчас · bps','Медиана 7д · bps','as_of'],rows.slice(0,30),r=>[r.asset,venueLabel(r),r.market_open===false?'Рынок закрыт':r.market_open===true?'Открыт':'—',num(r.current_bps?.['100000']),num(r.reference_bps?.['100000']),r.as_of||'—']);
+ }
+ filter.oninput=costs;costs();
+ const f=source('FundingScreener',fund,'https://fund.thevsedefi.xyz/screener');
+ el('p','Funding · годовое представление истории (APR), не прогноз. NOW и период — bps/hr в указанном направлении; отрицательный NOW означает расход, не гарантированный carry. Usual 4д — усечённое историческое среднее.',f);
+ const rows=Array.isArray(fund.rows)?fund.rows:[];
+ function group(supported,title){
+  const details=el('details',undefined,f);details.open=supported;el('summary',title,details);
+  const all=rows.filter(r=>r.execution_supported===supported);
+  el('p','Показаны '+Math.min(10,all.length)+' из '+all.length+' полученных · upstream всего '+num(fund.total_rows),details);
+  table(details,['Актив','Шорт','Лонг','NOW · bps/hr','Usual 4д · bps/hr','Период 4д · bps/hr','APR истории · %','Покрытие 7д','Удержание 4д'],all.slice(0,10),r=>[r.asset,r.short_venue,r.long_venue,num(r.now_bps_hr),num(r.usual_4d_bps_hr),num(r.period_4d_bps_hr),num(r.apr_4d_pct),pct(r.coverage_7d),pct(r.held_4d)]);
+ }
+ group(true,'Core ↔ RH · нужна проверка аккаунтов');group(false,'Только обзор');
+ el('p','Совпадение metadata и аккаунтов не гарантировано. Только ручной выбор: данные не заполняют стратегию и не разрешают вход.',f);
+}
+function createEntrySourcePanel({client,doc,host,status,button}){
+ let version=0,pending=null;
+ function reset(){version++;pending=null;host.replaceChildren();status.textContent='Источники ещё не загружены.';button.disabled=false;}
+ function refresh(){
+  if(pending)return pending;
+  if(!client.authenticated)return Promise.resolve();
+  const current=++version,epoch=client.generation;
+  button.disabled=true;status.textContent='Загрузка источников…';
+  const active=()=>current===version&&epoch===client.generation&&client.authenticated;
+  const task=(async()=>{
+   try{
+    const data=await client.entrySources();
+    if(!active())return;
+    if(data?.version!==1||data.read_only!==true||!data.sources)throw Error('INVALID_SOURCE_DATA');
+    renderEntrySources(doc,host,data);status.textContent='Снимки загружены. Время и актуальность указаны у каждого источника.';
+   }catch(error){if(active()&&error.message!=='STALE'){host.replaceChildren();status.textContent='Не удалось загрузить источники. Попробуйте обновить ещё раз.';}}
+   finally{if(current===version){button.disabled=false;pending=null;}}
+  })();pending=task;return task;
+ }
+ return {refresh,reset};
+}
 function entryCostText(row){
  if(!row.entry_cost_policy)return '';
  if(row.entry_cost_policy.state==='VERIFIED'){
@@ -141,14 +265,16 @@ function buildFarmingPolicy(data){
  if(data.farming_enabled!=='on')return undefined;
  throw Error('UNSUPPORTED_FARMING');
 }
-function statusText(value){return ({WAITING:'Ожидает свежую ликвидность и входное преимущество после затрат',DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
+function statusText(value,{running}={}){
+ if(running===false&&['RUNNING','WAITING'].includes(value))return 'Остановлена · исполнение заблокировано';
+ return ({WAITING:'Ожидает свежую ликвидность и допустимую цену лимитки',DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
 function stepwiseSummary(s){
  const policy=s.intent?.stepwise;if(!policy)return null;
  return 'Последовательный вход · общий объём '+policy.total_target+' · объём шага '+policy.per_order_step+' · '+statusText(s.status)+' · фаза '+s.phase;
 }
 function strategyName(id){const name=String(id||'').replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');return !name||name==='dn'?'Ручная стратегия':name;}
-function eventText(value){return ({farming_created:'Созданы ограниченные автоматические циклы',opening_turnover_reserved:'Учтён лимит оборота открытия',both_legs_hedged_hold_started:'Обе ноги подтверждены; начался отсчёт удержания',write_ahead_close_primary:'Подготовлено reduce-only закрытие первой ноги',write_ahead_close_hedge:'Подготовлено reduce-only закрытие второй ноги',close_primary_ack_not_fill:'Ответ на закрытие первой ноги — это ещё не сделка',close_hedge_ack_not_fill:'Ответ на закрытие второй ноги — это ещё не сделка',close_primary_confirmed_trades:'Подтверждены сделки закрытия первой ноги',close_hedge_confirmed_trades:'Подтверждены сделки закрытия второй ноги',both_legs_confirmed_flat_done:'Обе ноги закрыты; циклы завершены',flat_random_delay_persisted:'Обе ноги закрыты; сохранена задержка перед следующим циклом',next_bounded_cycle:'Начат следующий ограниченный цикл',farming_requires_attention:'Циклы остановлены; нужна ручная сверка позиций и заявок',created:'Стратегия сохранена',reconciled_flat_baseline:'Проверены позиции и открытые заявки',reconciled_before_hedge:'Первый объём подтверждён; проверена вторая биржа',write_ahead_primary:'Подготовлена заявка на первой бирже',write_ahead_hedge:'Подготовлена встречная заявка на второй бирже',primary_ack_not_fill:'Первая биржа ответила на заявку — это ещё не сделка',hedge_ack_not_fill:'Вторая биржа ответила на заявку — это ещё не сделка',primary_confirmed_trades:'Подтверждены сделки на первой бирже',hedge_confirmed_trades:'Подтверждены сделки на второй бирже',unknown_primary:'Результат первой заявки неизвестен; повтор запрещён',unknown_hedge:'Результат второй заявки неизвестен; повтор запрещён',failure_requires_attention:'Исполнение остановлено: нужна ручная сверка',completed_confirmed_positions_remain_open:'Обе ноги исполнены; позиции остаются открытыми'})[value]||'Состояние обновлено';}
-if(typeof module!=='undefined'&&module.exports)module.exports={filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,entryCostText,statusText,eventText,strategyName,stepwiseSummary};
+function eventText(value){return ({hedge_refreshed_after_fill:'После полного исполнения первой заявки обновлены свежий стакан и защищённая цена IOC второй ноги',farming_created:'Созданы ограниченные автоматические циклы',opening_turnover_reserved:'Учтён лимит оборота открытия',both_legs_hedged_hold_started:'Обе ноги подтверждены; начался отсчёт удержания',write_ahead_close_primary:'Подготовлено reduce-only закрытие первой ноги',write_ahead_close_hedge:'Подготовлено reduce-only закрытие второй ноги',close_primary_ack_not_fill:'Ответ на закрытие первой ноги — это ещё не сделка',close_hedge_ack_not_fill:'Ответ на закрытие второй ноги — это ещё не сделка',close_primary_confirmed_trades:'Подтверждены сделки закрытия первой ноги',close_hedge_confirmed_trades:'Подтверждены сделки закрытия второй ноги',both_legs_confirmed_flat_done:'Обе ноги закрыты; циклы завершены',flat_random_delay_persisted:'Обе ноги закрыты; сохранена задержка перед следующим циклом',next_bounded_cycle:'Начат следующий ограниченный цикл',farming_requires_attention:'Циклы остановлены; нужна ручная сверка позиций и заявок',created:'Стратегия сохранена',reconciled_flat_baseline:'Проверены позиции и открытые заявки',reconciled_before_hedge:'Первый объём подтверждён; проверена вторая биржа',write_ahead_primary:'Подготовлена заявка на первой бирже',write_ahead_hedge:'Подготовлена встречная заявка на второй бирже',primary_ack_not_fill:'Первая биржа ответила на заявку — это ещё не сделка',hedge_ack_not_fill:'Вторая биржа ответила на заявку — это ещё не сделка',primary_confirmed_trades:'Подтверждены сделки на первой бирже',hedge_confirmed_trades:'Подтверждены сделки на второй бирже',unknown_primary:'Результат первой заявки неизвестен; повтор запрещён',unknown_hedge:'Результат второй заявки неизвестен; повтор запрещён',failure_requires_attention:'Исполнение остановлено: нужна ручная сверка',completed_confirmed_positions_remain_open:'Обе ноги исполнены; позиции остаются открытыми'})[value]||'Состояние обновлено';}
+if(typeof module!=='undefined'&&module.exports)module.exports={createLaunchFlow,createEntrySourcePanel,renderEntrySources,entrySourceNumber,entrySourceURL,filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,entryCostText,statusText,eventText,strategyName,stepwiseSummary};
 if(typeof document==='undefined')return;
 const $=id=>document.getElementById(id);
 const sensitive=()=>document.querySelectorAll('input[type=password]');
@@ -156,12 +282,80 @@ function clearSecrets(){sensitive().forEach(el=>{el.value='';});}
 let timer=null,uiEpoch=0,connectionsHydrated=false,connectionTarget=null,hydratingConnections=false;
 let connectionEdited=[false,false],connectionVersion=[0,0];
 function editConnection(n){connectionEdited[n]=true;connectionVersion[n]++;}
+let vaultReadiness=[],migrationVersion=0,feeEdited=[false,false];
+function closeMigration(){migrationVersion++;const f=$('runtime-unlock');delete f.dataset.pending;f.querySelector('button[type=submit]').disabled=false;$('connection-migration-modal').close();f.reset();$('runtime-status').textContent='';}
+function needsMigration(){return savedConnections.every(Boolean)&&vaultReadiness.length===2&&vaultReadiness.some(v=>v?.automatic_ready===false);}
+function openMigration(){if(!client.authenticated||!needsMigration())return;closeMigration();$('connection-migration-modal').showModal();$('runtime-unlock').elements.primary_passphrase.focus();}
+let savedConnections=[null,null],connectionModalVersion=0,connectionSlot=0,connectionsKnown=false;
+function restoreConnection(n){
+ const identity=savedConnections[n],box=$('leg-'+n);
+ hydratingConnections=true;
+ try{
+  const select=$(n?'hedge-deployment':'primary-deployment');
+  if(identity&&select.value!==identity.deployment){select.value=identity.deployment;select.dispatchEvent(new Event('change'));}
+  box.querySelectorAll('input').forEach(el=>{if(el.name==='fee_rate_cap'&&identity)return;el.value=identity&&['account','signer','api_key_index'].includes(el.name)?identity[el.name]??'':'';});
+  $('strategy-fee-'+n).value=box.querySelector('[name=fee_rate_cap]').value;
+  connectionEdited[n]=false;connectionVersion[n]++;connectionInfo(n);
+ }finally{hydratingConnections=false;}
+}
+function closeConnection(){
+ connectionModalVersion++;closeHelp();
+ $('connection-modal').close();
+ for(let n=0;n<2;n++)restoreConnection(n);
+ $('connection-message').textContent='';
+}
+function chooseConnectionSlot(n){
+ connectionSlot=n;
+ for(let i=0;i<2;i++)$('leg-'+i).hidden=i!==n;
+ $('connection-slot').value=String(n);
+}
+function openConnection(n=null,field=null){
+ if(!connectionsKnown)return false;
+ if(n===null)n=savedConnections.findIndex(identity=>!identity);
+ if(n<0||savedConnections[n])return false;
+ connectionModalVersion++;$('connection-message').textContent='';chooseConnectionSlot(n);
+ $('connection-modal').showModal();
+ const target=field==='signer'?$('setup-'+n).querySelector('button'):field?$('leg-'+n).querySelector('[name='+field+']'):$('connection-deployment-'+n);
+ target?.focus();return true;
+}
+function renderConnections(identities,known=true){
+ connectionsKnown=known;
+ savedConnections=[identities?.[0]||null,identities?.[1]||null];
+ const out=$('connection-list');out.replaceChildren();
+ savedConnections.forEach((identity,n)=>{
+  $('connection-slot').options[n].disabled=Boolean(identity);
+  if(!identity)return;
+  const card=document.createElement('article');card.className='connection-card';
+  const title=document.createElement('h2');title.textContent=venues.find(v=>v[0]===identity.deployment)?.[1]||identity.deployment;
+  const account=document.createElement('p');account.textContent=(identity.deployment.startsWith('lighter-')?'Account Index: ':'Аккаунт: ')+identity.account;
+  const status=document.createElement('p');status.className='connection-saved';status.textContent=vaultReadiness[n]?.automatic_ready===true?'Сохранено · Готово к запуску':'Сохранено · ключ зашифрован';
+  card.append(title,account,status);out.append(card);
+ });
+ if(!savedConnections.some(Boolean))out.textContent='Подключений пока нет. Создайте первое, чтобы настроить аккаунт и зашифровать торговый ключ.';
+ $('migrate-connections').hidden=!needsMigration();const full=savedConnections.every(Boolean);$('create-connection').disabled=full||!known;
+ $('connection-capacity').textContent=full?'Заняты оба слота. Поддерживаются два подключения; существующие ключи не заменяются.':'Доступно два слота подключения. Сохранение не проверяет аккаунт на бирже и не разрешает торговлю.';
+}
+$('migrate-connections').addEventListener('click',openMigration);
+$('cancel-migration').addEventListener('click',closeMigration);
+$('connection-migration-modal').addEventListener('cancel',e=>{e.preventDefault();closeMigration();});
+$('create-connection').addEventListener('click',()=>openConnection());
+$('cancel-connection').addEventListener('click',closeConnection);
+$('connection-modal').addEventListener('cancel',event=>{event.preventDefault();closeConnection();});
+$('connection-slot').addEventListener('change',()=>{connectionModalVersion++;clearSecrets();chooseConnectionSlot(Number($('connection-slot').value));$('connection-message').textContent='';});
+
 function gate(auth){
- uiEpoch++;clearSecrets();$('login-panel').hidden=auth;$('workspace').hidden=!auth;$('logout').hidden=!auth;
+ uiEpoch++;clearSecrets();$('message').textContent='';$('login-panel').hidden=auth;$('workspace').hidden=!auth;$('logout').hidden=!auth;
  clearTimeout(timer);
- if(!auth){stream.reset();connectionsHydrated=false;connectionEdited=[false,false];connectionTarget=null;$('config-message').textContent='';$('config-connections').hidden=true;for(let n=0;n<2;n++)for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value='';for(let n=0;n<2;n++)connectionInfo(n);$('strategy-modal').close();$('strategy-list').replaceChildren();cardsSignature='';$('strategy-detail').hidden=true;$('strategies').hidden=false;invalidate(true);$('ledger').replaceChildren();$('raw-state').textContent='';$('accounts').replaceChildren();$('summary').textContent='Исполнение заблокировано';$('message').textContent='';}
+ if(!auth){feeEdited=[false,false];vaultReadiness=[];closeMigration();savedConnections=[null,null];closeConnection();renderConnections([],false);entrySourcePanel.reset();$('entry-sources').open=false;closeHelp();stream.reset();connectionsHydrated=false;connectionEdited=[false,false];connectionTarget=null;$('config-message').textContent='';$('config-connections').hidden=true;for(let n=0;n<2;n++)for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value='';for(let n=0;n<2;n++)connectionInfo(n);$('strategy-modal').close();$('strategy-list').replaceChildren();cardsSignature='';launchFlow.update({});deleteFlow.update({});launchFlow.reset();deleteFlow.reset();$('strategies').hidden=false;invalidate(true);$('runtime-status').textContent='';$('entry-cost-status').textContent='';$('vault-state').textContent='';for(let n=0;n<2;n++){$('market-search-'+n).value='';$('market-search-status-'+n).textContent='';$('market-state-'+n).textContent='';}$('ledger').replaceChildren();$('raw-state').textContent='';$('accounts').replaceChildren();$('summary').textContent='Исполнение заблокировано';$('message').textContent='';}
 }
 const client=createClient({onAuth:gate});
+const entrySourcePanel=createEntrySourcePanel({client,doc:document,host:$('entry-sources-host'),status:$('entry-sources-status'),button:$('refresh-entry-sources')});
+const launchFlow=createLaunchFlow({client,dialog:$('launch-modal'),checkbox:$('positions-flat'),submit:$('confirm-launch'),message:$('launch-message'),link:$('launch-connections'),cancel:$('cancel-launch'),onResult:render});
+const deleteFlow=createLaunchFlow({client,dialog:$('delete-modal'),submit:$('confirm-delete'),message:$('delete-message'),cancel:$('cancel-delete'),action:'delete-strategy',onResult:render});
+$('launch-form').addEventListener('submit',event=>{event.preventDefault();launchFlow.submit();});
+$('delete-form').addEventListener('submit',event=>{event.preventDefault();deleteFlow.submit();});
+$('launch-connections').addEventListener('click',event=>{event.preventDefault();launchFlow.reset();openTab('connections');if(needsMigration())openMigration();else openConnection();});
+$('refresh-entry-sources').addEventListener('click',()=>entrySourcePanel.refresh());
 const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet']];
 const fields=[['account','Адрес аккаунта'],['api_key_index','API key index · зарегистрированный слот Lighter']];
 function connectionInfo(n){$('connection-info-'+n).textContent=$('leg-'+n).querySelector('[name=signer]').value||'Подключение ещё не сохранено.';}
@@ -239,12 +433,15 @@ $('strategy-modal').addEventListener('close',()=>{stream.setActive(false);});
 setInterval(()=>{if($('strategy-modal').open&&!document.hidden)priceStates.forEach((state,n)=>renderPrice(n,state));},1000);
 function pairOptions(n){
  const select=$('pair-select-'+n);
- const selected=select.value,rows=filterMarketRows(marketRows[n],$('market-search-'+n).value,selected);
+ const selected=select.value,query=$('market-search-'+n).value.trim(),rows=filterMarketRows(marketRows[n],query);
+ const retained=rows.some(row=>row.symbol===selected&&row.supported)?selected:'';
  select.replaceChildren(new Option('Выберите инструмент',''));
  rows.forEach(p=>{const o=new Option(p.label,p.symbol);o.disabled=!p.supported;o.title=p.reason||'';select.append(o);});
- select.value=selected;
- const matches=filterMarketRows(marketRows[n],$('market-search-'+n).value);
- $('market-search-status-'+n).textContent=matches.length?'':'Ничего не найдено.'+(selected?' Выбранный инструмент сохранён.':'');
+ // A search never chooses an asset. Native listbox exposes matches, including on touch.
+ select.value=retained;
+ select.size=query?Math.max(2,Math.min(5,rows.length+1)):0;
+ if(selected!==retained){invalidate();syncPrice(n);}
+ $('market-search-status-'+n).textContent=query?(rows.length?'Найдено: '+rows.length+'. Выберите инструмент в списке.':'Ничего не найдено. Выберите другой запрос.') : '';
 }
 const marketLoader=createMarketLoader({client,onChange(n,state){
  invalidate();marketRows[n]=state.rows;stream.select(n,'',null);
@@ -256,7 +453,7 @@ const marketLoader=createMarketLoader({client,onChange(n,state){
 }});
 function loadLeg(n){return marketLoader.load(n,$(n?'hedge-deployment':'primary-deployment').value);}
 const tabs=['trade','connections','diagnostics'];
-function openTab(name){clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});}
+function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});}
 tabs.forEach((name,n)=>{const button=$('tab-'+name);button.addEventListener('click',()=>openTab(name));button.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?2:(n+(event.key==='ArrowRight'?1:2))%3;openTab(tabs[next]);$('tab-'+tabs[next]).focus();}});});
 for(let n=0;n<2;n++){
  const box=$('leg-'+n),select=$(n?'hedge-deployment':'primary-deployment');
@@ -274,6 +471,13 @@ for(let n=0;n<2;n++){
  const setup=$('setup-'+n);box.append(setup);
  const advanced=document.createElement('details');advanced.id='connection-advanced-'+n;
  const advancedTitle=document.createElement('summary');advancedTitle.textContent='Дополнительные настройки Extended';advanced.append(advancedTitle,input('Лимит комиссии Extended · доля, например 0.0005','fee_rate_cap',{required:false}));box.append(advanced);
+ const strategyAdvanced=document.createElement('details');strategyAdvanced.id='strategy-advanced-'+n;
+ const strategyTitle=document.createElement('summary');strategyTitle.textContent='Лимит комиссии Extended · '+(n?'вторая нога':'первая нога');
+ const strategyFee=input('Лимит комиссии Extended · доля, например 0.0005','extended_fee_'+n,{required:false});
+ const strategyFeeInput=strategyFee.querySelector('input');strategyFeeInput.id='strategy-fee-'+n;
+ strategyAdvanced.append(strategyTitle,strategyFee);$('config').append(strategyAdvanced);
+ strategyFeeInput.addEventListener('input',()=>{feeEdited[n]=true;box.querySelector('[name=fee_rate_cap]').value=strategyFeeInput.value;});
+ box.querySelector('[name=fee_rate_cap]').addEventListener('input',event=>{feeEdited[n]=true;strategyFeeInput.value=event.target.value;});
  const technical=document.createElement('details');technical.id='connection-details-'+n;
  const technicalTitle=document.createElement('summary');technicalTitle.textContent='Сохранённая техническая информация';
  const info=document.createElement('p');info.id='connection-info-'+n;technical.append(technicalTitle,info);box.append(technical);connectionInfo(n);
@@ -287,7 +491,7 @@ for(let n=0;n<2;n++){
   const extended=select.value==='extended-mainnet-starknet',lighter=select.value.startsWith('lighter-');
   const account=box.querySelector('[name=account]');account.parentElement.firstChild.textContent=lighter?'Account Index · числовой индекс аккаунта Lighter':extended?'Номер аккаунта Extended':'Адрес аккаунта';account.inputMode=lighter||extended?'numeric':'text';
   setup.querySelector('[name=secret]').parentElement.firstChild.textContent=lighter?'Приватный API-ключ Lighter':'Выделенный торговый ключ · не ключ основного кошелька';
-  hint.hidden=!lighter;advanced.hidden=!extended;connectionInfo(n);
+  hint.hidden=!lighter;advanced.hidden=!extended;strategyAdvanced.hidden=!extended;strategyFeeInput.disabled=!extended;strategyFeeInput.required=extended;connectionInfo(n);
   for(const [name,visible] of [['api_key_index',select.value.startsWith('lighter-')],['fee_rate_cap',extended]]){const el=box.querySelector('[name='+name+']');(el.closest('.field-help')||el.parentElement).hidden=!visible;el.disabled=!visible;el.required=visible;}
   for(const name of ['api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=name==='secret'?!extended:extended;el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
   if(!hydratingConnections)clearSecrets();
@@ -303,14 +507,15 @@ function textTable(headers,rows){
  const tbody=document.createElement('tbody');rows.forEach(row=>{const tr=document.createElement('tr');row.forEach(value=>{const td=document.createElement('td');td.textContent=String(value??'—');tr.append(td);});tbody.append(tr);});table.append(tbody);return table;
 }
 let cardsSignature='';
-function showDetail(){$('strategy-modal').close();$('strategies').hidden=true;$('strategy-detail').hidden=false;clearSecrets();}
+
 $('new-strategy').addEventListener('click',()=>{$('config-message').textContent='';$('config-connections').hidden=true;connectionTarget=null;$('strategy-modal').showModal();stream.setVisible(!document.hidden);stream.setActive(true);loadLeg(0);loadLeg(1);});
-$('config-connections').addEventListener('click',()=>{$('strategy-modal').close();openTab('connections');const target=connectionTarget?(connectionTarget.field==='signer'?$('setup-'+connectionTarget.leg).querySelector('button'):$('leg-'+connectionTarget.leg).querySelector('[name='+connectionTarget.field+']')):$('connection-deployment-0');target.focus();target.scrollIntoView({block:'center'});});
+$('config-connections').addEventListener('click',()=>{$('strategy-modal').close();openTab('connections');openConnection(connectionTarget?.leg??null,connectionTarget?.field??null);});
 $('prepare-connections').addEventListener('click',()=>openTab('connections'));
 $('close-strategy').addEventListener('click',()=>{$('strategy-modal').close();});
-$('back-strategies').addEventListener('click',()=>{$('strategies').hidden=false;$('strategy-detail').hidden=true;clearSecrets();});
+
 function renderStrategies(row){
- const rows=row.strategies||[],signature=JSON.stringify(rows);
+ const rows=row.strategies||[],signature=JSON.stringify([rows,row.running,row.state?.intent?.id]);
+ $('new-strategy').disabled=Boolean(row.state||row.running);
  if(signature===cardsSignature)return;cardsSignature=signature;
  const out=$('strategy-list');out.replaceChildren();
  if(!rows.length){out.textContent='Стратегий пока нет. Соберите первую стратегию.';return;}
@@ -318,13 +523,21 @@ function renderStrategies(row){
   const card=document.createElement('article');card.className='strategy-card';
   const title=document.createElement('h2');title.textContent=strategyName(strategy.id);card.append(title);
   const markets=document.createElement('p');markets.textContent=strategy.legs.map(l=>(venues.find(v=>v[0]===l.deployment)?.[1]||l.deployment)+' · '+l.symbol).join(' ↔ ');card.append(markets);
-  const state=document.createElement('p');state.textContent=statusText(strategy.status)+' · '+(strategy.intent.side==='buy'?'Покупка на первой / продажа на второй':'Продажа на первой / покупка на второй')+' · объём '+strategy.intent.quantity;card.append(state);
+  const state=document.createElement('p');state.textContent=statusText(strategy.status,{running:row.running})+' · '+(strategy.intent.side==='buy'?'Покупка на первой / продажа на второй':'Продажа на первой / покупка на второй')+' · объём '+strategy.intent.quantity;card.append(state);
   for(const leg of ['primary','hedge']){const p=document.createElement('p');p.textContent=(leg==='primary'?'Первая биржа':'Вторая биржа')+' · Прибыль: не рассчитана';card.append(p);}
-  const live=document.createElement('button');live.type='button';live.textContent='Лайв · открыть детали';live.addEventListener('click',showDetail);card.append(live);out.append(card);
+  const actions=document.createElement('div');actions.className='actions';
+  const active=row.running&&(!row.state?.intent?.id||row.state.intent.id===strategy.id);
+  const live=document.createElement('button');live.type='button';live.textContent=active?'Остановить':'Запустить';live.disabled=Boolean(row.running&&!active);
+  live.addEventListener('click',()=>{if(active)action(actions,()=>client.mutate('lock',{}),{errorText:liveErrorText});else{clearSecrets();deleteFlow.reset();launchFlow.open(strategy.id);}});
+  const remove=document.createElement('button');remove.type='button';remove.className='secondary';remove.textContent='Удалить';remove.disabled=Boolean(row.running);remove.addEventListener('click',()=>{clearSecrets();launchFlow.reset();deleteFlow.open(strategy.id);});
+  actions.append(live,remove);card.append(actions);out.append(card);
  });
  $('new-strategy').disabled=Boolean(row.state||row.running);
 }
 function render(row){
+ launchFlow.update(row);deleteFlow.update(row);
+ vaultReadiness=Array.isArray(row.vaults)?row.vaults:[];if(row.connections)renderConnections(row.connections.map((identity,n)=>vaultReadiness[n]?.configured===true?identity:null));
+ for(let n=0;n<2;n++)if(!feeEdited[n]&&row.fee_rate_caps?.[n]!=null){const value=String(row.fee_rate_caps[n]);$('leg-'+n).querySelector('[name=fee_rate_cap]').value=value;$('strategy-fee-'+n).value=value;}
  if(!connectionsHydrated&&row.connections){
   hydratingConnections=true;
   try{row.connections.forEach((identity,n)=>{if(!identity||connectionEdited[n])return;const select=$(n?'hedge-deployment':'primary-deployment');if(select.value!==identity.deployment){select.value=identity.deployment;select.dispatchEvent(new Event('change'));}for(const field of ['account','signer','api_key_index'])$('leg-'+n).querySelector('[name='+field+']').value=identity[field]??'';connectionInfo(n);});}
@@ -414,18 +627,38 @@ $('config').addEventListener('submit',event=>{
  const feeCaps=[0,1].map(n=>$('leg-'+n).querySelector('[name=fee_rate_cap]').value);
  const config=buildSimpleConfig(common,identities,quoteData,feeCaps),farming=buildFarmingPolicy(common,identities.map(i=>i.deployment));
  if(farming)config.farming=farming;
- return client.mutate('configure',{config}).then(row=>{$('strategy-modal').close();$('strategies').hidden=false;$('strategy-detail').hidden=true;return row;});
+ return client.mutate('configure',{config}).then(row=>{$('strategy-modal').close();return row;});
  },{message:$('config-message'),errorText:configErrorText,onError(error){connectionTarget=['account','signer','api_key_index'].includes(error.field)&&[0,1].includes(error.leg)?{leg:error.leg,field:error.field}:null;$('config-connections').hidden=!connectionTarget;$('config-message').focus();}});
 });
-for(let n=0;n<2;n++)$('setup-'+n).addEventListener('submit',event=>{
- event.preventDefault();const data=take(event.currentTarget);
+for(let n=0;n<2;n++)$('setup-'+n).addEventListener('submit',async event=>{
+ event.preventDefault();const form=event.currentTarget;
+ if(!client.authenticated||!$('connection-modal').open||connectionSlot!==n||savedConnections[n]||form.dataset.pending==='true')return;
+ const data=take(form),epoch=uiEpoch,modalVersion=connectionModalVersion;
  const deployment=$(n?'hedge-deployment':'primary-deployment').value,box=$('leg-'+n),version=connectionVersion[n];
- action(event.currentTarget,async()=>{const row=await client.mutate('prepare',{leg:n,deployment,account:box.querySelector('[name=account]').value,api_key_index:deployment.startsWith('lighter-')?safeInteger(box.querySelector('[name=api_key_index]').value):null,secret:serializeSetupSecret(data,deployment==='extended-mainnet-starknet'),passphrase:data.passphrase});if(connectionVersion[n]===version)connectionEdited[n]=false;connectionsHydrated=false;return row;});
+ const current=()=>epoch===uiEpoch&&modalVersion===connectionModalVersion&&version===connectionVersion[n]&&$('connection-modal').open&&connectionSlot===n;
+ form.dataset.pending='true';const button=form.querySelector('button');button.disabled=true;
+ $('connection-message').textContent='Сохранение…';
+ try{
+  const row=await client.mutate('prepare',{leg:n,deployment,account:box.querySelector('[name=account]').value,api_key_index:deployment.startsWith('lighter-')?safeInteger(box.querySelector('[name=api_key_index]').value):null,secret:serializeSetupSecret(data,deployment==='extended-mainnet-starknet'),passphrase:data.passphrase});
+  if(epoch!==uiEpoch)return;
+  const publish=current();
+  if(publish){connectionEdited[n]=false;connectionsHydrated=false;}
+  render(row);
+  if(publish)closeConnection();
+  else if(modalVersion===connectionModalVersion&&$('connection-modal').open&&connectionSlot===n)$('connection-message').textContent='Сохранено подключение для исходных данных. Новый черновик не сохранён; закройте окно, чтобы увидеть список.';
+ }catch(error){if(current()&&error.message!=='STALE')$('connection-message').textContent='Не удалось сохранить подключение. Проверьте аккаунт, торговый ключ и пароль шифрования (не менее 16 символов). Секреты очищены.';}
+ finally{delete form.dataset.pending;button.disabled=false;}
 });
-for(const name of ['check','start'])$(name).addEventListener('submit',event=>{
- event.preventDefault();const data=take(event.currentTarget),body={passphrases:[data.primary_passphrase,data.hedge_passphrase]};
- if(name==='start')body.confirmation=data.confirmation;
- action(event.currentTarget,async()=>{const row=await client.mutate(name,body);if(name==='check')renderAccounts(row);return row;});
+$('runtime-unlock').addEventListener('submit',async event=>{
+ event.preventDefault();const form=event.currentTarget;
+ if(!client.authenticated||!$('connection-migration-modal').open||form.dataset.pending==='true')return;
+ const data=take(form),epoch=uiEpoch,version=migrationVersion;
+ const current=()=>epoch===uiEpoch&&version===migrationVersion&&$('connection-migration-modal').open;
+ form.dataset.pending='true';const button=form.querySelector('button[type=submit]');button.disabled=true;
+ $('runtime-status').textContent='Обновление…';
+ try{const row=await client.mutate('unlock-runtime',{passphrases:[data.primary_passphrase,data.hedge_passphrase]});if(current()){render(row);closeMigration();}}
+ catch(error){if(current()&&error.message!=='STALE')$('runtime-status').textContent='Не удалось обновить подключения. Проверьте прежние пароли. Поля очищены.';}
+ finally{if(version===migrationVersion){delete form.dataset.pending;button.disabled=false;}}
 });
 $('lock').addEventListener('click',()=>action($('lock-form'),()=>client.mutate('lock',{})));
 clearSecrets();client.bootstrap().then(()=>{if(client.authenticated)poll();}).catch(()=>{$('message').textContent='Сервер недоступен. Обновите страницу.';});

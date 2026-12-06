@@ -167,7 +167,7 @@ def require_stepwise_fill_proof(db, spec, ident, request):
         raise Reject('child lacks exact authenticated full-fill proof')
 
 
-def _child(conn, spec, factory, until, parent_pid, read_only=False):
+def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=None):
     # Fail closed on unsupported OS. Block SDK stdout/stderr and core dumps.
     try:
         resource.setrlimit(resource.RLIMIT_CORE,(0,0))
@@ -200,13 +200,22 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                     if spec.stepwise.get('server_auto'):
                         from .entry_cost_policy import require_fee_bound
                         require_fee_bound(spec,fee_observation)
-                    own=snapshot();counter=public_snapshot(counter_spec)
+                    own=snapshot()
+                    # A confirmed directional maker already passed the paired gate.
+                    # Its immutable fill proof is still required below, but a maker
+                    # public outage must not block the risk-reducing opposite IOC.
+                    directional_hedge = (spec.stepwise['role']=='hedge'
+                                         and spec.stepwise['policy'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'))
+                    counter=None if directional_hedge else public_snapshot(counter_spec)
                     step = validate_stepwise_order(spec,bridge,own,counter,order)
                     validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
-                    validate_snapshot(bridge,own,order)
+                    validate_snapshot(bridge,own,order,stepwise_spec=spec)
                     bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                 bridge.ledger.bind_budget(stepwise_budget(spec),guard=grant_guard)
                 proof = StepwiseFillProof(spec, bridge.ledger)
+            stream_start=getattr(bridge,'start_order_stream',None)
+            if not read_only and wake_event is not None and stream_start is not None:
+                stream_start(wake_event)
             _send(conn,dict(ok=True,market=dict(symbol=m.symbol,market_id=m.market_id,size_step=str(m.size_step))))
             while time.monotonic()<until:
                 request=_receive(conn)
@@ -221,7 +230,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False):
                         order=Order(**arg)
                         bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                         # Guard is implemented below; hydration tests never contact network.
-                        validate_snapshot(bridge,snapshot(),order)
+                        validate_snapshot(bridge,snapshot(),order,stepwise_spec=spec)
                         if spec.stepwise and spec.stepwise.get('server_auto'):
                             from .entry_cost_policy import read_fees, require_fee_bound
                             fee_observation=require_fee_bound(spec,await read_fees(bridge,spec))
@@ -290,9 +299,16 @@ def validate_stepwise_order(spec, bridge, own, counter, order):
     from .stepwise_worker import client_id
     g=spec.stepwise
     if not g:raise Reject('explicit stepwise grant required')
-    counter_spec=g['counter'];cm=counter[0]
-    if (cm.symbol,cm.market_id)!=(counter_spec['symbol'],counter_spec['asset_id']):raise Reject('countervenue metadata identity changed')
-    plan=quantities(g['policy'],(own[0],cm))
+    if counter is None:
+        if g['role']!='hedge' or g['policy'].get('pricing_rule') not in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'):
+            raise Reject('fresh countervenue required outside directional hedge')
+        # Fixed quantities come from the approved policy, validated against the
+        # current hedge market only; never invent substitute maker metadata.
+        plan=quantities(g['policy'],(own[0],))
+    else:
+        counter_spec=g['counter'];cm=counter[0]
+        if (cm.symbol,cm.market_id)!=(counter_spec['symbol'],counter_spec['asset_id']):raise Reject('countervenue metadata identity changed')
+        plan=quantities(g['policy'],(own[0],cm))
     matches=[n for n in range(len(plan)) if order.client_id==client_id(g['scope'],g['intent_id'],n,g['role'])]
     if len(matches)!=1:raise Reject('order outside exact deterministic child grant')
     step=matches[0];primary=g['role']=='primary'
@@ -357,6 +373,10 @@ def validate_stepwise_reservation(spec, ledger, own, counter, order, step):
     """
     from .stepwise import quantities, check_remaining_budget
     from .stepwise_worker import client_id
+    if counter is None and (spec.stepwise['role']!='hedge'
+                            or spec.stepwise['policy'].get('pricing_rule') not in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1')):
+        raise Reject('fresh countervenue required outside directional hedge')
+    markets = (own[0],) if counter is None else (own[0], counter[0])
     paired = paired_stepwise_spec(spec)
     own_rows = [(ident, json.loads(raw), status) for ident, raw, status in
                 ledger.db.execute('SELECT id, request, status FROM orders')]
@@ -365,7 +385,7 @@ def validate_stepwise_reservation(spec, ledger, own, counter, order, step):
         require_stepwise_fill_proof(ledger.db, spec, ident, request)
     primary = spec.stepwise['role']=='primary'
     for leg, rows, count in ((spec, own_rows, step), (paired, counter_rows, step if primary else step+1)):
-        plan = quantities(leg.stepwise['policy'], (own[0], counter[0]))
+        plan = quantities(leg.stepwise['policy'], markets)
         expected = {client_id(leg.stepwise['scope'], leg.stepwise['intent_id'], n, leg.stepwise['role']): plan[n]
                     for n in range(count)}
         if len(rows)!=count or {ident for ident, _, _ in rows}!=set(expected):
@@ -398,7 +418,7 @@ def make_close_quote(bridge, snapshot, arg):
     return dict(price=str(order.price),reference_price=str(order.reference_price))
 
 
-def validate_snapshot(bridge, snapshot, order):
+def validate_snapshot(bridge, snapshot, order, *, stepwise_spec=None):
     """Reject changed units, stale depth and unprotected/crossing orders."""
     market, book, _ = snapshot
     expected = bridge.market
@@ -411,7 +431,26 @@ def validate_snapshot(bridge, snapshot, order):
     depth = book.walk(order.side, order.quantity, time.time(), 3)
     bid, ask = book.sides['bids'][0][0], book.sides['asks'][0][0]
     midpoint = (bid + ask) / 2
-    if abs(order.reference_price / midpoint - 1) * 10000 > bridge.authority.max_slippage_bps:
+    from .stepwise import DIRECTIONAL, OWN_VENUE_OFFSET, validate_policy
+    grant = stepwise_spec.stepwise if stepwise_spec is not None else None
+    directional_maker = (grant is not None and grant['role'] == 'primary'
+                         and grant['policy'].get('pricing_rule') == DIRECTIONAL
+                         and order.kind == 'LIMIT')
+    own_offset_maker = (grant is not None and grant['role'] == 'primary'
+                        and grant['policy'].get('pricing_rule') == OWN_VENUE_OFFSET
+                        and order.kind == 'LIMIT')
+    if own_offset_maker:
+        validate_policy(grant['policy'])
+        # The worker and signer read different fresh snapshots. Keep the existing
+        # reference deviation ceiling; exact equality would reject every small tick.
+        # The independent paired guard still enforces the current own-offset price.
+        if abs(order.reference_price / depth['vwap'] - 1) * 10000 > bridge.authority.max_slippage_bps:
+            raise Reject('own maker reference differs from fresh executable own VWAP')
+    elif directional_maker:
+        validate_policy(grant['policy'])
+        if order.reference_price != order.price:
+            raise Reject('directional maker reference must equal passive limit')
+    elif abs(order.reference_price / midpoint - 1) * 10000 > bridge.authority.max_slippage_bps:
         raise Reject('reference price differs from fresh book')
     if order.kind == 'LIMIT':
         if (order.side == 'buy' and order.price >= ask) or (order.side == 'sell' and order.price <= bid):
@@ -429,6 +468,7 @@ class SignerSession:
         self.identity=spec.identity;self.authority=spec.authority()
         self.factory=factory;self._process=None;self._conn=None;self._timer=None
         self._rpc_lock=threading.Lock()
+        self.wake_event=None
     def __repr__(self):return '<SignerSession credentials=REDACTED>'
     def __enter__(self):return self
     def __exit__(self,*args):self.close();self.vault.lock()
@@ -455,7 +495,7 @@ class SignerSession:
                 factory=sdk_factory
             context=mp.get_context('spawn')
             parent,child=context.Pipe(duplex=True);self._conn=parent
-            self._process=context.Process(target=_child,args=(child,self.spec,factory,until,os.getpid(),read_only),daemon=True)
+            self._process=context.Process(target=_child,args=(child,self.spec,factory,until,os.getpid(),read_only,self.wake_event),daemon=True)
             self._process.start();child.close()
             self.vault.handoff(self.identity,parent,self.close)
             self._timer=threading.Timer(lifetime,self.close);self._timer.daemon=True;self._timer.start()

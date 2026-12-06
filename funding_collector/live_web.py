@@ -87,6 +87,40 @@ class Handler(BaseHTTPRequestHandler):
         data=json.loads(raw,object_pairs_hook=unique,parse_constant=lambda _:(_ for _ in ()).throw(ValueError()))
         if not isinstance(data,dict) or set(data)!=fields:raise ValueError()
         return data
+    def runtime_operation(self, name, fields, token, csrf):
+        """Original request authority fences parsing, custody commits and every reply."""
+        import hashlib
+        s=self.server
+        authority_id=hashlib.sha256(token.encode()).hexdigest()
+        with s.sessions.lock:
+            if s.sessions.validate(token)!=csrf:return self.reply(401,{'error':'authentication_required'})
+            with s.service._meta:epoch=s.service._epoch
+        acquired=False
+        try:
+            if not s.mutation_limit.allow() or not s.kdf.acquire(blocking=False):
+                status,result=429,{'error':'rate_limited'}
+            else:
+                acquired=True
+                data=self.body(fields)
+                s.service._authorization_lock=s.sessions.lock
+                s.service._authorization=lambda:s.sessions.validate(token)==csrf
+                result=getattr(s.service,name)(**data,authority_id=authority_id,epoch=epoch)
+                status=200
+        except Reject as error:
+            safe={'runtime_locked','positions_not_flat','open_orders_present','strategy_mismatch',
+                  'strategy_running','archive_reconciliation_required'}
+            code=str(error)
+            status,result=409,{'error':code if code in safe else 'operation_refused'}
+        except (ValueError,TypeError,KeyError,UnicodeError):status,result=400,{'error':'invalid_request'}
+        except Exception:status,result=500,{'error':'operation_failed'}
+        finally:
+            if acquired:s.kdf.release()
+        with s.sessions.lock:
+            if s.sessions.validate(token)!=csrf:return self.reply(401,{'error':'authentication_required'})
+            with s.service._meta:
+                if epoch!=s.service._epoch:return self.reply(409,{'error':'operation_refused'})
+            return self.reply(status,result)
+
     def do_GET(self):self.dispatch()
     def do_POST(self):self.dispatch()
     def dispatch(self):
@@ -164,7 +198,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401,{'error':'authentication_required'})
             if refused:return self.reply(409,{'error':'operation_refused'})
             return self.reply(200,result)
-        if self.command=='GET' and path=='/api/live/status':return self.reply(200,s.service.status())
+        if self.command=='GET' and path=='/api/live/entry-sources':
+            token=self.token('fc_session')
+            status,result=200,None
+            try:result=s.service.entry_sources()
+            except Reject:status,result=409,{'error':'operation_refused'}
+            except Exception:status,result=500,{'error':'operation_failed'}
+            # Original request authority fences success AND errors after slow reads.
+            with s.sessions.lock:
+                if s.sessions.validate(token)!=csrf:
+                    return self.reply(401,{'error':'authentication_required'})
+                return self.reply(status,result)
+        if self.command=='GET' and path=='/api/live/status':
+            import hashlib
+            token=self.token('fc_session')
+            with s.sessions.lock:
+                if s.sessions.validate(token)!=csrf:return self.reply(401,{'error':'authentication_required'})
+                result=s.service.status()
+                if 'runtime_unlock' in result:
+                    result=s.service.status(authority_id=hashlib.sha256(token.encode()).hexdigest())
+                return self.reply(200,result)
+        runtime_operations={
+            '/api/live/unlock-runtime':('unlock_runtime',{'passphrases'}),
+            '/api/live/launch':('launch',{'strategy_id','positions_flat_confirmed'}),
+            '/api/live/delete-strategy':('delete_strategy',{'strategy_id','confirmed'})}
+        if self.command=='POST' and path in runtime_operations:
+            name,fields=runtime_operations[path]
+            return self.runtime_operation(name,fields,self.token('fc_session'),csrf)
         operations={
             '/api/live/markets':('markets',{'primary','hedge'}),
             '/api/live/quote':('quote',{'primary','hedge','primary_symbol','hedge_symbol','side','offset_pct','protection_bps'}),
@@ -204,6 +264,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(intent,dict):raise Reject('invalid automatic intent')
                     quantity_plan(intent.get('stepwise'))
                 result=getattr(s.service,name)(**data)
+                if isinstance(result,dict) and 'runtime_unlock' in result:
+                    import hashlib
+                    result['runtime_unlock']=s.service.status(authority_id=hashlib.sha256(token.encode()).hexdigest())['runtime_unlock']
                 if s.sessions.validate(token)!=csrf:
                     s.service.stop();status,result=401,{'error':'authentication_required'}
                 else:status=200

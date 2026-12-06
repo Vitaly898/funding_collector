@@ -241,7 +241,12 @@ def extended_key_derivation(monkeypatch):
 def test_extended_setup_decodes_exact_decimal_vault(tmp_path, monkeypatch, vault, extended_key_derivation):
     from funding_collector.keystore import KeyStore
     from funding_collector.extended_private import ExtendedCredentials
+    from funding_collector.managed_custody import ManagedCustody
     create = Mock()
+    # This unit isolates credential serialization, not disk custody; real wrapping
+    # and restart acceptance are covered by test_managed_custody.py.
+    enroll = Mock()
+    monkeypatch.setattr(ManagedCustody, 'enroll', enroll)
     monkeypatch.setattr(KeyStore, 'create', create)
     service = LiveService(tmp_path/'private')
     from funding_collector.live import Identity
@@ -254,6 +259,7 @@ def test_extended_setup_decodes_exact_decimal_vault(tmp_path, monkeypatch, vault
         credentials = create.call_args.args[1]
         assert isinstance(credentials, ExtendedCredentials)
         assert type(credentials.vault) is int and credentials.vault == int(vault)
+        enroll.assert_called_once_with(0, 'offline-passphrase')
     finally:
         service.close()
 
