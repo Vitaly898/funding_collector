@@ -104,12 +104,27 @@ class StepwiseWorker(Worker):
             if handler is None:
                 raise Reject('invalid v2 phase')
             await handler(state)
-        except Exception:
+        except Exception as error:
+            from .execution_failure import exception_failure
+            failure=exception_failure(error)
+            if failure is not None:
+                state['failure']=failure
+                if state['children']:
+                    state['children'][-1].update(failure=dict(failure),status='ATTENTION')
             state.update(
                 status='ATTENTION',
                 reason='Stepwise reconciliation/authority/transport failure; no resubmit or flatten',
             )
             self._save(state, 'failure_requires_attention')
+            if failure is not None:
+                try:
+                    from .execution_log import emit_failure
+                    label='hedge' if state['phase']=='HEDGE_PENDING' else 'primary'
+                    venue=self.hedge if label=='hedge' else self.primary
+                    emit_failure('worker_terminal',failure,deployment=venue.identity.deployment,
+                                 task=state['intent']['id'],step=state['children'][-1]['step'] if state['children'] else None)
+                except Exception:
+                    pass
         return state
 
     async def _verify_account_fees(self):

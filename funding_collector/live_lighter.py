@@ -147,18 +147,27 @@ class LighterPrivate:
         return out
 
     async def submit(self, order):
-        self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
-        self.market.validate(order.quantity,order.price)
-        n=self._mapped(order.client_id,create=True)
-        if self._order_stream is not None:self._order_stream.track(n)
+        from .execution_failure import refusal_stage
+        with refusal_stage('preflight_authority'):
+            self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
+        with refusal_stage('market_validation'):
+            self.market.validate(order.quantity,order.price)
+        with refusal_stage('client_mapping'):
+            n=self._mapped(order.client_id,create=True)
+        with refusal_stage('stream_tracking'):
+            if self._order_stream is not None:self._order_stream.track(n)
         # Before any new signature fetch authoritative nextNonce. Never retry a reserved ID.
-        raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),
-                                                        api_key_index=self.identity.api_key_index)))
-        self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
-        nonce=self.ledger.reserve(order,raw.nonce)
-        base=order.quantity/self.market.size_step;px=order.price/self.market.price_step
-        if base!=base.to_integral_value() or px!=px.to_integral_value() or not 0 < px < 2**32 or not 0 < base < 2**63:
-            raise Reject('Core integer price/base units overflow')
+        with refusal_stage('nonce_request'):
+            raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),
+                                                            api_key_index=self.identity.api_key_index)))
+        with refusal_stage('after_nonce_authority'):
+            self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
+        with refusal_stage('reservation'):
+            nonce=self.ledger.reserve(order,raw.nonce)
+        with refusal_stage('amount_encoding'):
+            base=order.quantity/self.market.size_step;px=order.price/self.market.price_step
+            if base!=base.to_integral_value() or px!=px.to_integral_value() or not 0 < px < 2**32 or not 0 < base < 2**63:
+                raise Reject('Core integer price/base units overflow')
         try:
             self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
             with self._native_lock:

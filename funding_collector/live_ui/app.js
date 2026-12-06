@@ -545,7 +545,7 @@ function render(row){
   connectionsHydrated=true;
  }
  renderStrategies(row);
- $('raw-state').textContent=JSON.stringify(row.state?{intent_id:row.state.intent?.id,status:row.state.status,phase:row.state.phase,orders:row.state.orders,fills:row.state.fills,journal:row.state.journal}:null,null,2);
+ $('raw-state').textContent=JSON.stringify(row.state?{intent_id:row.state.intent?.id,status:row.state.status,phase:row.state.phase,orders:row.state.orders,fills:row.state.fills,journal:row.state.journal,failure:row.state.failure}:null,null,2);
  $('summary').textContent=(row.running?'Работает':'Заблокировано')+' · '+(row.trading_enabled?'торговля разрешена':'торговля запрещена')+' · '+(row.checked?'аккаунты проверены':'нужна свежая проверка');
  $('entry-cost-status').textContent=entryCostText(row);
  $('vault-state').textContent=(row.vaults||[]).map((v,n)=>(n?'Вторая биржа':'Первая биржа')+': '+(v.configured?'ключ зашифрован':'ключ не настроен')).join(' · ');

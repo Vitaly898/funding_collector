@@ -17,6 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 from .domain import Reject, number
+from .execution_failure import refusal_stage, exception_failure, validate_failure, validate_submit_ack, ExecutionRefusal
 from .live import Authority, Order
 from .keystore import MAX_SECRET_BYTES, _decode_secret
 
@@ -228,15 +229,23 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                     if method=='submit':
                         if not isinstance(arg,dict) or set(arg)!=set(Order.__dataclass_fields__):raise Reject('typed order required')
                         order=Order(**arg)
-                        bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
+                        with refusal_stage('preflight_authority'):
+                            bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                         # Guard is implemented below; hydration tests never contact network.
-                        validate_snapshot(bridge,snapshot(),order,stepwise_spec=spec)
+                        with refusal_stage('initial_snapshot'):
+                            validate_snapshot(bridge,snapshot(),order,stepwise_spec=spec)
                         if spec.stepwise and spec.stepwise.get('server_auto'):
                             from .entry_cost_policy import read_fees, require_fee_bound
-                            fee_observation=require_fee_bound(spec,await read_fees(bridge,spec))
-                        result=await bridge.submit(order)
-                        # ACK only, never return arbitrary SDK payload/tx signature/auth.
-                        result={k:result[k] for k in ('status','filled_base','order_id','client_order_index') if k in result}
+                            with refusal_stage('account_fees'):
+                                fee_observation=require_fee_bound(spec,await read_fees(bridge,spec))
+                        with refusal_stage('adapter_submit'):
+                            result=await bridge.submit(order)
+                        # Only Lighter's known private tx hash is discarded. Every
+                        # other extra field or malformed value fails closed.
+                        if (type(result) is dict and spec.identity.deployment in
+                                ('lighter-core-mainnet','lighter-rh-mainnet')):
+                            result={k:v for k,v in result.items() if k!='tx_hash'}
+                        result=validate_submit_ack(result)
                     elif method=='close_quote':
                         result=make_close_quote(bridge,snapshot(),arg)
                     elif method=='registration' and arg is None:
@@ -269,9 +278,10 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         if proof: proof.fills(arg, result)
                     else:raise Reject('operation not allowlisted')
                     _send(conn,dict(ok=True,result=result))
-                except Exception:
+                except Exception as error:
                     if proof and method == 'fills': proof.invalidate(order_id=arg)
-                    _send(conn,dict(ok=False))  # never serialize exception strings
+                    failure=exception_failure(error) if method=='submit' else None
+                    _send(conn,dict(ok=False, failure=failure) if failure else dict(ok=False))
         async def serve():
             try:
                 credentials=_decode_secret(spec.identity,secret)
@@ -519,14 +529,40 @@ class SignerSession:
     def _rpc(self,method,arg=None):
         with self._rpc_lock:
             try:
-                if not self.alive or self._conn is None:raise Reject('inactive signer')
-                _send(self._conn,dict(method=method,arg=arg))
-                if not self._conn.poll(20):raise Reject('signer timeout')
-                response=_receive(self._conn)
-                if response.get('ok') is not True:raise Reject('signer refused')
+                try:
+                    if not self.alive or self._conn is None:raise Reject('inactive signer')
+                    _send(self._conn,dict(method=method,arg=arg))
+                    if not self._conn.poll(20):raise Reject('signer timeout')
+                    response=_receive(self._conn)
+                except (OSError, EOFError) as error:
+                    if method=='submit':raise ExecutionRefusal('rpc_transport') from None
+                    raise
+                if response.get('ok') is not True:
+                    if method=='submit' and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
+                        failure=validate_failure(response['failure'])
+                        if failure is not None:raise ExecutionRefusal(**failure)
+                    raise Reject('signer refused')
+                if method=='submit':
+                    if type(response) is not dict or set(response)!={'ok','result'} or response['ok'] is not True:
+                        raise ExecutionRefusal('rpc_transport','rpc_unavailable')
+                    return validate_submit_ack(response['result'])
                 return response['result']
-            except Exception:
-                self.close();raise Reject('signer operation refused; reconciliation required') from None
+            except Exception as error:
+                self.close()
+                failure=exception_failure(error) if method=='submit' else None
+                if method=='submit':
+                    failure=failure or dict(stage='rpc_transport',code='rpc_unavailable')
+                    from .execution_log import emit_failure
+                    # Correlation metadata is best effort, never part of execution.
+                    try:
+                        spec=getattr(self,'spec',None)
+                        grant=getattr(spec,'stepwise',None)
+                        task=grant.get('intent_id') if type(grant) is dict else None
+                        emit_failure('signer_submit_refused',failure,
+                                     deployment=getattr(getattr(self,'identity',None),'deployment',None),task=task)
+                    except Exception:pass
+                if failure is not None:raise ExecutionRefusal(**failure) from None
+                raise Reject('signer operation refused; reconciliation required') from None
     async def submit(self,order):
         if not isinstance(order,Order):raise Reject('typed order required')
         self.authority.check(self.identity,self.spec.symbol,self.spec.asset_id,order)
