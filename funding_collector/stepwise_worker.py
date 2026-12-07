@@ -106,7 +106,7 @@ class StepwiseWorker(Worker):
             await handler(state)
         except Exception as error:
             from .execution_failure import exception_failure
-            failure=exception_failure(error)
+            failure=exception_failure(error) or dict(stage='worker_runtime',code='unclassified')
             if failure is not None:
                 state['failure']=failure
                 if state['children']:

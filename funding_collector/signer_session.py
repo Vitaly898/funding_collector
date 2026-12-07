@@ -84,6 +84,48 @@ def _receive(conn):
     return json.loads(conn.recv_bytes(LIMIT))
 
 
+def validate_read_result(method, value):
+    """Validate the existing normalized read contract, never a raw SDK body.
+
+    This grants no authority and does not infer a fill from a status or ACK.
+    Unknown status tokens fail closed instead of becoming persisted remote text.
+    """
+    def ident(v):
+        return ((type(v) is int and 0 <= v < 2**256) or
+                (type(v) is str and 1 <= len(v) <= 80 and v.isascii()
+                 and all(c.isalnum() or c in '-_:' for c in v)))
+    def numeric(v, positive=False):
+        if type(v) is not str or len(v)>256:
+            raise Reject('invalid normalized observation')
+        number(v, positive)
+    if method=='order_status':
+        statuses={'UNKNOWN','open','pending','filled','partially_filled','canceled','cancelled','expired','rejected',
+                  'NEW','OPEN','PENDING','FILLED','PARTIALLY_FILLED','CANCELED','CANCELLED','EXPIRED','REJECTED','UNTRIGGERED',
+                  'triggered','marginCanceled','vaultWithdrawalCanceled','openInterestCapCanceled',
+                  'selfTradeCanceled','reduceOnlyCanceled','siblingFilledCanceled','delistedCanceled',
+                  'liquidatedCanceled','scheduledCancel','canceled-post-only','canceled-reduce-only',
+                  'canceled-position-not-allowed','canceled-margin-not-allowed','canceled-too-much-slippage',
+                  'canceled-not-enough-liquidity','canceled-self-trade','canceled-expired','canceled-oco',
+                  'in-progress','canceled-child','canceled-liquidation','canceled-invalid-balance'}
+        if (type(value) is not dict or not {'status'} <= set(value) <= {'status','order_id','filled_base'}
+                or type(value['status']) is not str or value['status'] not in statuses
+                or ('order_id' in value and not ident(value['order_id']))):
+            raise Reject('invalid normalized observation')
+        if value.get('filled_base') is not None: numeric(value['filled_base'])
+        return dict(value)
+    if method!='fills' or type(value) is not list:
+        raise Reject('invalid normalized observation')
+    for row in value:
+        required={'id','quantity','price','fee','fee_currency'}
+        if (type(row) is not dict or not required <= set(row) <= required|{'executed_at'}
+                or not ident(row['id']) or type(row['fee_currency']) is not str
+                or row['fee_currency'] not in ('USD','USDC','USDT')):
+            raise Reject('invalid normalized observation')
+        for field in ('quantity','price','fee','executed_at'):
+            if field in row: numeric(row[field],field!='fee')
+    return [dict(row) for row in value]
+
+
 class StepwiseFillProof:
     """Child-owned authenticated observations, bound to the exact reserved grant.
 
@@ -269,27 +311,40 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         else:result=[{} for _ in result]  # worker needs only emptiness
                     elif method=='order_status' and isinstance(arg,str) and len(arg)<=80:
                         try:
-                            result=await bridge.order_status(arg)
-                            result={k:result[k] for k in ('status','order_id','filled_base') if k in result}
-                            if proof: proof.status(arg, result)
+                            with refusal_stage('order_status_request'):
+                                result=await bridge.order_status(arg)
+                            with refusal_stage('order_status_validation'):
+                                result={k:result[k] for k in ('status','order_id','filled_base') if k in result}
+                                result=validate_read_result('order_status',result)
+                            with refusal_stage('status_proof_validation'):
+                                if proof: proof.status(arg, result)
                         except Exception:
-                            if proof: proof.invalidate(client=arg)
+                            with refusal_stage('status_proof_validation'):
+                                if proof: proof.invalidate(client=arg)
                             raise
                     elif method=='fills' and type(arg) in (int,str):
-                        rows=await bridge.fills(arg)
-                        fee_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(spec.identity.deployment,'USDC')
-                        result=[dict(id=str(r['id']),quantity=str(number(r['quantity'],True)),price=str(number(r['price'],True)),
-                                     fee=str(number(r['fee'])),fee_currency=fee_currency) for r in rows if r['fee_currency']==fee_currency]
-                        if len(result)!=len(rows):raise Reject('unsupported fee')
-                        for source,fill in zip(rows,result):
-                            if source.get('executed_at') is not None:
-                                fill['executed_at']=str(number(source['executed_at'],True))
-                        if proof: proof.fills(arg, result)
+                        with refusal_stage('fills_request'):
+                            rows=await bridge.fills(arg)
+                        with refusal_stage('fills_validation'):
+                            fee_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(spec.identity.deployment,'USDC')
+                            result=[dict(id=str(r['id']),quantity=str(number(r['quantity'],True)),price=str(number(r['price'],True)),
+                                         fee=str(number(r['fee'])),fee_currency=fee_currency) for r in rows if r['fee_currency']==fee_currency]
+                            if len(result)!=len(rows):raise Reject('unsupported fee')
+                            for source,fill in zip(rows,result):
+                                if source.get('executed_at') is not None:
+                                    fill['executed_at']=str(number(source['executed_at'],True))
+                            result=validate_read_result('fills',result)
+                        with refusal_stage('fill_proof_validation'):
+                            if proof: proof.fills(arg, result)
                     else:raise Reject('operation not allowlisted')
                     _send(conn,dict(ok=True,result=result))
                 except Exception as error:
-                    if proof and method == 'fills': proof.invalidate(order_id=arg)
-                    failure=exception_failure(error) if method=='submit' else None
+                    try:
+                        with refusal_stage('fill_proof_validation'):
+                            if proof and method == 'fills': proof.invalidate(order_id=arg)
+                    except Exception as invalidation_error:
+                        error=invalidation_error
+                    failure=exception_failure(error) if method in ('submit','order_status','fills') else None
                     _send(conn,dict(ok=False, failure=failure) if failure else dict(ok=False))
         async def serve():
             try:
@@ -571,7 +626,7 @@ class SignerSession:
                     if method=='submit':raise ExecutionRefusal('rpc_transport') from None
                     raise
                 if response.get('ok') is not True:
-                    if method=='submit' and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
+                    if method in ('submit','order_status','fills') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
                         failure=validate_failure(response['failure'])
                         if failure is not None:raise ExecutionRefusal(**failure)
                     raise Reject('signer refused')
@@ -579,20 +634,27 @@ class SignerSession:
                     if type(response) is not dict or set(response)!={'ok','result'} or response['ok'] is not True:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable')
                     return validate_submit_ack(response['result'])
+                if method in ('order_status','fills'):
+                    if type(response) is not dict or set(response)!={'ok','result'}:
+                        raise ExecutionRefusal('rpc_transport','rpc_unavailable')
+                    try:
+                        return validate_read_result(method,response['result'])
+                    except Exception:
+                        raise ExecutionRefusal('rpc_transport','rpc_unavailable') from None
                 return response['result']
             except Exception as error:
                 self.close()
-                failure=exception_failure(error) if method=='submit' else None
-                if method=='submit':
+                failure=exception_failure(error) if method in ('submit','order_status','fills') else None
+                if method in ('submit','order_status','fills'):
                     failure=failure or dict(stage='rpc_transport',code='rpc_unavailable')
-                    from .execution_log import emit_failure
-                    # Correlation metadata is best effort, never part of execution.
+                    # The whole metadata/logging path is best effort.
                     try:
+                        from .execution_log import emit_failure
                         spec=getattr(self,'spec',None)
                         grant=getattr(spec,'stepwise',None)
                         task=grant.get('intent_id') if type(grant) is dict else None
-                        emit_failure('signer_submit_refused',failure,
-                                     deployment=getattr(getattr(self,'identity',None),'deployment',None),task=task)
+                        emit_failure('signer_submit_refused' if method=='submit' else 'signer_observation_refused',failure,
+                                     deployment=getattr(getattr(self,'identity',None),'deployment',None),task=task,method=method)
                     except Exception:pass
                 if failure is not None:raise ExecutionRefusal(**failure) from None
                 raise Reject('signer operation refused; reconciliation required') from None

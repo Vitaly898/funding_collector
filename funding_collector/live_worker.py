@@ -127,61 +127,71 @@ class Worker:
         self._save(s,label+'_ack_not_fill')
 
     async def _observe(self,s,label):
+        from .execution_failure import refusal_stage
+        with refusal_stage('order_observation'):
+            return await self._observe_order(s,label)
+
+    async def _observe_order(self,s,label):
         venue=self.primary if label=='primary' else self.hedge
         o=s['orders'][label]
-        status=await venue.order_status(o['client_id'])
-        if status['status']=='UNKNOWN':
-            s.update(status='UNKNOWN',reason=label+' order unknown; no resubmission')
-            self._save(s,'unknown_'+label);return False
-        oid=status.get('order_id')
-        if oid is None:raise Reject('order status lacks authoritative order id')
-        fills=await venue.fills(oid)
-        seen=set();total=Decimal(0)
-        for f in fills:
-            expected_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(venue.identity.deployment,'USDC')
-            if f['id'] in seen or f['fee_currency']!=expected_currency:raise Reject('invalid fee/fill identity')
-            seen.add(f['id']);total=exact_sum((total,number(f['quantity'],True)))
-            number(f['price'],True);number(f['fee'])
-            if 'executed_at' in f:
-                number(f['executed_at'],True)
-        previous={f['id']:f for f in s['fills'][label]}
-        current={f['id']:f for f in fills}
-        for ident,old in previous.items():
-            new=current.get(ident)
-            # Exchange time is optional metadata, not economic fill identity.
-            # Old durable rows predate timestamp support. Enrich them only after
-            # every immutable field matches; never erase a previously known time.
-            economic=lambda row:{k:v for k,v in row.items() if k!='executed_at'}
-            if new is None or economic(new)!=economic(old):
-                raise Reject('fill history lost/changed; reconcile manually')
-            if 'executed_at' in old:
-                number(old['executed_at'],True)
-                if 'executed_at' in new and number(new['executed_at'],True)!=number(old['executed_at'],True):
-                    raise Reject('fill execution time changed; reconcile manually')
-                new['executed_at']=old['executed_at']
-        target=number(s['intent']['quantity'] if label=='primary' else s['primary_filled'])
-        if total>target:raise Reject('confirmed order overfill; no automatic flatten')
-        s['fills'][label]=fills;s[label+'_filled']=str(total)
-        residual=exact_sum((number(s['primary_filled']),number(s['hedge_filled']).copy_negate()))
-        s['residual_base']=str(residual if s['intent']['side']=='buy' else residual.copy_negate())
-        currencies={}
-        for rows in s['fills'].values():
-            for f in rows:
-                currency=f['fee_currency']
-                currencies[currency]=currencies.get(currency,Decimal(0))+number(f['fee'])
-        s['fees_by_currency']={k:str(v) for k,v in currencies.items()}
-        s['fees_usdc']=str(currencies.get('USDC',Decimal(0)))
-        state=status['status'].lower()
-        # A terminal status alone never establishes a fill. Individual trades are required.
-        complete=state=='filled' and total==target
-        if state=='filled' and not complete:
-            s.update(status='ATTENTION',reason='filled status disagrees with confirmed trade ledger')
-        elif state in ('rejected','canceled','cancelled','expired') or 'canceled' in state:
-            s.update(status='ATTENTION',reason=label+' terminal incomplete; no extra hedge or flatten')
-        elif complete:s['status']='RUNNING'
-        self._save(s,label+'_confirmed_trades')
-        self.checkpoint(label.upper()+'_FILLS_SAVED')
-        return complete
+        from .execution_failure import refusal_stage
+        with refusal_stage('order_status_request'):
+            status=await venue.order_status(o['client_id'])
+        with refusal_stage('order_status_validation'):
+            if status['status']=='UNKNOWN':
+                s.update(status='UNKNOWN',reason=label+' order unknown; no resubmission')
+                self._save(s,'unknown_'+label);return False
+            oid=status.get('order_id')
+            if oid is None:raise Reject('order status lacks authoritative order id')
+        with refusal_stage('fills_request'):
+            fills=await venue.fills(oid)
+        with refusal_stage('fills_validation'):
+            seen=set();total=Decimal(0)
+            for f in fills:
+                expected_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(venue.identity.deployment,'USDC')
+                if f['id'] in seen or f['fee_currency']!=expected_currency:raise Reject('invalid fee/fill identity')
+                seen.add(f['id']);total=exact_sum((total,number(f['quantity'],True)))
+                number(f['price'],True);number(f['fee'])
+                if 'executed_at' in f:
+                    number(f['executed_at'],True)
+            previous={f['id']:f for f in s['fills'][label]}
+            current={f['id']:f for f in fills}
+            for ident,old in previous.items():
+                new=current.get(ident)
+                # Exchange time is optional metadata, not economic fill identity.
+                # Old durable rows predate timestamp support. Enrich them only after
+                # every immutable field matches; never erase a previously known time.
+                economic=lambda row:{k:v for k,v in row.items() if k!='executed_at'}
+                if new is None or economic(new)!=economic(old):
+                    raise Reject('fill history lost/changed; reconcile manually')
+                if 'executed_at' in old:
+                    number(old['executed_at'],True)
+                    if 'executed_at' in new and number(new['executed_at'],True)!=number(old['executed_at'],True):
+                        raise Reject('fill execution time changed; reconcile manually')
+                    new['executed_at']=old['executed_at']
+            target=number(s['intent']['quantity'] if label=='primary' else s['primary_filled'])
+            if total>target:raise Reject('confirmed order overfill; no automatic flatten')
+            s['fills'][label]=fills;s[label+'_filled']=str(total)
+            residual=exact_sum((number(s['primary_filled']),number(s['hedge_filled']).copy_negate()))
+            s['residual_base']=str(residual if s['intent']['side']=='buy' else residual.copy_negate())
+            currencies={}
+            for rows in s['fills'].values():
+                for f in rows:
+                    currency=f['fee_currency']
+                    currencies[currency]=currencies.get(currency,Decimal(0))+number(f['fee'])
+            s['fees_by_currency']={k:str(v) for k,v in currencies.items()}
+            s['fees_usdc']=str(currencies.get('USDC',Decimal(0)))
+            state=status['status'].lower()
+            # A terminal status alone never establishes a fill. Individual trades are required.
+            complete=state=='filled' and total==target
+            if state=='filled' and not complete:
+                s.update(status='ATTENTION',reason='filled status disagrees with confirmed trade ledger')
+            elif state in ('rejected','canceled','cancelled','expired') or 'canceled' in state:
+                s.update(status='ATTENTION',reason=label+' terminal incomplete; no extra hedge or flatten')
+            elif complete:s['status']='RUNNING'
+            self._save(s,label+'_confirmed_trades')
+            self.checkpoint(label.upper()+'_FILLS_SAVED')
+            return complete
 
     async def tick(self, ident):
         s=self.state(ident)
@@ -202,10 +212,19 @@ class Worker:
                     self._save(s,'completed_confirmed_positions_remain_open')
                 return s
             raise Reject('invalid private task phase')
-        except Exception:
-            # Never persist exception strings from SDKs (may contain auth material).
+        except Exception as error:
+            from .execution_failure import exception_failure
+            failure=exception_failure(error) or dict(stage='worker_runtime',code='unclassified')
+            s['failure']=failure
+            # Durable terminal state precedes all best-effort log metadata.
             s.update(status='ATTENTION',reason='private reconciliation/authority/transport failure; no resubmit or flatten')
-            self._save(s,'failure_requires_attention');return s
+            self._save(s,'failure_requires_attention')
+            try:
+                from .execution_log import emit_failure
+                venue=self.hedge if s['phase']=='HEDGE_PENDING' else self.primary
+                emit_failure('worker_terminal',failure,deployment=venue.identity.deployment,task=s['intent']['id'])
+            except Exception:pass
+            return s
 
     async def serve(self, *, poll_seconds=1):
         if not 0.1<=poll_seconds<=60:raise Reject('invalid polling interval')

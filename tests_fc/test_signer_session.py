@@ -60,8 +60,11 @@ class SessionTests(unittest.TestCase):
                 o=Order('0x'+'ab'*16,'buy',D('.02'),D('3000'),D('3000'),'LIMIT')
                 self.assertEqual(asyncio.run(s.submit(o))['status'],'ACK_ONLY')
                 self.assertNotIn(DUMMY,repr(s));self.assertNotIn(PASSWORD,repr(s))
-                with self.assertRaisesRegex(Reject,'signer operation refused'):
+                with self.assertRaises(Reject) as caught:
                     asyncio.run(s.order_status(o.client_id))
+                self.assertEqual(caught.exception.diagnostic,
+                                 dict(stage='order_status_request',code='unclassified'))
+                self.assertFalse(s.alive)
                 k.lock();self.assertFalse(s.alive)
                 with self.assertRaises(Reject):asyncio.run(s.submit(o))
     def test_guard_rejects_stale_reference_metadata_depth_and_crossing(self):

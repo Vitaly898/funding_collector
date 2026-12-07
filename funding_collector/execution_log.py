@@ -6,17 +6,23 @@ import time
 from .execution_failure import validate_failure
 
 
-def emit_failure(event, failure, *, deployment=None, task=None, step=None):
+def emit_failure(event, failure, *, deployment=None, task=None, step=None, method=None):
     try:
         diagnostic = validate_failure(failure)
-        if type(event) is not str or event not in ('signer_submit_refused', 'worker_terminal') or diagnostic is None:
+        if type(event) is not str or event not in ('signer_submit_refused', 'signer_observation_refused', 'worker_terminal') or diagnostic is None:
             return
         from .live import DEPLOYMENTS
         venue = deployment if type(deployment) is str and deployment in DEPLOYMENTS else 'unavailable'
         reference = hashlib.sha256(task.encode()).hexdigest() if type(task) is str and len(task) <= 80 else None
         index = step if type(step) is int and 0 <= step < 10000 else None
         record = dict(timestamp=time.time(), event=event, stage=diagnostic['stage'],
-                      reason_code=diagnostic['code'], method='submit', deployment=venue,
+                      reason_code=diagnostic['code'], method=(method if type(method) is str and method in ('submit','order_status','fills') else 'order_status' if diagnostic['stage'] in ('order_status_request','order_status_validation',
+                          'status_proof_validation','lighter_active_orders','lighter_inactive_orders')
+                          else 'fills' if diagnostic['stage'] in ('fills_request','fills_validation',
+                          'fill_proof_validation','lighter_trade_history') else 'submit' if diagnostic['stage'] in
+                          ('preflight_authority','market_validation','client_mapping','stream_tracking','nonce_request',
+                           'after_nonce_authority','reservation','amount_encoding','initial_snapshot','account_fees','adapter_submit')
+                          else None), deployment=venue,
                       task_ref=reference, step=index)
         logging.getLogger('funding_collector.execution').warning(json.dumps(record, separators=(',', ':')))
     except Exception:

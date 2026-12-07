@@ -52,8 +52,13 @@ def test_worker_tiny_overfill_cannot_round_equal():
     worker.primary = worker.hedge = Venue()
     worker._save = lambda *a: None
     worker.checkpoint = lambda *a: None
-    with pytest.raises(Reject, match='overfill'):
-        asyncio.run(worker._observe(state(target='1'), 'primary'))
+    s = state(target='1')
+    with pytest.raises(Reject) as caught:
+        asyncio.run(worker._observe(s, 'primary'))
+    assert caught.value.diagnostic == {
+        'stage': 'fills_validation', 'code': 'observation_history_refused'}
+    assert s['primary_filled'] == '0'
+    assert s['fills']['primary'] == []
 
 
 @pytest.mark.parametrize('side', ['buy', 'sell'])
