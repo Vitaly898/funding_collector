@@ -58,7 +58,7 @@ test('actual markup replaces legacy page and forms with accessible compact nativ
  const html=fs.readFileSync('funding_collector/live_ui/index.html','utf8');
  assert.doesNotMatch(html,/strategy-detail|Лайв · открыть детали|ARM EXACT|id="check"|id="start"/);
  assert.match(html,/<dialog id="launch-modal" aria-labelledby="launch-title">/);assert.match(html,/id="launch-title">Подтверждаешь запуск\?/);
- assert.match(html,/<input id="positions-flat" name="positions_flat_confirmed" type="checkbox" required>/);assert.match(html,/Открытых позиций нет/);
+ assert.match(html,/<input id="positions-flat" name="positions_flat_confirmed" type="checkbox" required>/);assert.match(html,/Беру ответственность за существующие позиции и ордера/);
  const modal=html.split('<dialog id="launch-modal"')[1].split('</dialog>')[0];assert.doesNotMatch(modal,/password|passphrase|fee|ARM/);
  assert.match(html,/id="runtime-unlock"/);assert.match(html,/Обновить сохранённые подключения/);
 });

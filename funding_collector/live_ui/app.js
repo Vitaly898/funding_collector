@@ -145,7 +145,7 @@ function validateConnection(data,leg=0){
 }
 function configErrorText(error){
  const side=error.leg===1?'Вторая биржа':'Первая биржа';
- const known={CONNECTION_ACCOUNT:side+': заполните корректный адрес или индекс аккаунта в «Подключениях».',CONNECTION_SIGNER:side+': сохраните торговый ключ в «Подключениях» — публичный ключ или отпечаток вычисляется автоматически.',CONNECTION_API_INDEX:side+': укажите номер API-ключа — целое число от 4 до 254 — в «Подключениях».',CONNECTION_DEPLOYMENT:'Выберите две поддерживаемые биржи.',STALE_QUOTE:'Проверка пары устарела. Нажмите «Проверить пару» и повторите создание.',INVALID_STEPWISE:'Укажите положительный общий объём и размер заявки не больше общего объёма, максимум 100 шагов.',INVALID_PAIR:'Выберите инструменты обеих бирж и заново рассчитайте цены.',RATE_LIMITED:'Слишком часто. Подождите минуту.',UNSUPPORTED_FARMING:'Для новых последовательных стратегий автоматические циклы недоступны.',INVALID_FARMING_BOUND:'Проверьте срок удержания, задержки и число автоматических циклов.',INVALID_FARMING_DELAY:'Минимальная задержка не должна превышать максимальную.',INVALID_FARMING_BUDGET:'Укажите положительные бюджеты оборота и комиссий.'};
+ const known={CONNECTION_ACCOUNT:side+': заполните корректный адрес или индекс аккаунта в «Подключениях».',CONNECTION_SIGNER:side+': сохраните торговый ключ в «Подключениях» — публичный ключ или отпечаток вычисляется автоматически.',CONNECTION_API_INDEX:side+': укажите номер API-ключа — целое число от 4 до 254 — в «Подключениях».',CONNECTION_DEPLOYMENT:'Выберите две поддерживаемые биржи.',STALE_QUOTE:'Проверка пары устарела. Нажмите «Проверить пару» и повторите создание.',INVALID_STEPWISE:'Укажите положительный общий объём и размер заявки не больше общего объёма.',INVALID_PAIR:'Выберите инструменты обеих бирж и заново рассчитайте цены.',RATE_LIMITED:'Слишком часто. Подождите минуту.',UNSUPPORTED_FARMING:'Для новых последовательных стратегий автоматические циклы недоступны.',INVALID_FARMING_BOUND:'Проверьте срок удержания, задержки и число автоматических циклов.',INVALID_FARMING_DELAY:'Минимальная задержка не должна превышать максимальную.',INVALID_FARMING_BUDGET:'Укажите положительные бюджеты оборота и комиссий.'};
  return known[error.message]||'Не удалось создать стратегию. Проверьте подключения, объём и лимиты. Если отказ повторяется, сообщите об ошибке; ключи и пароли не присылайте.';
 }
 function filterMarketRows(rows,query,selected=''){
@@ -165,15 +165,15 @@ async function logoutAndRefresh(client,onFailure){
  catch(error){if(error.message!=='STALE'&&!client.authenticated)onFailure();}
 }
 function buildSimpleConfig(common,identities,quote,feeCaps=[]){
- if(!quote||!Number.isFinite(quote.observed_at)||Date.now()/1000-quote.observed_at<0||Date.now()/1000-quote.observed_at>quote.max_age_seconds)throw Error('STALE_QUOTE');
+ if(!quote)throw Error('INVALID_PAIR');
  if(!Array.isArray(quote.legs)||quote.legs.length!==2)throw Error('INVALID_PAIR');
  const legs=quote.legs.map((leg,n)=>({identity:identities[n],symbol:leg.symbol,asset_id:leg.asset_id,max_quantity:common.quantity,max_notional:common.max_notional,max_slippage_bps:common.max_slippage_bps}));
  legs.forEach((leg,n)=>{if(leg.identity.deployment==='extended-mainnet-starknet')leg.fee_rate_cap=feeCaps[n];});
   const units=value=>{if(typeof value!=='string'||value.length>48||!/^(?:[0-9]+(?:\.[0-9]{1,18})?|\.[0-9]{1,18})$/.test(value))throw Error('INVALID_STEPWISE');const [a,b='']=value.split('.');return BigInt(a||'0')*10n**18n+BigInt(b.padEnd(18,'0'));};
   const total=units(common.quantity),step=units(common.per_order_step);
-  if(step<=0n||step>total||(total+step-1n)/step>100n)throw Error('INVALID_STEPWISE');
-  const policy={mode:'DN_PRIVATE_STEPWISE_PAIR_COST_V2',total_target:common.quantity,per_order_step:common.per_order_step,max_steps:100};
-  // Costs are resolved and verified by the server, never guessed by the browser.
+  if(step<=0n||step>total)throw Error('INVALID_STEPWISE');
+  const policy={mode:'DN_PRIVATE_INDEPENDENT_V1',total_target:common.quantity,per_order_step:common.per_order_step};
+  // No fee observation or cost approval is requested for new operations.
   return {version:2,legs,intent:{id:common.id,quantity:common.quantity,side:common.side,stepwise:policy},lifetime:Number(common.lifetime),poll_seconds:Number(common.poll_seconds)};
 }
 function entrySourceNumber(value){return typeof value==='number'&&Number.isFinite(value)?String(Number(value.toFixed(4))):'—';}
@@ -254,6 +254,7 @@ function createEntrySourcePanel({client,doc,host,status,button}){
 }
 function entryCostText(row){
  if(!row.entry_cost_policy)return '';
+ if(row.entry_cost_policy.version==='DN_PRIVATE_INDEPENDENT_V1')return 'Комиссии аккаунта не запрашиваются и недоступны до сделок. Вход — по направленному спреду, без фильтра покрытия расходов.';
  if(row.entry_cost_policy.state==='VERIFIED'){
   if(row.checked===true)return 'Комиссии подтверждены сервером. Торговля требует отдельного разрешения LIVE; подтверждение комиссий само по себе не запускает заявки.';
   return 'Подтверждённые комиссии сохранены; нужна повторная проверка аккаунтов перед запуском.';
@@ -267,7 +268,7 @@ function buildFarmingPolicy(data){
 }
 function statusText(value,{running}={}){
  if(running===false&&['RUNNING','WAITING'].includes(value))return 'Остановлена · исполнение заблокировано';
- return ({WAITING:'Ожидает свежую ликвидность и допустимую цену лимитки',DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
+ return ({WAITING:'Ожидает благоприятный спред и допустимую цену лимитки',DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
 function stepwiseSummary(s){
  const policy=s.intent?.stepwise;if(!policy)return null;
  return 'Последовательный вход · общий объём '+policy.total_target+' · объём шага '+policy.per_order_step+' · '+statusText(s.status)+' · фаза '+s.phase;
@@ -617,7 +618,7 @@ $('login').addEventListener('submit',event=>{
  action(event.currentTarget,async()=>{await client.login(data.password);poll();});
 });
 $('logout').addEventListener('click',async()=>{
- clearSecrets();await logoutAndRefresh(client,()=>{gate(false);$('message').textContent='Связь потеряна. Authority ограничена TTL; проверьте сервер.';});
+ clearSecrets();await logoutAndRefresh(client,()=>{gate(false);$('message').textContent='Связь потеряна. Backend может продолжать работу. Войдите снова и проверьте статус; для остановки нажмите «Остановить».';});
 });
 for(let n=0;n<2;n++){$('retry-markets-'+n).addEventListener('click',()=>loadLeg(n));bindPairChoices($('pair-select-'+n),()=>{invalidate();syncPrice(n);});$('market-search-button-'+n).addEventListener('click',()=>pairOptions(n));$('market-search-'+n).addEventListener('input',()=>pairOptions(n));$('market-search-'+n).addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();pairOptions(n);}});}
 for(const name of ['side'])$('config').elements[name].addEventListener('input',()=>invalidate());
@@ -627,7 +628,7 @@ $('quote').addEventListener('click',async()=>{
  try{const row=await client.mutate('quote',{...deploymentPair(),primary_symbol:$('pair-select-0').value,hedge_symbol:$('pair-select-1').value,side:common.side,offset_pct:'0',protection_bps:'50'});
   if(generation!==marketGeneration||epoch!==uiEpoch)return;
   quoteData=row;$('save-config').disabled=false;
-  $('quote-status').textContent='Пара проверена · '+new Date(row.observed_at*1000).toLocaleTimeString('ru-RU')+' · действительно '+row.max_age_seconds+' с. Минимальный объём: '+row.legs.map(l=>l.min_size).join(' / ')+'. Шаг объёма: '+row.legs.map(l=>l.size_step).join(' / ')+'. Цены исполнения определяются заново для каждого шага; эта проверка их не фиксирует.';
+  $('quote-status').textContent='Пара проверена · '+new Date(row.observed_at*1000).toLocaleTimeString('ru-RU')+'. Минимальный объём: '+row.legs.map(l=>l.min_size).join(' / ')+'. Шаг объёма: '+row.legs.map(l=>l.size_step).join(' / ')+'. Цены исполнения определяются заново для каждого шага; эта проверка их не фиксирует.';
  }catch(error){if(generation===marketGeneration&&epoch===uiEpoch)$('quote-status').textContent='Свежие цены недоступны или пара не поддерживается. Исполнение не подготовлено.';}
  finally{$('quote').disabled=false;}
 });
@@ -637,7 +638,7 @@ $('config').addEventListener('submit',event=>{
  const identities=[0,1].map(n=>{const box=$('leg-'+n),deployment=$(n?'hedge-deployment':'primary-deployment').value;return validateConnection({deployment,account:box.querySelector('[name=account]').value,signer:box.querySelector('[name=signer]').value,api_key_index:box.querySelector('[name=api_key_index]').value},n);});
  if(!$('config').checkValidity())throw Error('INVALID_STEPWISE');
  common.id=(common.label?common.label+'-':'dn-')+root.crypto.randomUUID();
- common.max_notional=$('max-notional').value;common.max_slippage_bps=$('max-slippage').value;common.lifetime=$('lifetime').value;common.poll_seconds=$('poll-seconds').value;
+ common.max_notional='1';common.max_slippage_bps='1';common.lifetime='120';common.poll_seconds=$('poll-seconds').value;
  const feeCaps=[0,1].map(n=>$('leg-'+n).querySelector('[name=fee_rate_cap]').value);
  const config=buildSimpleConfig(common,identities,quoteData,feeCaps),farming=buildFarmingPolicy(common,identities.map(i=>i.deployment));
  if(farming)config.farming=farming;

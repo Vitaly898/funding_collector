@@ -1,4 +1,4 @@
-"""Default UI → authenticated automatic Core/RH fees → two real offline SDK steps.
+"""Default UI → fee-independent Core/RH policy → two real offline SDK steps.
 
 Dummy keys and synthetic exchange transport only. No real account acceptance.
 """
@@ -107,9 +107,9 @@ def main():
                         assert response.value.status == 200
                         payload = json.loads(response.value.request.post_data)['config']
                         assert payload['version'] == 2
-                        assert set(payload['intent']['stepwise']) == {'mode', 'total_target', 'per_order_step', 'max_steps'}
+                        assert set(payload['intent']['stepwise']) == {'mode', 'total_target', 'per_order_step'}
                         assert payload['intent']['stepwise']['per_order_step'] == '.02'
-                        assert server.service.status()['entry_cost_policy']['state'] == 'UNRESOLVED'
+                        assert server.service.status()['entry_cost_policy']['state'] == 'UNAVAILABLE'
                         assert not (root / 'worker').exists() and not (root / 'signer-0').exists()
                         checks.append('default form without mode/cost inputs; short v2 request; unresolved configure no SDK')
                         assert page.locator('#strategy-detail,#arming,#check,#start').count() == 0
@@ -117,7 +117,7 @@ def main():
                         modal = page.locator('#launch-modal')
                         expect(modal).to_be_visible()
                         expect(modal.get_by_role('heading', name='Подтверждаешь запуск?', exact=True)).to_be_visible()
-                        confirm = modal.get_by_role('checkbox', name='Открытых позиций нет', exact=True)
+                        confirm = modal.get_by_role('checkbox', name='Беру ответственность за существующие позиции и ордера', exact=True)
                         expect(confirm).not_to_be_checked()
                         expect(modal.get_by_role('button', name='Запустить', exact=True)).to_be_disabled()
                         assert not (root / 'worker').exists() and not (root / 'signer-0').exists()
@@ -130,9 +130,9 @@ def main():
                         assert json.loads(response.value.request.post_data) == dict(
                             strategy_id=payload['intent']['id'], positions_flat_confirmed=True)
                         resolved = server.service.status()['entry_cost_policy']
-                        assert resolved['state'] == 'VERIFIED'
-                        assert resolved['policy']['pricing_rule'] == 'OWN_VENUE_OFFSET_V1'
-                        assert resolved['policy']['maker_offset_bps'] == '10'
+                        assert resolved['state'] == 'UNAVAILABLE'
+                        assert resolved['pricing_rule'] == 'OWN_VENUE_OFFSET_V1'
+                        assert resolved['maker_offset_bps'] == '10'
                         expect(page.locator('#strategy-list')).to_contain_text('Исполнено', timeout=60000)
                         checks.append('one modal consent → fresh authenticated SDK preflight → own-venue offset policy → actual guarded SDK worker')
                         deadline = time.monotonic() + 5
@@ -184,7 +184,7 @@ def main():
                     finally:
                         browser.close()
                 result = dict(checks=checks, passed=len(checks), page_errors=errors,
-                              mode='ACTUAL_CORE_RH_SDK_SYNTHETIC_AUTH_FEES_AND_TRANSPORT_NO_REAL_ACCOUNT')
+                              mode='ACTUAL_CORE_RH_SDK_NO_FEE_FETCH_SYNTHETIC_TRANSPORT_NO_REAL_ACCOUNT')
                 (OUT / 'results.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))
                 print(json.dumps(result, ensure_ascii=False))
             finally:

@@ -8,7 +8,7 @@ books can change after the resting maker order has been posted.
 import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-from .domain import Reject, number
+from .domain import Reject, number, exact_sum, quantity_parts
 
 MODE = 'DN_PRIVATE_STEPWISE_PAIR_COST_V2'
 DIRECTIONAL = 'DIRECTIONAL_V1'
@@ -21,10 +21,74 @@ FIELDS = {
 COST_FIELDS = ('maker_fee_bps', 'taker_fee_bps', 'reserve_bps', 'min_entry_edge_bps')
 BPS_PER_UNIT = Decimal(10000)
 MAX_STEPS = 100
+INDEPENDENT = 'DN_PRIVATE_INDEPENDENT_V1'
+INDEPENDENT_FIELDS = {'mode', 'total_target', 'per_order_step'}
+
+
+def independent(policy):
+    return isinstance(policy, dict) and policy.get('mode') == INDEPENDENT
+
+
+class QuantityPlan:
+    """Constant-space exact plan; quantities never imply observed liquidity."""
+    def __init__(self, total, step, markets=()):
+        markets = tuple(markets)
+        # The same representation guard covers policy quantities AND untrusted
+        # market metadata before coefficient conversion or scale expansion.
+        values = (total, step, *(value for market in markets
+                                for value in (market.size_step, market.min_size)))
+        _, exponent = quantity_parts(values)
+        self.total, self.step = number(total, True), number(step, True)
+        metadata = tuple((number(market.size_step, True), number(market.min_size, True))
+                         for market in markets)
+        if self.step > self.total:
+            raise Reject('step exceeds target')
+        # Align Decimal coefficients as integers: division, multiplication and
+        # remainder must not inherit the caller's Decimal precision (normally 28).
+
+        def units(value):
+            parts = value.as_tuple()
+            coefficient = int(''.join(map(str, parts.digits)))
+            return coefficient * 10 ** (parts.exponent - exponent)
+
+        total_units, step_units = units(self.total), units(self.step)
+        full, remainder = divmod(total_units, step_units)
+        self.count = full + bool(remainder)
+        self.last = Decimal((0, tuple(map(int, str(remainder or step_units))), exponent))
+        # Python sequences require a platform-sized length; reject resource abuse,
+        # not a discretionary business limit on the number of submitted steps.
+        import sys
+        if self.count > sys.maxsize:
+            raise Reject('step plan exceeds addressable sequence size')
+        for quantity in {self.step, self.last}:
+            for size_step, min_size in metadata:
+                if units(quantity) % units(size_step) or quantity < min_size:
+                    raise Reject('invalid common step or final remainder; no rounding')
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if not isinstance(index, int):
+            raise TypeError('integer step index required')
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        return self.last if index == self.count - 1 else self.step
 
 
 def validate_policy(p):
     policy = p
+    if independent(policy):
+        if set(policy) != INDEPENDENT_FIELDS or any(not isinstance(policy[k], str) for k in INDEPENDENT_FIELDS):
+            raise Reject('exact independent quantity policy required')
+        import re
+        for key in ('total_target','per_order_step'):
+            if len(policy[key])>48 or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]{1,18})?|\.[0-9]{1,18})',policy[key]):
+                raise Reject('bounded plain decimal quantity required')
+        QuantityPlan(policy['total_target'], policy['per_order_step'])
+        return policy
     if (not isinstance(policy, dict) or set(policy) not in (FIELDS, FIELDS | {'pricing_rule'}, FIELDS | {'pricing_rule', 'maker_offset_bps'})
             or policy['mode'] != MODE):
         raise Reject('exact versioned stepwise policy required')
@@ -51,6 +115,8 @@ def validate_policy(p):
 def quantities(p, markets):
     """Return exact base quantities, including a valid final remainder; never round."""
     policy = validate_policy(p)
+    if independent(policy):
+        return QuantityPlan(policy['total_target'], policy['per_order_step'], markets)
     remaining = number(policy['total_target'], True)
     step = number(policy['per_order_step'], True)
     result = []
@@ -67,12 +133,14 @@ def quantities(p, markets):
 def check_remaining_budget(authority, quantity, price, reserved=(), *, depth_price=None):
     """Every write-ahead request consumes its original grant, regardless of outcome."""
     quantity, price = number(quantity, True), number(price, True)
+    if authority.independent:
+        return
     protected_price = max(price, number(depth_price, True)) if depth_price is not None else price
     if quantity > authority.max_quantity or quantity * protected_price > authority.max_notional:
         raise Reject('full step exceeds per-order quantity/notional grant')
-    used_quantity = sum((number(row['quantity'], True) for row in reserved), Decimal(0))
+    used_quantity = exact_sum(number(row['quantity'], True) for row in reserved)
     used_notional = sum((number(row['quantity'], True) * number(row['price'], True) for row in reserved), Decimal(0))
-    if used_quantity + quantity > authority.max_quantity or used_notional + quantity * price > authority.max_notional:
+    if exact_sum((used_quantity, quantity)) > authority.max_quantity or used_notional + quantity * price > authority.max_notional:
         raise Reject('full step exceeds remaining aggregate grant')
 
 
@@ -88,6 +156,40 @@ def rounded(price, market, side, deployment=None):
             tick = max(tick, Decimal(1).scaleb(price.adjusted() - 4))
     direction = ROUND_FLOOR if side == 'buy' else ROUND_CEILING
     return (price / tick).to_integral_value(rounding=direction) * tick
+
+
+def executable_depth(policy, book, side, quantity, now=None):
+    """Independent operations price available levels, without inventing fills.
+
+    If the snapshot is shallow, VWAP covers ONLY visible quantity and the IOC
+    limit is the last available executable price. No promise of a full fill.
+    Legacy policies retain their original freshness/full-depth semantics.
+    """
+    if not independent(policy):
+        return book.walk(side, quantity, time.time() if now is None else now, 3)
+    if side not in ('buy', 'sell'):
+        raise Reject('invalid side')
+    quantity = number(quantity, True)
+    if not all(book.sides.get(k) for k in ('asks', 'bids')):
+        raise Reject('missing executable book')
+    bid, ask = (number(book.sides[k][0][0], True) for k in ('bids', 'asks'))
+    if bid >= ask:
+        raise Reject('crossed book')
+    left, notional, visible = quantity, Decimal(0), Decimal(0)
+    worst = None
+    for raw_price, raw_available in book.sides['asks' if side == 'buy' else 'bids']:
+        price, available = number(raw_price, True), number(raw_available, True)
+        take = min(left, available)
+        notional += take * price
+        visible += take
+        left -= take
+        worst = price
+        if not left:
+            break
+    if not visible:
+        raise Reject('missing executable book')
+    return dict(vwap=notional / visible, worst_price=worst,
+                visible_quantity=visible, complete_depth=not bool(left))
 
 
 def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None):
@@ -113,18 +215,19 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None):
     quantity = number(quantity, True)
     try:
         opposite = 'sell' if side == 'buy' else 'buy'
-        hedge_depth = hedge_book.walk(opposite, quantity, now, 3)
-        primary_depth = primary_book.walk(side, quantity, now, 3)
+        hedge_depth = executable_depth(policy, hedge_book, opposite, quantity, now)
+        primary_depth = executable_depth(policy, primary_book, side, quantity, now)
         bid = primary_book.sides['bids'][0][0]
         ask = primary_book.sides['asks'][0][0]
         hedge_vwap = hedge_depth['vwap']
-        maker_fee = number(policy['maker_fee_bps']) / BPS_PER_UNIT
-        taker_fee = number(policy['taker_fee_bps']) / BPS_PER_UNIT
-        reserve = hedge_vwap * number(policy['reserve_bps']) / BPS_PER_UNIT
-        minimum = hedge_vwap * number(policy['min_entry_edge_bps']) / BPS_PER_UNIT
+        # Independent mode has no account-fee observations or after-cost claim.
+        maker_fee = number(policy.get('maker_fee_bps', '0')) / BPS_PER_UNIT
+        taker_fee = number(policy.get('taker_fee_bps', '0')) / BPS_PER_UNIT
+        reserve = hedge_vwap * number(policy.get('reserve_bps', '0')) / BPS_PER_UNIT
+        minimum = hedge_vwap * number(policy.get('min_entry_edge_bps', '0')) / BPS_PER_UNIT
 
         directional = policy.get('pricing_rule') == DIRECTIONAL
-        own_offset = policy.get('pricing_rule') == OWN_VENUE_OFFSET
+        own_offset = independent(policy) or policy.get('pricing_rule') == OWN_VENUE_OFFSET
         if own_offset:
             own_vwap = primary_depth['vwap']
             if (side == 'buy' and own_vwap >= hedge_vwap) or (side == 'sell' and own_vwap <= hedge_vwap):

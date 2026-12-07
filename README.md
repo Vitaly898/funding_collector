@@ -24,8 +24,7 @@ Caddy proxy; 8765 не публикуется. Подробности, огра�
 
 Офлайн-контракты и synthetic browser acceptance не подтверждают реальную биржевую
 регистрацию/ордера. Docker image build, реальный TLS/VPS и реальные account/order
-acceptance проверяются отдельно. Нет автоматического cancel/flatten: logout и expiry
-закрывают authority, но позиции и ордера могут остаться на биржах.
+acceptance проверяются отдельно. Нет автоматического cancel/flatten. Web-сессия — 3600 секунд; logout/expiry не останавливают уже запущенный backend. Новая операция работает до Стоп, terminal/ошибки или перезапуска, без 15-минутного cap и запроса account fees. См. [запуск и удаление](deployment/live-web/SIMPLE_LAUNCH_RU.md) и [runtime-контракт](deployment/live-web/STEPWISE_ENTRY_RU.md).
 
 
 ## Быстрый локальный запуск UI (без ключей)

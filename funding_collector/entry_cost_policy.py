@@ -131,6 +131,10 @@ def persist_approval(root, approval):
 
 
 def projection(config):
+    from .stepwise import independent
+    if config and independent(config.intent.get('stepwise')):
+        return dict(version='DN_PRIVATE_INDEPENDENT_V1',state='UNAVAILABLE',
+                    reason='account_fees_not_requested',pricing_rule=OWN_VENUE_OFFSET,maker_offset_bps=MAKER_OFFSET_BPS)
     if not config or config.auto_cost is None:return None
     if not config.auto_cost:return dict(version=VERSION,state='UNRESOLVED',reason='fees_unavailable')
     return dict(version=VERSION,state='VERIFIED',policy=dict(config.auto_cost['policy']),

@@ -11,7 +11,8 @@ from funding_collector.live_web_service import LiveService
 from funding_collector.signer_session import SignerSession
 from funding_collector.keystore import _binding
 from funding_collector.web_auth import initialize_owner
-from tests_fc.all_venues_probe import public,factory,ENT,ASTER,EXT,HL,KEYS
+from tests_fc.all_venues_probe import ENT,ASTER,EXT,HL,KEYS
+from tests_fc.stepwise_sdk_probe import public,factory
 from tests_fc.test_extended_integration import bundle,identity
 
 PASSWORD='synthetic-password-long-enough'
@@ -96,23 +97,26 @@ def main():
       from tests_fc.simple_launch_browser_helpers import launch_strategy
       assert page.locator('#strategy-detail,#arming,#check,#start').count()==0
       assert all(v['configured'] and v['automatic_ready'] for v in server.service.status()['vaults'])
-      response=launch_strategy(page,expected_status=409)
-      assert data['version']==2 and set(data['intent']['stepwise'])=={'mode','total_target','per_order_step','max_steps'}
-      assert response.json()=={'error':'operation_refused'}
+      launch_strategy(page)
+      assert data['version']==2 and set(data['intent']['stepwise'])=={'mode','total_target','per_order_step'}
+      assert data['intent']['stepwise']['mode']=='DN_PRIVATE_INDEPENDENT_V1'
+      deadline=time.monotonic()+35
+      while server.service.status()['running'] and time.monotonic()<deadline:time.sleep(.05)
       status=server.service.status()
-      assert not status['checked'] and not status['state'] and not status['running'] and not status['trading_enabled']
-      # The normal new modal must fail closed on unsupported auto fees, without orders.
-      page.keyboard.press('Escape')
-      status=server.service.status()
-      assert not status['checked'] and not status['state'] and not status['running'] and not status['trading_enabled']
-      assert not (root/'worker').exists()
-      assert not list(root.glob('signer-*/fake-exchange.json'))
+      assert status['state']['status']=='COMPLETED_CONFIRMED',status['state']
+      assert status['entry_cost_policy']['state']=='UNAVAILABLE'
       assert not (root/'entry-cost-policy.json').exists()
+      # Separate compatibility lane: archive the completed operation, then load
+      # an explicitly labeled persisted legacy fixture with a DISTINCT intent.
+      import hashlib
+      server.service.delete_strategy(data['intent']['id'],True,authority_id='a'*64,epoch=server.service._epoch)
 
       # INTERNAL TEST FIXTURE ONLY: replay an already-persisted v1 strategy.
       # The NEW form above does not offer manual prices, fees or a legacy mode.
       legacy=json.loads(json.dumps(data));legacy['version']=1
       legacy['intent']={k:data['intent'][k] for k in ('id','quantity','side')}
+      legacy['intent']['id']+='-legacy-fixture'
+      for leg in legacy['legs']:leg.update(max_notional='5000',max_slippage_bps='100')
       for n,name in enumerate(('primary','hedge')):
        legacy['intent'][name+'_price']=quote['legs'][n]['price']
        legacy['intent'][name+'_reference']=quote['legs'][n]['reference']
@@ -135,7 +139,7 @@ def main():
       import sqlite3
       db=sqlite3.connect(root/'worker'/'orders.sqlite3')
       try:
-       durable=json.loads(db.execute('SELECT data FROM tasks WHERE id=?',(data['intent']['id'],)).fetchone()[0])
+       durable=json.loads(db.execute('SELECT data FROM tasks WHERE id=?',(legacy['intent']['id'],)).fetchone()[0])
       finally:db.close()
       assert len(durable['orders'])==2 and durable['status']=='COMPLETED_CONFIRMED'
       assert state['fees_by_currency']==({'USDC':'0.01','USDT':'0.01'} if pair[1]==ASTER else {'USDC':'0.01','USD':'0.009'})
@@ -147,7 +151,7 @@ def main():
       assert not server.service.status()['trading_enabled'] and not errors
      finally:
       browser.close()
-    results.append(dict(pair=pair,symbols=symbols,status='COMPLETED_CONFIRMED',legacy_fixture=True,new_auto_fee_path='refused_unsupported',actual_sdk_signatures=True,encrypted_custody=True,spawned_signers=True,no_exchange_network=True))
+    results.append(dict(pair=pair,symbols=symbols,status='COMPLETED_CONFIRMED',legacy_fixture=True,new_independent_path='COMPLETED_CONFIRMED',actual_sdk_signatures=True,encrypted_custody=True,spawned_signers=True,no_exchange_network=True))
    finally:server.shutdown();server.server_close();thread.join(3)
  record=dict(mode='REAL_LOCAL_AUTH_KEYSTORE_SPAWNED_REAL_SDK_ADAPTERS_WORKER_SYNTHETIC_HTTP',results=results,elapsed_seconds=round(time.monotonic()-started,2))
  (out/'results.json').write_text(json.dumps(record,indent=2));print(json.dumps(record))

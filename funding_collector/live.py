@@ -12,7 +12,7 @@ import os
 import re
 import sqlite3
 import time
-from .domain import Reject, number
+from .domain import Reject, number, exact_sum
 
 DEPLOYMENTS = {'hyperliquid-mainnet-native': ('https://api.hyperliquid.xyz', None),
                'entropy-mainnet-io': ('https://api.hyperliquid.xyz', None),
@@ -92,7 +92,8 @@ class Authority:
     max_notional: Decimal
     max_slippage_bps: Decimal
     allow_close: bool = False
-    _until: float = field(default=0,init=False,repr=False)
+    independent: bool = False
+    _until: float | None = field(default=0,init=False,repr=False)
 
     def __post_init__(self):
         pattern=r'io:[A-Z0-9_.-]{1,30}' if self.identity.deployment=='entropy-mainnet-io' else r'[A-Za-z0-9][A-Za-z0-9_.-]{0,39}'
@@ -112,22 +113,28 @@ class Authority:
     def lock(self):
         self._until=0
 
+    def arm_operation(self, confirmation):
+        """Explicit unbounded backend capability; not a browser-session lease."""
+        if confirmation != 'ARM EXACT SCOPED ORDERS' or not self.independent:
+            raise Reject('explicit independent operation authority required')
+        self._until=None
+
     def require_read(self, identity):
         if identity != self.identity:
             raise Reject('account/deployment/agent mismatch')
 
     def check(self, identity, symbol, asset_id, order):
         self.require_read(identity)
-        if time.monotonic() >= self._until:
+        if self._until is not None and time.monotonic() >= self._until:
             raise Reject('EXECUTION_DISABLED: explicit local runtime arm required')
         if (symbol,asset_id)!=(self.symbol,self.asset_id) or not isinstance(order,Order):
             raise Reject('market or typed intent mismatch')
         if order.reduce_only and (self.allow_close is not True or self.identity.deployment not in
                 ('hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet')):
             raise Reject('reduce-only close outside explicit supported scope')
-        if order.quantity > self.max_quantity or order.quantity*order.price > self.max_notional:
+        if not self.independent and (order.quantity > self.max_quantity or order.quantity*order.price > self.max_notional):
             raise Reject('quantity/notional scope exceeded')
-        if abs(order.price/order.reference_price-1)*10000 > self.max_slippage_bps:
+        if not self.independent and abs(order.price/order.reference_price-1)*10000 > self.max_slippage_bps:
             raise Reject('explicit reference/protection slippage exceeded')
 
 
@@ -139,6 +146,8 @@ class OrderLedger:
     must not reuse its signer in other apps. sqlite FULL commits precede sending.
     """
     def __init__(self, root, identity):
+        self.identity=identity
+        self.nonce_history=None
         root=Path(root); root.mkdir(mode=0o700,parents=True,exist_ok=True)
         if root.is_symlink() or root.stat().st_mode & 0o077:
             raise Reject('private journal directory must be 0700')
@@ -163,17 +172,31 @@ class OrderLedger:
             saved=self.db.execute('SELECT value FROM budget WHERE id=1').fetchone()
             if saved:self.budget=json.loads(saved[0])
 
+    def bind_nonce_history(self, root):
+        from .operation_history import NonceHistory
+        if self.nonce_history is not None:raise Reject('nonce history already bound')
+        self.nonce_history=NonceHistory(root,self.identity)
+
+    def client_index(self, ident):
+        if self.nonce_history is None:raise Reject('shared nonce history required')
+        return self.nonce_history.client_index(ident)
+
     def bind_budget(self, budget, *, guard=None):
         """Immutable workload grant. Every reserved outcome consumes budget forever.
 
         Bind inside the signer process before exposing RPC; rearming cannot reset it.
         Existing unbudgeted signer journals cannot be silently adopted.
         """
-        if (not isinstance(budget,dict) or set(budget)!={'grant_id','total_quantity','total_notional','max_orders'}
+        from .stepwise import INDEPENDENT
+        independent_grant = isinstance(budget,dict) and budget.get('mode')==INDEPENDENT
+        fields={'grant_id','total_quantity','max_orders','mode'} if independent_grant else {'grant_id','total_quantity','total_notional','max_orders'}
+        if (not isinstance(budget,dict) or set(budget)!=fields
                 or not isinstance(budget['grant_id'],str) or not 1<=len(budget['grant_id'])<=128
-                or type(budget['max_orders']) is not int or not 1<=budget['max_orders']<=100):
+                or type(budget['max_orders']) is not int or budget['max_orders']<1
+                or (not independent_grant and budget['max_orders']>100)):
             raise Reject('exact bounded aggregate budget required')
-        number(budget['total_quantity'],True);number(budget['total_notional'],True)
+        number(budget['total_quantity'],True)
+        if not independent_grant:number(budget['total_notional'],True)
         # SessionSpec grants use a canonical SHA-256 digest; old synthetic/helper
         # grants remain compatible, but versioned authority always needs a guard.
         if re.fullmatch(r'[0-9a-f]{64}', budget['grant_id']) and not callable(guard):
@@ -195,10 +218,10 @@ class OrderLedger:
             if getattr(self,'guard',None):self.guard(order)
             if budget:
                 rows=[json.loads(r[0]) for r in self.db.execute('SELECT request FROM orders')]
-                quantity=sum((number(r['quantity'],True) for r in rows),Decimal(0))+order.quantity
+                quantity=exact_sum([number(r['quantity'],True) for r in rows]+[order.quantity])
                 notional=sum((number(r['quantity'],True)*number(r['price'],True) for r in rows),Decimal(0))+order.quantity*order.price
                 if (len(rows)+1>budget['max_orders'] or quantity>number(budget['total_quantity'],True)
-                        or notional>number(budget['total_notional'],True)):
+                        or ('total_notional' in budget and notional>number(budget['total_notional'],True))):
                     raise Reject('durable aggregate quantity/notional/order budget exceeded')
             if self.db.execute('SELECT 1 FROM orders WHERE id=?',(order.client_id,)).fetchone():
                 raise Reject('client id already reserved; reconcile, never blind resubmit')
@@ -210,6 +233,8 @@ class OrderLedger:
             nonce=max(nonce,last+1) if monotonic else nonce
             if type(nonce) is not int or nonce < 0:
                 raise Reject('invalid explicit nonce')
+            if self.nonce_history is not None:
+                nonce=self.nonce_history.reserve(order.client_id,nonce,monotonic=monotonic)
             request=json.dumps({k:str(v) for k,v in order.__dict__.items()},sort_keys=True)
             self.db.execute('INSERT INTO orders VALUES (?,?,?,?)',(order.client_id,request,nonce,'PENDING'))
             self.db.execute('UPDATE scope SET nonce=? WHERE id=1',(nonce,));self.db.commit()
@@ -221,6 +246,8 @@ class OrderLedger:
         self.db.execute('UPDATE orders SET status=? WHERE id=?',(status,client_id));self.db.commit()
 
     def close(self):
+        if getattr(self,'nonce_history',None) is not None:
+            self.nonce_history.close();self.nonce_history=None
         if hasattr(self,'db'):self.db.close()
         if getattr(self,'lock_fd',None) is not None:
             os.close(self.lock_fd);self.lock_fd=None

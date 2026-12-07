@@ -30,13 +30,13 @@ def test_crash_recovery_finishes_group_before_loading_any_config(tmp_path,point)
     service.close();service=LiveService(root)
     try:
         assert service.status()['strategies']==[] and not service.status()['configured']
-        assert service.status()['deletion_warning']=='archive_reconciliation_required'
+        assert service.status()['deletion_warning'] is None
         directory=list((root/'archives').iterdir())[0]
         assert (directory/'complete.json').exists()
         for path,data in snapshots.items():assert (directory/path).read_bytes()==data
         assert all(not (root/name).exists() for name in ('config.json','worker','signer-0','signer-1','entry-cost-policy.json'))
         fresh=config();fresh['intent']['id']='new-after-crash';service.configure(fresh)
-        with pytest.raises(Reject,match='archive_reconciliation_required'):service.start([PASSWORD]*2,'ARM EXACT SCOPED ORDERS')
+        assert service.status()['configured'] and service.status()['deletion_warning'] is None
         service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
         assert service.status()['strategies'][0]['id']=='new-after-crash'
     finally:service.close()
@@ -84,7 +84,8 @@ def test_missing_reservation_or_fill_proof_is_not_an_empty_reset(tmp_path,missin
             row=json.loads(db.execute('SELECT data FROM tasks').fetchone()[0]);row['phase']='PRIMARY_PENDING'
             db.execute('UPDATE tasks SET data=?',(json.dumps(row),));db.commit();db.close()
         result=service.delete_strategy(config()['intent']['id'],True,authority_id=OWNER,epoch=service._epoch)
-        assert result['deletion_warning']=='archive_reconciliation_required'
+        assert result['deletion_warning'] is None
         fresh=config();fresh['intent']['id']='not-a-proof-reset';service.configure(fresh)
-        with pytest.raises(Reject,match='archive_reconciliation_required'):service.check([PASSWORD]*2)
+        assert service.status()['deletion_warning'] is None
+        assert list((service.root/'archives').glob('*/worker/orders.sqlite3'))
     finally:service.close()

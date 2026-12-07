@@ -20,7 +20,7 @@ def launch_strategy(page, *, expected_status=200):
     page.locator('#strategy-list').get_by_role('button',name='Запустить',exact=True).click()
     modal=page.locator('#launch-modal')
     expect(modal).to_be_visible()
-    checkbox=modal.get_by_role('checkbox',name='Открытых позиций нет',exact=True)
+    checkbox=modal.get_by_role('checkbox',name='Беру ответственность за существующие позиции и ордера',exact=True)
     expect(checkbox).not_to_be_checked()
     assert checkbox.evaluate('e=>e.required')
     submit=modal.get_by_role('button',name='Запустить',exact=True)

@@ -55,6 +55,8 @@ class LiveService:
         self._state = None
         self._sessions = []
         self._epoch = 0
+        self._execution_epoch = 0
+        self._request_authority = threading.local()
         self._thread = None
         self._timer = None
         self._runtime_lease = None
@@ -156,6 +158,27 @@ class LiveService:
     def _ensure_open(self):
         if self._closed:
             raise Reject('service_closed')
+
+    @property
+    def _authorization(self):
+        # A concurrent HTTP request cannot replace captured KDF authority.
+        return self._request_authority.callback
+
+    @_authorization.setter
+    def _authorization(self, callback):
+        self._request_authority.callback = callback
+
+    def revoke_browser(self):
+        """Revoke browser custody/request authority, not committed backend work."""
+        with self._meta:
+            self._epoch += 1
+            self._clear_runtime()
+            self._checked = False
+
+    def _backend_fence(self, epoch):
+        with self._meta:
+            if self._closed or epoch != self._execution_epoch:
+                raise Reject('authority_revoked')
 
     def configure(self, config, *, epoch=None):
         import json
@@ -320,13 +343,14 @@ class LiveService:
         except Exception:raise Reject('setup_refused') from None
         finally:self._operation.release()
 
-    def _open(self,passphrases,epoch,readonly,*,runtime=None):
+    def _open(self,passphrases,epoch,readonly,*,runtime=None,backend=False):
         from .supervised import validate_public,open_sessions
         from .web_auth import bounded_secret
         if not isinstance(passphrases,list) or len(passphrases)!=2:raise Reject('two_passphrases_required')
         for p in passphrases:bounded_secret(p,minimum=16)
         validate_public(self._config,reader=self._reader)
-        self._fence(epoch)
+        fence=self._backend_fence if backend else self._fence
+        fence(epoch)
         self._require_runtime(runtime)
         config=self._config
         if readonly and config.auto_cost is not None:
@@ -337,13 +361,16 @@ class LiveService:
             if not readonly:
                 for session in sessions:session.wake_event=self._wake
             with self._meta:
-                self._fence_epoch(epoch);self._sessions=sessions
+                if backend:self._backend_fence(epoch)
+                else:self._fence_epoch(epoch)
+                self._sessions=sessions
             for s,p in zip(sessions,passphrases):
-                self._fence(epoch)
+                fence(epoch)
                 self._require_runtime(runtime)
                 if readonly:s.unlock_readonly(p,lifetime=min(120,self._config.lifetime))
+                elif s.authority.independent:s.unlock_operation(p,confirmation='ARM EXACT SCOPED ORDERS')
                 else:s.unlock(p,confirmation='ARM EXACT SCOPED ORDERS',lifetime=self._config.lifetime)
-                self._fence(epoch)
+                fence(epoch)
                 self._require_runtime(runtime)
         except BaseException:
             self._dispose(sessions)
@@ -457,9 +484,8 @@ class LiveService:
                 lease=self._runtime_lease
                 passwords=[p.decode() for p in lease['passphrases']]
             checked=self.check(passwords,expected_config_digest=digest,expected_epoch=epoch,expected_runtime=(authority_id,lease))
-            for row in checked['accounts']:
-                if any(number(p['quantity'])!=0 for p in row['positions']):raise Reject('positions_not_flat')
-                if row['open_order_count']!=0:raise Reject('open_orders_present')
+            # Confirmation accepts responsibility for any existing exposure.
+            # Account registration/API integrity above remain mandatory.
             self._fence(epoch)
             self.start(passwords,ACK,expected_config_digest=digest,expected_epoch=epoch,
                        expected_runtime=(authority_id,lease))
@@ -493,8 +519,10 @@ class LiveService:
             import multiprocessing
             self._halt=threading.Event();ready=threading.Event()
             self._wake=multiprocessing.get_context('spawn').Event()
-            timer=threading.Timer(self._config.lifetime,lambda:self.stop(_timer=timer))
-            timer.daemon=True
+            from .stepwise import independent
+            if not independent(self._config.intent.get('stepwise')):
+                timer=threading.Timer(self._config.lifetime,lambda:self.stop(_timer=timer))
+                timer.daemon=True
             with self._meta:
                 self._fence_epoch(epoch)
                 self._timer=timer
@@ -502,16 +530,17 @@ class LiveService:
             # Linux PDEATHSIG follows the spawning thread, not just its process.
             # Spawn signers in the durable worker, never the short-lived HTTP handler.
             handoff=[passphrases]
-            self._thread=threading.Thread(target=self._run,args=(handoff,epoch,ready,timer,expected_runtime),daemon=True,name='live-worker')
-            self._thread.start()
+            with self._custody_commit(epoch):
+                self._thread=threading.Thread(target=self._run,args=(handoff,self._execution_epoch,ready,timer),daemon=True,name='live-worker')
+                self._thread.start()
             with self._meta:
-                if self._timer is timer:timer.start()
+                if timer is not None and self._timer is timer:timer.start()
             if not ready.wait(45):self.stop();raise Reject('start_timeout')
             if self._error:raise Reject('start_refused')
             return self.status()
         except Exception as error:
             handoff.clear()
-            if timer is not None:self.stop(_timer=timer)
+            if self._running:self.stop()
             self._dispose(self._sessions)
             if expected_runtime is not None and isinstance(error,Reject) and error.args in (
                 ('runtime_locked',), ('strategy_mismatch',), ('authority_revoked',)):
@@ -529,9 +558,9 @@ class LiveService:
             if self._config.auto_cost is not None:
                 from .entry_cost_policy import read_fees, require_fee_bound
                 for s,spec in zip(sessions,self._config.specs):require_fee_bound(spec,await read_fees(s,spec))
-            self._fence(epoch)
+            self._backend_fence(epoch)
             with self._meta:
-                self._fence_epoch(epoch);self._enabled=True
+                self._backend_fence(epoch);self._enabled=True
             worker_type=Worker
             worker_options={}
             if self._config.specs[0].stepwise:
@@ -546,13 +575,14 @@ class LiveService:
             with worker_type(self._root/'worker',*sessions,**worker_options) as worker:
                 if self._config.farming: worker.add_farming(self._config.intent,self._config.farming)
                 else: worker.add(self._config.intent)
-                worker.arm(ACK,lifetime=self._config.lifetime)
+                if self._config.specs[0].authority().independent:worker.arm_operation(ACK)
+                else:worker.arm(ACK,lifetime=self._config.lifetime)
                 emit_lifecycle('worker_started')
                 try:
                     while not self._halt.is_set():
                         # Clear before reading authoritative state, never after it.
                         self._wake.clear()
-                        self._fence(epoch)
+                        self._backend_fence(epoch)
                         if not all(s.alive for s in sessions):raise Reject('signer_expired')
                         if self._config.farming:
                             state=await worker.tick_farming(self._config.intent['id'])
@@ -568,15 +598,15 @@ class LiveService:
                         await asyncio.to_thread(self._wake.wait,self._config.poll_seconds)
                 finally:worker.armed=False
         try:
-            sessions=self._open(handoff.pop(),epoch,False,**({'runtime':runtime} if runtime is not None else {}))
-            self._fence(epoch)
+            sessions=self._open(handoff.pop(),epoch,False,backend=True)
+            self._backend_fence(epoch)
             asyncio.run(run())
         except Exception:
             emit_lifecycle('worker_failed')
             with self._meta:self._error='execution_refused'
         finally:
             self._dispose(sessions)
-            timer.cancel()
+            if timer is not None:timer.cancel()
             with self._meta:
                 if self._timer is timer:
                     self._timer=None
@@ -696,6 +726,7 @@ class LiveService:
             if _timer is not None and self._timer is not _timer:return self.status()
             emit_lifecycle('execution_revoked')
             self._epoch += 1
+            self._execution_epoch += 1
             self._clear_runtime()
             self._enabled = False
             self._checked = False
