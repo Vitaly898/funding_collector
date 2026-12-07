@@ -56,3 +56,52 @@ worker_runtime/operation_refused помогает и для legacy worker без
 невалидные ответы — rpc_unavailable, без доверия дополнительным полям.
 У старого инцидента исходное исключение потеряно, его причину это изменение
 ретроспективно не восстанавливает и базовый торговый баг не исправляет.
+
+## Наблюдение после ACK
+
+Для `order_status` и `fills` дочерний signer теперь передаёт тот же точный
+failure-envelope `{ok: false, failure: {stage, code}}`. Родитель принимает только
+разрешённые токены и точную форму; дополнительные/неизвестные поля либо
+некорректный нормализованный read-result закрывают сессию с
+`rpc_transport/rpc_unavailable`. Успешный submit по-прежнему проверяется прежним
+ACK-контрактом: ACK_ONLY не становится fill. Read-only allowlist не расширен.
+
+Этапы наблюдения:
+
+- `order_status_request`, `fills_request` — соответствующий вызов адаптера;
+- `order_status_validation`, `fills_validation` — проверка/нормализация данных;
+- `status_proof_validation`, `fill_proof_validation` — child-owned доказательства
+  и их инвалидирование;
+- `lighter_active_orders`, `lighter_inactive_orders`, `lighter_trade_history` —
+  конкретная существующая REST-read граница Lighter, включая SDK parsing;
+- `order_observation` — оставшаяся граница наблюдения;
+- `worker_runtime` — безопасный fallback для остальных пойманных ошибок worker.
+
+Вложенный точный этап сохраняется при прохождении RPC и Worker. У задачи и её
+текущего child сохраняется `failure`; `PRIMARY_PENDING`/`HEDGE_PENDING` сохраняют
+контекст ноги, а не утверждают её фактический биржевой результат. Сначала
+сохраняется durable ATTENTION, затем best-effort вычисляются метаданные и лог.
+Ни сбой logger, ни недоступные correlation/deployment-метаданные не отменяют save.
+
+`signer_observation_refused` и `worker_terminal` используют прежнюю ограниченную
+JSON-форму. `method` — order_status/fills для известного read, submit для известной
+submit-границы, иначе null. Точный внутренний Reject может дать
+`observation_identity_refused`, `observation_history_refused` или
+`observation_proof_refused`; неизвестные SDK/transport/parser exceptions дают
+только фиксированный stage и `unclassified`. Текст, repr, имя произвольного класса,
+SDK body и удалённые error messages не публикуются; HTTP-status не добавляется.
+Никаких дополнительных exchange calls, повторов, отмен, досыла либо flatten.
+
+Инцидент `dn-4e1ba286-8832-475e-af2f-9b811e2351dc`: по сообщению оператора NATGAS
+на Core куплен в количестве 10, на RH заявок не было; затем оператор вручную
+закрыл Core-позицию и сообщил об отсутствии открытых заявок. Пустой локальный
+fill-journal не доказывает отсутствия исполнения. Исходная ошибка чтения/сверки
+неизвестна: новые diagnostics не восстанавливают её задним числом, не исправляют
+подтверждённую причину торгового инцидента и не меняют старый ATTENTION-журнал.
+
+Offline acceptance включает настоящий spawned SignerSession после ACK через
+StepwiseWorker, durable SQLite state, существующую LiveService-проекцию и JSON
+stderr; отдельно — установленные Lighter OrderApi active/inactive/trades с
+подменённым HTTP transport/deserializer и NATGAS synthetic metadata. Это не
+приёмка биржи и не browser acceptance. Последняя проверяется отдельно родителем
+через обычный HTTP/UI, без обхода технического JSON интерфейса.

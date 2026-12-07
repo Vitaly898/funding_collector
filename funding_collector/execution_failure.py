@@ -9,10 +9,14 @@ from .domain import Reject
 
 STAGES = frozenset(('preflight_authority','market_validation','client_mapping',
     'stream_tracking','nonce_request','after_nonce_authority','reservation',
-    'amount_encoding','initial_snapshot','account_fees','adapter_submit','rpc_transport'))
+    'amount_encoding','initial_snapshot','account_fees','adapter_submit','rpc_transport',
+    'order_observation','order_status_request','order_status_validation','fills_request',
+    'fills_validation','status_proof_validation','fill_proof_validation','worker_runtime',
+    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history'))
 CODES = frozenset(('unclassified','pricegate_refused','metadata_changed','budget_refused',
     'pairedproof_refused','duplicate_reserved','nonce_refused','unresolved_reservation',
-    'book_stale','authority_expired','api_refused','rpc_unavailable'))
+    'book_stale','authority_expired','api_refused','rpc_unavailable',
+    'observation_proof_refused','observation_identity_refused','observation_history_refused'))
 LITERALS = {
     'stale book or clock moved backwards':'book_stale',
     'EXECUTION_DISABLED: explicit local runtime arm required':'authority_expired',
@@ -34,6 +38,29 @@ LITERALS = {
     'client id already reserved; reconcile, never blind resubmit':'duplicate_reserved',
     'nonce reused/regressed; reconcile before signing':'nonce_refused',
     'invalid explicit nonce':'nonce_refused',
+    'status outside reserved child scope':'observation_proof_refused',
+    'changed authoritative order identity/history':'observation_proof_refused',
+    'fills require one authenticated reserved order status':'observation_proof_refused',
+    'invalidated fill history':'observation_proof_refused',
+    'duplicate/missing trade ID':'observation_proof_refused',
+    'trade history lost/changed':'observation_proof_refused',
+    'trade time changed':'observation_proof_refused',
+    'trade reused across children':'observation_proof_refused',
+    'trade overfill':'observation_proof_refused',
+    'status/trade conservation mismatch':'observation_proof_refused',
+    'order status lacks authoritative order id':'observation_identity_refused',
+    'ambiguous Core client order index':'observation_identity_refused',
+    'Core order account/market mismatch':'observation_identity_refused',
+    'Core fill market/account/order mismatch':'observation_identity_refused',
+    'invalid fee/fill identity':'observation_identity_refused',
+    'Core fee data missing':'observation_history_refused',
+    'duplicate Core trade ids':'observation_history_refused',
+    'fill history lost/changed; reconcile manually':'observation_history_refused',
+    'fill execution time changed; reconcile manually':'observation_history_refused',
+    'confirmed order overfill; no automatic flatten':'observation_history_refused',
+    'unsupported fee':'observation_history_refused',
+    'repeating history cursor; reconciliation incomplete':'observation_history_refused',
+    'history page bound exceeded; no complete fill claim':'observation_history_refused',
     'unresolved signer outcome blocks new IDs; reconcile first':'unresolved_reservation',
 }
 
@@ -81,7 +108,11 @@ class ExecutionRefusal(Reject):
 
 
 def exception_failure(error):
-    return validate_failure(error.diagnostic) if type(error) is ExecutionRefusal else None
+    try:
+        return validate_failure(error.diagnostic) if type(error) is ExecutionRefusal else None
+    except Exception:
+        # Diagnostic metadata must not obscure the stage or block terminal save.
+        return None
 
 
 @contextmanager

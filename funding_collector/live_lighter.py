@@ -118,37 +118,48 @@ class LighterPrivate:
         raise Reject('history page bound exceeded; no complete fill claim')
 
     async def order_status(self, client_id):
-        n=self._mapped(client_id)
-        if self._order_stream is not None:self._order_stream.track(n)
-        active=self._ok(await self._call(self.signer.order_api.account_active_orders(
-            authorization=self._auth(),account_index=int(self.identity.account),market_id=self.market.market_id)))
-        rows=list(active.orders)+await self._pages(self.signer.order_api.account_inactive_orders,'orders',market_id=self.market.market_id)
-        found={o.order_index:o for o in rows if o.client_order_index==n}
-        if not found:return dict(status='UNKNOWN',filled_base=None)
-        if len(found)!=1:raise Reject('ambiguous Core client order index')
-        o=next(iter(found.values()))
-        if o.owner_account_index!=int(self.identity.account) or o.market_index!=self.market.market_id:
-            raise Reject('Core order account/market mismatch')
-        return dict(status=o.status,order_id=o.order_index,filled_base=str(number(o.filled_base_amount)))
+        from .execution_failure import refusal_stage
+        with refusal_stage('order_status_request'):
+            n=self._mapped(client_id)
+            if self._order_stream is not None:self._order_stream.track(n)
+        with refusal_stage('lighter_active_orders'):
+            active=self._ok(await self._call(self.signer.order_api.account_active_orders(
+                authorization=self._auth(),account_index=int(self.identity.account),market_id=self.market.market_id)))
+        with refusal_stage('order_status_validation'):
+            active_rows=list(active.orders)
+        with refusal_stage('lighter_inactive_orders'):
+            inactive=await self._pages(self.signer.order_api.account_inactive_orders,'orders',market_id=self.market.market_id)
+        with refusal_stage('order_status_validation'):
+            rows=active_rows+inactive
+            found={o.order_index:o for o in rows if o.client_order_index==n}
+            if not found:return dict(status='UNKNOWN',filled_base=None)
+            if len(found)!=1:raise Reject('ambiguous Core client order index')
+            o=next(iter(found.values()))
+            if o.owner_account_index!=int(self.identity.account) or o.market_index!=self.market.market_id:
+                raise Reject('Core order account/market mismatch')
+            return dict(status=o.status,order_id=o.order_index,filled_base=str(number(o.filled_base_amount)))
 
     async def fills(self, order_id):
-        rows=await self._pages(self.signer.order_api.trades,'trades',sort_by='timestamp',sort_dir='asc',
-                              market_id=self.market.market_id,order_index=order_id,aggregate=False)
-        out=[];account=int(self.identity.account)
-        for t in rows:
-            ask=t.ask_account_id==account and t.ask_id==order_id
-            bid=t.bid_account_id==account and t.bid_id==order_id
-            if t.market_id!=self.market.market_id or ask==bid:raise Reject('Core fill market/account/order mismatch')
-            maker=t.is_maker_ask==ask
-            rate=t.maker_fee if maker else t.taker_fee
-            integrator=t.integrator_maker_fee if maker else t.integrator_taker_fee
-            if rate is None or integrator is None:raise Reject('Core fee data missing')
-            # Fee ticks, NOT fee amounts: 1e6 = 100%; includes explicit integrator component.
-            fee=number(t.usd_amount)*(number(rate)+number(integrator))/Decimal(1000000)
-            out.append(dict(id=str(t.trade_id),quantity=str(number(t.size,True)),price=str(number(t.price,True)),
-                            fee=str(fee),fee_currency='USDC'))
-        if len({r['id'] for r in out})!=len(out):raise Reject('duplicate Core trade ids')
-        return out
+        from .execution_failure import refusal_stage
+        with refusal_stage('lighter_trade_history'):
+            rows=await self._pages(self.signer.order_api.trades,'trades',sort_by='timestamp',sort_dir='asc',
+                                  market_id=self.market.market_id,order_index=order_id,aggregate=False)
+        with refusal_stage('fills_validation'):
+            out=[];account=int(self.identity.account)
+            for t in rows:
+                ask=t.ask_account_id==account and t.ask_id==order_id
+                bid=t.bid_account_id==account and t.bid_id==order_id
+                if t.market_id!=self.market.market_id or ask==bid:raise Reject('Core fill market/account/order mismatch')
+                maker=t.is_maker_ask==ask
+                rate=t.maker_fee if maker else t.taker_fee
+                integrator=t.integrator_maker_fee if maker else t.integrator_taker_fee
+                if rate is None or integrator is None:raise Reject('Core fee data missing')
+                # Fee ticks, NOT fee amounts: 1e6 = 100%; includes explicit integrator component.
+                fee=number(t.usd_amount)*(number(rate)+number(integrator))/Decimal(1000000)
+                out.append(dict(id=str(t.trade_id),quantity=str(number(t.size,True)),price=str(number(t.price,True)),
+                                fee=str(fee),fee_currency='USDC'))
+            if len({r['id'] for r in out})!=len(out):raise Reject('duplicate Core trade ids')
+            return out
 
     async def submit(self, order):
         from .execution_failure import refusal_stage
