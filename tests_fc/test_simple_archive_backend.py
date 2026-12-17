@@ -66,6 +66,65 @@ def test_delete_refuses_running_and_live_database_writer(tmp_path):
     finally:service._running=False;service.close()
 
 
+def test_trade_history_projects_active_and_archived_round_trip_without_assuming_funding(tmp_path,monkeypatch):
+    root=tmp_path/'private'
+    service=LiveService(root)
+    cfg=config()
+    service.configure(cfg)
+    ident=cfg['intent']['id']
+    side=cfg['intent']['side']
+
+    def snapshot(side, tick, prices):
+        return dict(
+            status='COMPLETED_CONFIRMED',intent=dict(id=ident,side=side),
+            fills={label:[dict(quantity='1',price=price,executed_at=str(tick+n),fee='0.1',fee_currency='USDC')]
+                   for n,(label,price) in enumerate(zip(('primary','hedge'),prices))},
+            journal=[],
+        )
+
+    entry=snapshot(side,100,('100','105'))
+    exit_=snapshot('sell' if side=='buy' else 'buy',200,('103','104'))
+    try:
+        service._state=entry
+        assert service.trade_history()==dict(strategies=[],skipped=0)
+        service._state=dict(entry,exit=exit_)
+        active=service.trade_history()['strategies'][0]
+        assert active['opened_at']==100 and active['closed_at']==201
+        assert active['trade_pnl']==('4' if side=='buy' else '-4')
+        assert active['fees']=={'USDC':'0.4'}
+        assert 'fills' not in active
+        for folder,state in (('worker',entry),('exit-worker',exit_)):
+            (root/folder).mkdir()
+            with sqlite3.connect(root/folder/'orders.sqlite3') as db:
+                db.execute('CREATE TABLE tasks (id TEXT PRIMARY KEY,data TEXT)')
+                db.execute('INSERT INTO tasks VALUES (?,?)',(ident,json.dumps(state)))
+        service.delete_strategy(ident,True,authority_id=OWNER,epoch=service._epoch)
+        assert service.trade_history()['strategies']==[active]
+        monkeypatch.setattr('funding_collector.settled_funding.confirmed_funding_amount',lambda *_:None)
+        detail=service.trade_history(ident)
+        assert detail['funding_usdc'] is None and detail['net_usd'] is None
+        assert [f['stage'] for f in detail['fills']]==['entry','entry','exit','exit']
+        monkeypatch.setattr('funding_collector.settled_funding.confirmed_funding_amount',lambda *_:'0.3')
+        assert service.trade_history(ident)['net_usd']==('3.9' if side=='buy' else '-4.1')
+        with pytest.raises(Reject,match='closed strategy not found'):
+            service.trade_history('missing')
+        archive,=list((root/'archives').iterdir())
+        original=(archive/'exit-worker'/'orders.sqlite3').read_bytes()
+        with pytest.raises(Reject,match='explicit history deletion'):
+            service.delete_trade_history(ident,False)
+        assert service.delete_trade_history(ident,True)==dict(id=ident,deleted=True)
+        assert service.delete_trade_history(ident,True)==dict(id=ident,deleted=True)
+        assert service.trade_history()['strategies']==[]
+        assert (archive/'exit-worker'/'orders.sqlite3').read_bytes()==original
+        with pytest.raises(Reject,match='closed strategy not found'):
+            service.trade_history(ident)
+        service.close()
+        service=LiveService(root)
+        assert service.trade_history()['strategies']==[]
+    finally:
+        service.close()
+
+
 class OrderLedgerContext:
     def __init__(self,*args):self.ledger=OrderLedger(*args)
     def __enter__(self):return self.ledger

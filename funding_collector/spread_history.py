@@ -1,0 +1,191 @@
+"""Public trade candles and aligned 15-minute closing spreads."""
+from collections import OrderedDict
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
+import json
+import math
+import re
+import threading
+import time
+from urllib.parse import quote, urlencode
+from urllib.request import Request, build_opener
+
+from .aster import BASE_URL as ASTER_URL
+from .domain import Reject
+from .entropy import INFO_URL
+from .extended import BASE_URL as EXTENDED_URL
+from .live_markets import ASTER, ENT, EXT, HL, LIGHTER, SUPPORTED, MarketDirectory
+from .public import DEPLOYMENTS, NoRedirect
+
+INTERVAL_SECONDS = 900
+LOOKBACK_SECONDS = 28 * 86400
+MAX_POINTS = 10_000
+MAX_BYTES = 1_000_000
+
+
+def validate_scope(primary, hedge, primary_symbol, hedge_symbol, side):
+    if (primary not in SUPPORTED or hedge not in SUPPORTED or primary == hedge
+            or side not in ('buy', 'sell')
+            or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}', symbol)
+                       for symbol in (primary_symbol, hedge_symbol))):
+        raise ValueError('invalid spread history scope')
+    for venue, symbol in ((primary, primary_symbol), (hedge, hedge_symbol)):
+        if (venue == HL and ':' in symbol) or (venue == ENT and not symbol.startswith('io:')):
+            raise ValueError('invalid spread history namespace')
+
+
+def read_spread_history(root, primary, hedge, primary_symbol, hedge_symbol, side):
+    validate_scope(primary, hedge, primary_symbol, hedge_symbol, side)
+    directory = (root / 'spread-history').resolve()
+    path = (directory / primary / primary_symbol / hedge / hedge_symbol / (side + '.json')).resolve()
+    if not path.is_relative_to(directory):
+        raise ValueError('invalid spread history path')
+    try:
+        with path.open('rb') as source:
+            data = source.read(MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {'points': []}
+    if len(data) > MAX_BYTES:
+        raise ValueError('spread history is too large')
+    payload = json.loads(data)
+    if not isinstance(payload, dict) or set(payload) != {'points'}:
+        raise ValueError('invalid spread history')
+    points = payload['points']
+    if not isinstance(points, list) or len(points) > MAX_POINTS:
+        raise ValueError('invalid spread history points')
+    previous = 0
+    for point in points:
+        if not isinstance(point, list) or len(point) != 2:
+            raise ValueError('invalid spread history point')
+        timestamp, spread_pct = point
+        if (type(timestamp) is not int or not previous < timestamp <= 253402300799
+                or timestamp % INTERVAL_SECONDS
+                or type(spread_pct) not in (int, float)
+                or not -100 < spread_pct <= 1_000_000 or not math.isfinite(spread_pct)):
+            raise ValueError('invalid spread history value')
+        previous = timestamp
+    return payload
+
+
+def _request(url, *, params=None, payload=None):
+    if params:
+        url += '?' + urlencode(params)
+    body = None if payload is None else json.dumps(payload).encode()
+    headers = {'User-Agent': 'funding-collector-read-only/0.1', 'Content-Type': 'application/json'}
+    opener = build_opener(NoRedirect())
+    with opener.open(Request(url, data=body, headers=headers), timeout=10) as response:
+        data = response.read(4_000_001)
+    if len(data) > 4_000_000:
+        raise ValueError('candle response too large')
+    return json.loads(data)
+
+
+def _candles(directory, venue, symbol, start, end):
+    if venue in (HL, ENT):
+        rows = _request(INFO_URL, payload={'type': 'candleSnapshot', 'req': {
+            'coin': symbol, 'interval': '15m', 'startTime': start * 1000, 'endTime': end * 1000 - 1}})
+        if any(row['s'] != symbol or row['i'] != '15m' or row['T'] != row['t'] + 899999
+               for row in rows):
+            raise ValueError('unexpected Hyperliquid candle scope')
+        return [(row['t'], row['c']) for row in rows]
+    if venue in LIGHTER:
+        listings = directory.venue(venue)['markets']
+        market, = (row for row in listings if row['symbol'] == symbol and row['supported'])
+        url = DEPLOYMENTS[LIGHTER[venue]].base_url + '/candles'
+        data = _request(url, params={
+            'market_id': market['asset_id'], 'resolution': '15m', 'start_timestamp': start * 1000,
+            'end_timestamp': end * 1000, 'count_back': (end - start) // INTERVAL_SECONDS})
+        if data['code'] != 200 or data['r'] != '15m':
+            raise ValueError('unexpected Lighter candle scope')
+        return [(row['t'], row['c']) for row in data['c']]
+    if venue == ASTER:
+        candles = []
+        batch = 1500 * INTERVAL_SECONDS
+        for cursor in range(start, end, batch):
+            rows = _request(ASTER_URL + '/fapi/v1/klines', params={
+                'symbol': symbol, 'interval': '15m', 'startTime': cursor * 1000,
+                'endTime': min(end, cursor + batch) * 1000 - 1, 'limit': 1500})
+            candles.extend((row[0], row[4]) for row in rows)
+        return candles
+    if venue == EXT:
+        url = EXTENDED_URL + '/info/candles/' + quote(symbol, safe='') + '/trades'
+        data = _request(url, params={'interval': 'PT15M', 'limit': (end - start) // INTERVAL_SECONDS,
+                                    'endTime': end * 1000 - 1})
+        if data['status'] != 'OK':
+            raise ValueError('Extended candles unavailable')
+        return [(row['T'], row['c']) for row in data['data']]
+    raise ValueError('unsupported candle venue')
+
+
+def _closed_prices(rows, start, end):
+    prices = {}
+    for opened, close in rows:
+        if type(opened) is not int or opened % (1000 * INTERVAL_SECONDS):
+            raise ValueError('invalid candle timestamp')
+        if not start * 1000 <= opened < end * 1000:
+            continue
+        price = float(close)
+        timestamp = opened // 1000 + INTERVAL_SECONDS
+        if not math.isfinite(price) or price <= 0 or timestamp in prices:
+            raise ValueError('invalid or duplicate candle')
+        prices[timestamp] = price
+    return prices
+
+
+class CandleHistory:
+    """Share in-flight public reads and reuse candles until the next closed bar."""
+
+    def __init__(self, root):
+        self.root = root
+        self.directory = MarketDirectory(root / 'market-directory')
+        self.cache = OrderedDict()
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='candles')
+
+    def _load(self, venue, symbol, end):
+        start = end - LOOKBACK_SECONDS
+        return _closed_prices(_candles(self.directory, venue, symbol, start, end), start, end)
+
+    def _submit(self, venue, symbol, end):
+        key = (venue, symbol, end)
+        with self.lock:
+            future = self.cache.get(key)
+            if future is None:
+                if len(self.cache) >= 64:
+                    oldest = next((item for item, job in self.cache.items() if job.done()), None)
+                    if oldest is None:
+                        raise Reject('candle requests busy')
+                    self.cache.pop(oldest)
+                future = self.pool.submit(self._load, venue, symbol, end)
+                self.cache[key] = future
+            self.cache.move_to_end(key)
+            return key, future
+
+    def spread(self, primary, hedge, primary_symbol, hedge_symbol, side):
+        scope = (primary, hedge, primary_symbol, hedge_symbol, side)
+        validate_scope(*scope)
+        # Allow a few seconds for the just-closed bar to reach both public APIs.
+        end = int((time.time() - 30) // INTERVAL_SECONDS) * INTERVAL_SECONDS
+        reads = []
+        try:
+            reads.append(self._submit(primary, primary_symbol, end))
+            reads.append(self._submit(hedge, hedge_symbol, end))
+            _, pending = wait([future for _, future in reads], timeout=23)
+            if pending:
+                raise TimeoutError('public candles timed out')
+            first, second = (future.result() for _, future in reads)
+        except (OSError, KeyError, IndexError, TypeError, ValueError, Reject, RuntimeError, CancelledError):
+            with self.lock:
+                for key, future in reads:
+                    failed = future.cancelled() or future.done() and future.exception() is not None
+                    if failed and self.cache.get(key) is future:
+                        self.cache.pop(key)
+            saved = read_spread_history(self.root, *scope)
+            if saved['points']:
+                return dict(saved, source='saved')
+            raise Reject('public candles unavailable') from None
+        long, short = (first, second) if side == 'buy' else (second, first)
+        points = [[stamp, (short[stamp] / long[stamp] - 1) * 100] for stamp in sorted(long.keys() & short.keys())]
+        return dict(points=points, source='exchanges')
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)

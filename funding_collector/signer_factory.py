@@ -36,7 +36,8 @@ class _NativePrivate(HyperliquidPrivate):
         matches=[r for r in rows if isinstance(r,dict)
                  and str(r.get('address','')).lower()==self.identity.signer.lower()]
         # Entropy agent names are reserved exclusively for its separate key scope.
-        if (len(matches)!=1 or matches[0].get('name')=='funding-collector:entropy:io'
+        from .live_entropy import AGENT_NAMES
+        if (len(matches)!=1 or matches[0].get('name') in AGENT_NAMES
                 or type(matches[0].get('validUntil')) is not int
                 or matches[0]['validUntil']<=int(time.time()*1000)+30000):
             raise Reject('dedicated agent missing or expiring; no signing')
@@ -175,8 +176,8 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
         else:
             raise Reject('unsupported hydration')
         if authority.independent:
-            from pathlib import Path
-            bridge.ledger.bind_nonce_history(Path(spec.journal).parent)
+            from .operation_history import account_history_root
+            bridge.ledger.bind_nonce_history(account_history_root(spec.journal))
         def snapshot():
             if identity.deployment=='aster-mainnet':return aster_snapshot(public,spec)
             if identity.deployment=='extended-mainnet-starknet':return extended_snapshot(public,spec)

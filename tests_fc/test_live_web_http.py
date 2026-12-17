@@ -72,6 +72,26 @@ def test_login_private_gate_csrf_logout(server):
     assert s.service.stops==0
     assert request(s,'/api/live/status',cookie=cookie)[0]==401
 
+
+def test_trade_history_reads_are_private_and_balance_snapshots_require_csrf(server,monkeypatch):
+    s=server
+    s.sessions.ttl=30
+    monkeypatch.setattr(s.service,'trade_history',lambda ident:{'id':ident},raising=False)
+    monkeypatch.setattr(s.service,'history_stats',lambda start,end,dep:{'range':[start,end,dep]},raising=False)
+    monkeypatch.setattr(s.service,'capture_history_balances',lambda deployment=None:{'deployment':deployment},raising=False)
+    monkeypatch.setattr(s.service,'delete_trade_history',lambda **body:body,raising=False)
+    assert request(s,'/api/live/history')[0]==401
+    cookie,csrf=login(s)
+    assert request(s,'/api/live/history?strategy_id=trade-1',cookie=cookie)[2]=={'id':'trade-1'}
+    assert request(s,'/api/live/history?strategy_id=trade-1&strategy_id=trade-2',cookie=cookie)[0]==400
+    assert request(s,'/api/live/history/stats?start=100&end=200',cookie=cookie)[2]=={'range':[100,200,None]}
+    body={'deployment':'lighter-core-mainnet'}
+    assert request(s,'/api/live/history/snapshot','POST',body,cookie)[0]==403
+    assert request(s,'/api/live/history/snapshot','POST',body,cookie,csrf)[2]==body
+    deletion={'strategy_id':'trade-1','confirmed':True}
+    assert request(s,'/api/live/history/delete','POST',deletion,cookie)[0]==403
+    assert request(s,'/api/live/history/delete','POST',deletion,cookie,csrf)[2]==deletion
+
 def test_old_logout_cannot_revoke_new_login(server,monkeypatch):
     from funding_collector.live_web import Handler
     server.sessions.ttl=30

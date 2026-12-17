@@ -66,6 +66,40 @@ class LighterPrivate:
         if response.code!=200:raise Reject('Core response not successful; no inference of empty data')
         return response
 
+    async def leverage_state(self,target):
+        from .leverage import observation
+        raw=self._ok(await self._call(self.accounts.account(by='index',value=self.identity.account,active_only=False)))
+        if len(raw.accounts)!=1 or raw.accounts[0].account_index!=int(self.identity.account) or raw.next_cursor:
+            raise Reject('incomplete account settings')
+        rows=[p for p in raw.accounts[0].positions if p.market_id==self.market.market_id]
+        meta=self.market.raw
+        if rows:
+            if len(rows)!=1 or rows[0].symbol!=self.market.symbol:raise Reject('market leverage identity mismatch')
+            fraction=number(rows[0].initial_margin_fraction,True)*100
+            mode=rows[0].margin_mode
+        else:
+            fraction=number(meta['default_initial_margin_fraction'],True)
+            mode=meta['market_config']['market_margin_mode']
+        if mode not in (0,1):raise Reject('unknown Lighter margin mode')
+        return observation(10000/fraction,10000/number(meta['min_initial_margin_fraction'],True),
+            'isolated' if mode else 'cross',target,effective=number(10000)/max(1,-(-10000//target)))
+
+    async def set_leverage(self,target,mode):
+        from uuid import uuid4
+        key=self.identity.api_key_index
+        raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),api_key_index=key)))
+        try:
+            nonce=self.ledger.nonce_history.reserve('leverage:'+uuid4().hex,raw.nonce)
+        except Reject as error:
+            if str(error)=='account/key nonce reused or regressed':
+                raise Reject('lighter_nonce_conflict') from None
+            raise
+        with self._native_lock:
+            kind,info,_,error=self.signer.sign_update_leverage(market_index=self.market.market_id,
+                fraction=-(-10000//target),margin_mode=int(mode=='isolated'),nonce=nonce,api_key_index=key)
+        if error or not info:raise Reject('leverage signing failed')
+        self._ok(await self._call(self.signer.tx_api.send_tx(tx_type=kind,tx_info=info)))
+
     async def positions(self):
         self.authority.require_read(self.identity)
         raw=self._ok(await self._call(self.accounts.account(by='index',value=self.identity.account)))
@@ -139,10 +173,20 @@ class LighterPrivate:
                 raise Reject('Core order account/market mismatch')
             return dict(status=o.status,order_id=o.order_index,filled_base=str(number(o.filled_base_amount)))
 
+    async def cancel_maker(self, client_id, order_id):
+        raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),
+                                    api_key_index=self.identity.api_key_index)))
+        nonce=self.ledger.nonce_history.reserve('cancel:'+client_id,raw.nonce)
+        with self._native_lock:
+            kind,info,_,error=self.signer.sign_cancel_order(market_index=self.market.market_id,
+                order_index=int(order_id),nonce=nonce,api_key_index=self.identity.api_key_index)
+        if error or not info:raise Reject('cancel signing failed')
+        self._ok(await self._call(self.signer.tx_api.send_tx(tx_type=kind,tx_info=info)))
+
     async def fills(self, order_id):
         from .execution_failure import refusal_stage
         with refusal_stage('lighter_trade_history'):
-            rows=await self._pages(self.signer.order_api.trades,'trades',sort_by='timestamp',sort_dir='asc',
+            rows=await self._pages(self.signer.order_api.trades,'trades',sort_by='timestamp',sort_dir='desc',
                                   market_id=self.market.market_id,order_index=order_id,aggregate=False)
         with refusal_stage('fills_validation'):
             out=[];account=int(self.identity.account)
@@ -153,11 +197,30 @@ class LighterPrivate:
                 maker=t.is_maker_ask==ask
                 rate=t.maker_fee if maker else t.taker_fee
                 integrator=t.integrator_maker_fee if maker else t.integrator_taker_fee
-                if rate is None or integrator is None:raise Reject('Core fee data missing')
+                if integrator is None:
+                    # Core and RH can omit zero attribution fields. Our create-order wire
+                    # always signs zero integrator fees; require the matched side's
+                    # client index in our signer journal before using that fact.
+                    collector=getattr(t,'integrator_maker_fee_collector_index' if maker
+                                      else 'integrator_taker_fee_collector_index',None)
+                    index=getattr(t,'ask_client_id' if ask else 'bid_client_id',None)
+                    if type(index) is int and collector in (None,0):
+                        owned=self.ledger.db.execute(
+                            'SELECT 1 FROM client_map m JOIN orders o ON o.id=m.id '
+                            "WHERE m.n=? AND json_extract(o.request,'$.side')=?",
+                            (index,'sell' if ask else 'buy')).fetchone()
+                        if owned:integrator=0
                 # Fee ticks, NOT fee amounts: 1e6 = 100%; includes explicit integrator component.
-                fee=number(t.usd_amount)*(number(rate)+number(integrator))/Decimal(1000000)
+                try:
+                    if rate is None or integrator is None:raise Reject('Core fee data missing')
+                    fee=str(number(t.usd_amount)*(number(rate)+number(integrator))/Decimal(1000000))
+                except (Reject,ArithmeticError):
+                    if not self.authority.independent:raise
+                    fee=None
                 out.append(dict(id=str(t.trade_id),quantity=str(number(t.size,True)),price=str(number(t.price,True)),
-                                fee=str(fee),fee_currency='USDC'))
+                                fee=fee,fee_currency='USDC' if fee is not None else None))
+                if type(getattr(t,'timestamp',None)) is int and t.timestamp>0:
+                    out[-1]['executed_at']=str(number(t.timestamp)/1000)
             if len({r['id'] for r in out})!=len(out):raise Reject('duplicate Core trade ids')
             return out
 

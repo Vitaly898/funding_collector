@@ -50,7 +50,7 @@ def geometry(page, out):
         expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled()
         page.locator(f'#market-search-{n}').fill('')
         page.locator(f'#pair-select-{n}').select_option('DOGE')
-    page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5')
+    page.locator('#config [name=notional_usd]').fill('25');page.locator('#config [name=order_notional_usd]').fill('12.50')
     for width,height,name in ((1440,1100,'desktop'),(390,844,'mobile')):
         page.set_viewport_size({'width':width,'height':height})
         dialog=page.locator('#strategy-modal')
@@ -68,8 +68,8 @@ def connections(page, out, server, root):
     for n in (0,1):
         expect(page.locator(f'#pair-select-{n} option[value=DOGE]')).to_be_enabled()
         page.locator(f'#pair-select-{n}').select_option('DOGE')
-    page.locator('#config [name=quantity]').fill('10')
-    page.locator('#config [name=per_order_step]').fill('5')
+    page.locator('#config [name=notional_usd]').fill('25')
+    page.locator('#config [name=order_notional_usd]').fill('12.50')
     page.locator('#quote').click()
     expect(page.locator('#save-config')).to_be_enabled()
     page.locator('#save-config').click()

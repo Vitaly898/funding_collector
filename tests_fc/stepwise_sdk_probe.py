@@ -16,6 +16,8 @@ def public(root,dep):
     def snapshot(symbol):
         m,_,meta=original(symbol)
         bid,ask=('2999','3001') if dep in (HL,ENT) else ('3010','3012')
+        if dep == ASTER:
+            bid,ask='3020','3022'
         return m,Book({k:[dict(price=v,remaining_base_amount='100')] for k,v in [('bids',bid),('asks',ask)]},time.time()),meta
     p.snapshot=snapshot
     return p
@@ -70,7 +72,7 @@ class ExtendedHTTP(HTTP):
             return Response(dict(status='OK',data=rows))
         if route.startswith('user/orders/external/'):
             index=next(n for n,o in enumerate(self.orders,1) if o['id']==route.split('/')[-1]);o=self.orders[index-1]
-            return Response(dict(status='OK',data=[order_row(id=index,market=o['market'],externalId=o['id'],qty=o['qty'],filledQty=o['qty'],price=o['price'],side=o['side'],type=o['type'],timeInForce=o['timeInForce'],postOnly=o['postOnly'],status='FILLED')]))
+            return Response(dict(status='OK',data=[order_row(id=index,market=o['market'],externalId=o['id'],qty=o['qty'],filledQty=o['qty'],price=o['price'],side=o['side'],type=o['type'],timeInForce=o['timeInForce'],postOnly=o['postOnly'],reduceOnly=o.get('reduceOnly',False),status='FILLED')]))
         if route=='user/trades':
             return Response(dict(status='OK',data=[trade_row(id=n,orderId=n,market=o['market'],qty=o['qty'],price=o['price'],side=o['side'],value=str(D(o['qty'])*D(o['price']))) for n,o in enumerate(self.orders,1)]))
         return super().request(method,url,**kw)
@@ -97,13 +99,13 @@ def configuration(root,primary,hedge):
     return dict(version=2,legs=legs,intent=dict(id='sdk-v2',quantity='.04',side='buy',stepwise=pol),lifetime=90,poll_seconds=.1),keys
 
 
-def factory(spec,secret):
+def factory(spec,secret,*,public_source=public):
     from funding_collector.signer_factory import sdk_factory
     from funding_collector import supervised
     patch.object(socket.socket,'connect',side_effect=AssertionError('NO EXCHANGE NETWORK')).start()
     supervised.public_snapshot=reader
     dep=spec.identity.deployment
-    bridge,snapshot=sdk_factory(spec,secret,public_factory=lambda *args:public(spec.artifacts,dep),aster_transport=AsterWire(),http_session_factory=ExtendedHTTP)
+    bridge,snapshot=sdk_factory(spec,secret,public_factory=lambda *args:public_source(spec.artifacts,dep),aster_transport=AsterWire(),http_session_factory=ExtendedHTTP)
     if dep in (HL,ENT):
         wires=[]
         def info(route,payload):
@@ -132,7 +134,11 @@ def factory(spec,secret):
         async def send(**kw):return NS(code=200)
         def sign(**kw):
             result=original(**kw);assert not result[3];wire=json.loads(result[1]);assert wire['MarketIndex']==spec.asset_id
-            assert wire['BaseAmount']==2 # .02 / .01 lot, not quote cash
+            limit=D(spec.stepwise['policy']['per_order_step']) / bridge.market.size_step
+            if spec.stepwise['policy'].get('maker_timeout_seconds'):
+                assert 0 < wire['BaseAmount'] <= limit
+            else:
+                assert wire['BaseAmount'] == limit
             signed.append(dict(wire=wire,kwargs=kw));return result
         bridge.signer.tx_api.next_nonce=nonce;bridge.signer.tx_api.send_tx=send;bridge.signer.sign_create_order=sign
         async def account(**kw):
@@ -142,7 +148,12 @@ def factory(spec,secret):
         async def inactive(**kw):return NS(code=200,next_cursor=None,orders=[NS(client_order_index=r['kwargs']['client_order_index'],order_index=n,owner_account_index=int(spec.identity.account),market_index=spec.asset_id,status='filled',filled_base_amount=str(D(r['kwargs']['base_amount'])*bridge.market.size_step)) for n,r in enumerate(signed,1)])
         async def trades(**kw):
             n=kw['order_index'];r=signed[n-1]['kwargs'];q=D(r['base_amount'])*bridge.market.size_step;price=D(r['price'])*bridge.market.price_step;ask=r['is_ask']
-            return NS(code=200,next_cursor=None,trades=[NS(ask_account_id=int(spec.identity.account) if ask else 999,ask_id=n if ask else 999,bid_account_id=999 if ask else int(spec.identity.account),bid_id=999 if ask else n,market_id=spec.asset_id,is_maker_ask=False,maker_fee=0,taker_fee=100,integrator_maker_fee=0,integrator_taker_fee=0,usd_amount=str(q*price),trade_id=n,size=str(q),price=str(price))])
+            trade=NS(ask_account_id=int(spec.identity.account) if ask else 999,ask_id=n if ask else 999,bid_account_id=999 if ask else int(spec.identity.account),bid_id=999 if ask else n,market_id=spec.asset_id,is_maker_ask=False,maker_fee=0,taker_fee=100,integrator_maker_fee=0,integrator_taker_fee=0,usd_amount=str(q*price),trade_id=n,size=str(q),price=str(price))
+            if dep=='lighter-rh-mainnet':
+                trade.ask_client_id=r['client_order_index'] if ask else 999
+                trade.bid_client_id=999 if ask else r['client_order_index']
+                trade.integrator_taker_fee=trade.integrator_maker_fee=None
+            return NS(code=200,next_cursor=None,trades=[trade])
         bridge.accounts.account=account;bridge.signer.order_api.account_active_orders=active;bridge.signer.order_api.account_inactive_orders=inactive;bridge.signer.order_api.trades=trades
         # Close both adapter ledger and SDK HTTP client.
         original_close=bridge.close

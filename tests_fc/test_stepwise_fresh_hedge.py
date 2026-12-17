@@ -12,6 +12,39 @@ def directional():
     return dict(policy(), pricing_rule='DIRECTIONAL_V1', reserve_bps='0', min_entry_edge_bps='0')
 
 
+def test_prefetch_overlaps_order_check_and_replaces_stale_book(tmp_path):
+    import threading
+    p, h = venues()
+    started = threading.Event()
+    reads = []
+    def book():
+        quote = sample('104','105',asset=2)
+        if not reads:
+            quote[1].observed_at -= 10
+        reads.append(quote)
+        started.set()
+        return quote
+
+    original = p.order_status
+    async def observe(cid):
+        assert await asyncio.to_thread(started.wait, 2)
+        assert not h.calls
+        return await original(cid)
+    p.order_status = observe
+    intent = dict(id='parallel-hedge', quantity='.2', side='buy', stepwise=directional())
+    async def run():
+        with StepwiseWorker(tmp_path,p,h,snapshots=lambda:(p.sample,h.sample),
+                            hedge_snapshot=book,prefetch_hedge=True) as worker:
+            worker.add(intent)
+            worker.arm('ARM EXACT SCOPED ORDERS', lifetime=60)
+            await worker.tick(intent['id'])
+            p.done.add(p.calls[0].client_id)
+            await worker.tick(intent['id'])
+            assert len(reads) == 2 and len(h.calls) == 1
+            assert h.calls[0].price == D('104')
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('side,bid,ask,expected', [('buy','98','99','98'), ('sell','104','105','105')])
 def test_full_fill_hedges_same_tick_using_fresh_price_without_rechecking_entry_edge(tmp_path, side, bid, ask, expected):
     p, h = venues()

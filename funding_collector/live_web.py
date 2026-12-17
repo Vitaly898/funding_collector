@@ -80,12 +80,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=='POST' and not lengths:return 400
         if len(self.headers.get_all('X-CSRF-Token',[]))>1:return 403
         return None
-    def body(self,fields):
+    def body(self,fields,optional=()):
         if self.headers.get_all('Content-Type',[])!=['application/json']:raise ValueError()
         n=int(self.headers['Content-Length']);raw=self.rfile.read(n)
         if len(raw)!=n:raise ValueError()
         data=json.loads(raw,object_pairs_hook=unique,parse_constant=lambda _:(_ for _ in ()).throw(ValueError()))
-        if not isinstance(data,dict) or set(data)!=fields:raise ValueError()
+        if not isinstance(data,dict) or not fields<=set(data)<=fields.union(optional):raise ValueError()
         return data
     def runtime_operation(self, name, fields, token, csrf):
         """Original request authority fences parsing, custody commits and every reply."""
@@ -101,14 +101,16 @@ class Handler(BaseHTTPRequestHandler):
                 status,result=429,{'error':'rate_limited'}
             else:
                 acquired=True
-                data=self.body(fields)
+                data=self.body(fields,('round_trip','staged_exit')) if name=='launch_exit' else self.body(fields)
                 s.service._authorization_lock=s.sessions.lock
                 s.service._authorization=lambda:s.sessions.validate(token)==csrf
                 result=getattr(s.service,name)(**data,authority_id=authority_id,epoch=epoch)
                 status=200
         except Reject as error:
             safe={'runtime_locked','positions_not_flat','open_orders_present','strategy_mismatch',
-                  'strategy_running','archive_reconciliation_required'}
+                    'strategy_running','archive_reconciliation_required','entropy_agent_name_mismatch','leverage_limit','leverage_unavailable','lighter_nonce_conflict',
+                     'connection_in_use','connection_not_found','connection_exists','strategy_market_in_use',
+                     'strategy_account_in_use'}
             code=str(error)
             status,result=409,{'error':code if code in safe else 'operation_refused'}
         except (ValueError,TypeError,KeyError,UnicodeError):status,result=400,{'error':'invalid_request'}
@@ -198,11 +200,53 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401,{'error':'authentication_required'})
             if refused:return self.reply(409,{'error':'operation_refused'})
             return self.reply(200,result)
-        if self.command=='GET' and path=='/api/live/entry-sources':
+        history=path.split('?',1)[0]
+        if self.command=='POST' and path=='/api/live/history/delete':
+            fields=self.body({'strategy_id','confirmed'})
+            with s.sessions.lock:
+                if s.sessions.validate(self.token('fc_session'))!=csrf:
+                    return self.reply(401,{'error':'authentication_required'})
+                return self.reply(200,s.service.delete_trade_history(**fields))
+        history_stats=self.command=='GET' and history=='/api/live/history/stats'
+        history_capture=self.command=='POST' and path=='/api/live/history/snapshot'
+        spread_history=self.command=='GET' and history=='/api/live/spread-history'
+        if spread_history or history_stats or history_capture or (self.command=='GET' and
+                (history=='/api/live/history' or path in ('/api/live/entry-sources','/api/live/position-funding'))):
             token=self.token('fc_session')
             status,result=200,None
-            try:result=s.service.entry_sources()
+            try:
+                if history_capture:
+                    fields=self.body(set(),('deployment',))
+                    if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    else:result=s.service.capture_history_balances(**fields)
+                elif spread_history:
+                    from urllib.parse import parse_qsl
+                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=5))
+                    if set(fields)!={'primary','hedge','primary_symbol','hedge_symbol','side'}:
+                        raise ValueError()
+                    if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    else:result=s.service.spread_history(**fields)
+                elif history_stats:
+                    from urllib.parse import parse_qsl
+                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=3))
+                    if not {'start','end'} <= set(fields) <= {'start','end','deployment'}:
+                        raise ValueError()
+                    if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    else:result=s.service.history_stats(int(fields['start']),int(fields['end']),fields.get('deployment'))
+                elif history=='/api/live/history':
+                    import re
+                    from urllib.parse import parse_qsl
+                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=1))
+                    ident=fields.get('strategy_id')
+                    if fields and (ident is None or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',ident)):
+                        raise ValueError()
+                    if ident is not None and not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    else:result=s.service.trade_history(ident)
+                elif path=='/api/live/entry-sources':result=s.service.entry_sources()
+                elif not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                else:result=s.service.position_funding()
             except Reject:status,result=409,{'error':'operation_refused'}
+            except (ValueError,TypeError):status,result=400,{'error':'invalid_request'}
             except Exception:status,result=500,{'error':'operation_failed'}
             # Original request authority fences success AND errors after slow reads.
             with s.sessions.lock:
@@ -221,7 +265,17 @@ class Handler(BaseHTTPRequestHandler):
         runtime_operations={
             '/api/live/unlock-runtime':('unlock_runtime',{'passphrases'}),
             '/api/live/launch':('launch',{'strategy_id','positions_flat_confirmed'}),
+            '/api/live/launch-exit':('launch_exit',{'strategy_id','min_spread_bps','confirmed'}),
+            '/api/live/inspect-leverage':('inspect_leverage',{'strategy_id'}),
+            '/api/live/delete-connection':('delete_connection',{'identity','confirmed'}),
+            '/api/live/update-connection':('update_connection',{'identity','deployment','account','api_key_index','secret','passphrase'}),
             '/api/live/delete-strategy':('delete_strategy',{'strategy_id','confirmed'})}
+        if self.command=='POST' and path=='/api/live/stop-strategy':
+            data=self.body({'strategy_id'})
+            token=self.token('fc_session')
+            with s.sessions.lock:
+                if s.sessions.validate(token)!=csrf:return self.reply(401,{'error':'authentication_required'})
+                return self.reply(200,s.service.stop_strategy(**data))
         if self.command=='POST' and path in runtime_operations:
             name,fields=runtime_operations[path]
             return self.runtime_operation(name,fields,self.token('fc_session'),csrf)
@@ -243,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,s.service.stop())
         if not s.mutation_limit.allow() or not s.kdf.acquire(blocking=False):return self.reply(429,{'error':'rate_limited'})
         try:
-            data=self.body(fields)
+            data=self.body(fields,('preview_quantity','preview_notional','order_notional')) if name=='quote' else self.body(fields)
             token=self.token('fc_session')
             if s.sessions.validate(token)!=csrf:
                 status,result=401,{'error':'authentication_required'}
@@ -290,8 +344,8 @@ def make_server(root,*,host='127.0.0.1',port=8765,origin=None,service_factory=No
         server.origin=origin or f'http://127.0.0.1:{server.server_port}'
         server.public_host=urlsplit(server.origin).netloc
         server.secure=server.origin.startswith('https://')
-        from .live_web_service import LiveService
-        server.owner=owner;server.service=(service_factory or LiveService)(root)
+        from .live_strategies import StrategyService
+        server.owner=owner;server.service=(service_factory or StrategyService)(root)
         server.sessions=Sessions(server.service.revoke_browser,ttl=session_ttl)
         server.login_limit=RateLimit(5,60);server.mutation_limit=RateLimit(12,60)
         server.public_read_limit=RateLimit(60,60)

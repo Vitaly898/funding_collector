@@ -1,0 +1,202 @@
+"""Own a set of isolated strategy runtimes in one live web service."""
+import re
+import threading
+
+from .domain import Reject
+from .live_web_service import LiveService
+from .operation_history import STRATEGY_DIRECTORY
+
+
+class StrategyService(LiveService):
+    def __init__(self, root, **kwargs):
+        self._strategies_lock = threading.RLock()
+        self._additional = {}
+        self._strategy_writes = threading.RLock()
+        super().__init__(root, **kwargs)
+        try:
+            directory = self.root / STRATEGY_DIRECTORY
+            if directory.exists():
+                for path in directory.iterdir():
+                    if not path.is_dir() or not self._valid_id(path.name):
+                        raise Reject('invalid_persisted_state')
+                    self._additional[path.name] = self._new_runtime(path)
+                    config = self._additional[path.name]._config
+                    if config is not None and config.intent['id'] != path.name:
+                        raise Reject('invalid_persisted_state')
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _valid_id(ident):
+        return isinstance(ident, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', ident)
+
+    def _new_runtime(self, path):
+        return LiveService(path, session_factory=self._factory, public_reader=self._reader,
+                           connection_root=self.root)
+
+    def _runtimes(self):
+        with self._strategies_lock:
+            return (self, *self._additional.values())
+
+    def _runtime(self, ident):
+        if not self._valid_id(ident):
+            raise Reject('strategy_mismatch')
+        if self._config and self._config.intent['id'] == ident:
+            return self
+        with self._strategies_lock:
+            runtime = self._additional.get(ident)
+        if runtime is None:
+            raise Reject('strategy_mismatch')
+        return runtime
+
+    def _authority_for(self, runtime, epoch):
+        if runtime is not self and hasattr(self, '_authorization'):
+            authorized = self._authorization
+            runtime._authorization = lambda: self._epoch == epoch and authorized()
+            runtime._authorization_lock = self._authorization_lock
+        return epoch if runtime is self else runtime._epoch
+
+    def configure(self, config, *, epoch=None):
+        from .strategy_archive import tombstoned
+        epoch = self._epoch if epoch is None else epoch
+        ident = config.get('intent', {}).get('id') if isinstance(config, dict) and isinstance(config.get('intent'), dict) else None
+        if not self._valid_id(ident):
+            raise Reject('invalid_config')
+        with self._strategy_writes:
+            self._fence(epoch)
+            if tombstoned(self.root, ident):
+                raise Reject('strategy_mismatch')
+            if self._config is None or self._config.intent['id'] == ident:
+                with self._strategies_lock:
+                    exists = ident in self._additional
+                if not exists:
+                    return super().configure(config, epoch=epoch)
+            if config.get('version') != 2:
+                raise Reject('invalid_config')
+            with self._strategies_lock:
+                runtime = self._additional.get(ident)
+                if runtime is None:
+                    directory = self.root / STRATEGY_DIRECTORY
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                    runtime = self._additional[ident] = self._new_runtime(directory / ident)
+            runtime.configure(config, epoch=self._authority_for(runtime, epoch))
+            return self.status()
+
+    @staticmethod
+    def _market_keys(config):
+        # Ownership is account + market, never the API key used to sign orders.
+        return {(spec.identity.deployment, spec.identity.account.lower(), spec.asset_id)
+                for spec in config.specs}
+
+    def _check_market_ownership(self, runtime):
+        from .stepwise import independent
+        if runtime._config is None:
+            raise Reject('strategy_mismatch')
+        keys = self._market_keys(runtime._config)
+        accounts = {(deployment, account) for deployment, account, _ in keys}
+        owns_per_market = independent(runtime._config.intent.get('stepwise'))
+        for other in self._runtimes():
+            if other is runtime:
+                continue
+            with other._meta:
+                config, state, running = other._config, other._state, other._running
+                if config is None:
+                    continue
+                other_keys = self._market_keys(config)
+                occupied = running or (state and (state.get('exit') or {}).get('status') != 'COMPLETED_CONFIRMED')
+                if occupied and keys.intersection(other_keys):
+                    raise Reject('strategy_market_in_use')
+                other_accounts = {(deployment, account) for deployment, account, _ in other_keys}
+                if occupied and accounts.intersection(other_accounts) and (
+                        not owns_per_market or not independent(config.intent.get('stepwise'))):
+                    raise Reject('strategy_account_in_use')
+
+    def _run_scoped(self, operation, strategy_id, *, epoch, authority_id, **kwargs):
+        with self._strategy_writes:
+            self._fence(epoch)
+            runtime = self._runtime(strategy_id)
+            if operation in ('launch', 'launch_exit'):
+                self._check_market_ownership(runtime)
+            method = getattr(LiveService, operation)
+            result = method(runtime, strategy_id, epoch=self._authority_for(runtime, epoch),
+                            authority_id=authority_id, **kwargs)
+            return result if operation == 'inspect_leverage' else self.status(authority_id=authority_id)
+
+    def launch(self, strategy_id, positions_flat_confirmed, *, authority_id, epoch):
+        return self._run_scoped('launch', strategy_id, authority_id=authority_id, epoch=epoch,
+                                positions_flat_confirmed=positions_flat_confirmed)
+
+    def start(self, *args, **kwargs):
+        with self._strategy_writes:
+            self._check_market_ownership(self)
+            return super().start(*args, **kwargs)
+
+    def launch_exit(self, strategy_id, min_spread_bps, confirmed, *, authority_id, epoch, round_trip=False, staged_exit=False):
+        return self._run_scoped('launch_exit', strategy_id, authority_id=authority_id, epoch=epoch,
+                                min_spread_bps=min_spread_bps, confirmed=confirmed,
+                                round_trip=round_trip, staged_exit=staged_exit)
+
+    def inspect_leverage(self, strategy_id, *, authority_id, epoch):
+        return self._run_scoped('inspect_leverage', strategy_id, authority_id=authority_id, epoch=epoch)
+
+    def delete_strategy(self, strategy_id, confirmed, *, authority_id, epoch):
+        return self._run_scoped('delete_strategy', strategy_id, authority_id=authority_id, epoch=epoch,
+                                confirmed=confirmed)
+
+    def stop_strategy(self, strategy_id):
+        runtime = self._runtime(strategy_id)
+        if runtime is not self:
+            with self._meta:
+                self._epoch += 1
+        LiveService.stop(runtime)
+        return self.status()
+
+    def trade_history(self, strategy_id=None):
+        if strategy_id is not None:
+            with self._strategies_lock:
+                runtime = self._additional.get(strategy_id, self)
+            return LiveService.trade_history(runtime, strategy_id)
+        rows, skipped = [], 0
+        for runtime in self._runtimes():
+            history = LiveService.trade_history(runtime)
+            rows.extend(history['strategies'])
+            skipped += history['skipped']
+        return dict(strategies=sorted(rows, key=lambda row: row['closed_at'] or 0, reverse=True),
+                    skipped=skipped)
+
+    def delete_trade_history(self, strategy_id, confirmed):
+        with self._strategies_lock:
+            runtime = self._additional.get(strategy_id, self)
+        return LiveService.delete_trade_history(runtime, strategy_id, confirmed)
+
+    def _change_connection(self, identity, epoch, authority_id, *, replacement=None):
+        from dataclasses import asdict
+        with self._strategy_writes:
+            for runtime in self._runtimes():
+                config = runtime._config
+                if config and any(asdict(spec.identity) == identity for spec in config.specs):
+                    raise Reject('connection_in_use')
+            return super()._change_connection(identity, epoch, authority_id, replacement=replacement)
+
+    def status(self, *, authority_id=None):
+        result = super().status(authority_id=authority_id)
+        runs = {}
+        for runtime in self._runtimes():
+            scope = result if runtime is self else runtime.status(authority_id=authority_id)
+            for strategy in list(scope['strategies']):
+                runs[strategy['id']] = {field: scope[field] for field in
+                                        ('state', 'running', 'vaults', 'last_error', 'connections')}
+                if runtime is not self:
+                    result['strategies'].append(strategy)
+        result['strategy_runs'] = runs
+        return result
+
+    def revoke_browser(self):
+        for runtime in self._runtimes():
+            LiveService.revoke_browser(runtime)
+
+    def close(self):
+        for runtime in self._runtimes()[1:]:
+            runtime.close()
+        super().close()

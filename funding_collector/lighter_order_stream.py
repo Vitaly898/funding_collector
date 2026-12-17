@@ -14,13 +14,10 @@ from .domain import Reject
 MAX_FRAME = 128 * 1024
 
 
-class OrderStream:
-    def __init__(self, deployment, account, market, auth, active, wake_event):
-        if deployment not in ('lighter-core-mainnet', 'lighter-rh-mainnet'):
-            raise Reject('unsupported private order stream')
-        self.url = 'wss://' + DEPLOYMENTS[deployment][0].removeprefix('https://') + '/stream'
-        self.account, self.market = account, market
-        self._auth, self._active, self._wake = auth, active, wake_event
+class PrivateOrderHints:
+    def __init__(self, url, active, wake_event):
+        self.url = url
+        self._active, self._wake = active, wake_event
         self._known = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -54,31 +51,7 @@ class OrderStream:
                                ping_interval=15, ping_timeout=10, logger=logger) as socket:
                     with self._lock:
                         self._socket = socket
-                    # SDK auth lives 60s; proactively reconnect with fresh auth at 45s.
-                    deadline = time.monotonic() + 45
-                    subscribed = False
-                    while self._enabled() and time.monotonic() < deadline:
-                        try:
-                            raw = socket.recv(timeout=.5)
-                        except TimeoutError:
-                            continue
-                        if not isinstance(raw, (str, bytes)) or len(raw) > MAX_FRAME:
-                            break
-                        message = json.loads(raw)
-                        if not isinstance(message, dict) or message.get('error') is not None:
-                            break
-                        if message.get('type') == 'connected' and not subscribed:
-                            if not self._enabled():break
-                            token = self._auth()
-                            if not isinstance(token, str) or not token or not self._enabled():break
-                            socket.send(json.dumps(dict(type='subscribe',
-                                channel=f'account_all_orders/{self.account}', auth=token)))
-                            del token
-                            subscribed = True
-                        elif message.get('type') == 'ping':
-                            socket.send(json.dumps(dict(type='pong')))
-                        elif subscribed:
-                            self.handle(raw)
+                    self.listen(socket)
             except Exception:
                 pass  # Notifications are optional hints; ordinary REST polling survives.
             finally:
@@ -96,9 +69,44 @@ class OrderStream:
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=4)
 
-    def track(self, client_index):
+    def track(self, order_id):
         with self._lock:
-            self._known.add(client_index)
+            self._known.add(order_id)
+
+
+class OrderStream(PrivateOrderHints):
+    def __init__(self, deployment, account, market, auth, active, wake_event):
+        if deployment not in ('lighter-core-mainnet', 'lighter-rh-mainnet'):
+            raise Reject('unsupported private order stream')
+        super().__init__('wss://' + DEPLOYMENTS[deployment][0].removeprefix('https://') + '/stream', active, wake_event)
+        self.account, self.market, self._auth = account, market, auth
+
+    def listen(self, socket):
+        # SDK auth lives 60s; proactively reconnect with fresh auth at 45s.
+        deadline = time.monotonic() + 45
+        subscribed = False
+        while self._enabled() and time.monotonic() < deadline:
+            try:
+                raw = socket.recv(timeout=.5)
+            except TimeoutError:
+                continue
+            if not isinstance(raw, (str, bytes)) or len(raw) > MAX_FRAME:
+                break
+            message = json.loads(raw)
+            if not isinstance(message, dict) or message.get('error') is not None:
+                break
+            if message.get('type') == 'connected' and not subscribed:
+                if not self._enabled():break
+                token = self._auth()
+                if not isinstance(token, str) or not token or not self._enabled():break
+                socket.send(json.dumps(dict(type='subscribe',
+                    channel=f'account_all_orders/{self.account}', auth=token)))
+                del token
+                subscribed = True
+            elif message.get('type') == 'ping':
+                socket.send(json.dumps(dict(type='pong')))
+            elif subscribed:
+                self.handle(raw)
 
     def handle(self, raw):
         if not isinstance(raw, (str, bytes)) or len(raw) > MAX_FRAME or not self._active():

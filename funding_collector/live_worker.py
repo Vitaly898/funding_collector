@@ -14,10 +14,13 @@ import hashlib
 import json
 import time
 from .domain import Reject,number,exact_sum
-from .live import Order,OrderLedger,validate_private_pair
+from .live import FEE_CURRENCY,Order,OrderLedger,validate_private_pair
 
 MODE='DN_PRIVATE_FULL_LIMIT_ONE_IOC_V1'
 TERMINAL={'COMPLETED_CONFIRMED','ATTENTION'}
+# Additional read-only observations allowed when Lighter's two REST views lag.
+PRIMARY_TRADE_HISTORY_RECHECKS = 3
+ACK_LOOKUP_GRACE_SECONDS = 20
 
 
 class Worker:
@@ -122,7 +125,15 @@ class Worker:
         # Injected crash probe only: exchange acceptance precedes durable ACK.
         self.checkpoint(label.upper()+'_SENT')
         s['orders'][label].update(ack)
-        if ack['status']=='REJECTED':s.update(status='ATTENTION',reason=label+' rejected; no automatic flatten')
+        if s.get('maker_timeout_seconds') and ack['status']=='ACK_ONLY' and ack.get('order_id') is not None:
+            s['orders'][label]['accepted_at']=time.time()
+        if (ack['status'] in ('REJECTED','UNKNOWN') and label=='primary'
+                and s.get('maker_timeout_seconds') and order.kind=='LIMIT'):
+            self._save(s,'maker_rejection_pending_verification' if ack['status']=='REJECTED'
+                       else 'maker_submit_outcome_pending_verification')
+            return
+        if ack['status']=='REJECTED':
+            s.update(status='ATTENTION',reason=label+' rejected; no automatic flatten')
         elif ack['status']=='UNKNOWN':s.update(status='UNKNOWN',reason=label+' submission outcome unknown; reconciliation only')
         self._save(s,label+'_ack_not_fill')
 
@@ -136,22 +147,73 @@ class Worker:
         o=s['orders'][label]
         from .execution_failure import refusal_stage
         with refusal_stage('order_status_request'):
+            started = time.monotonic()
             status=await venue.order_status(o['client_id'])
+            status_received = time.time()
         with refusal_stage('order_status_validation'):
+            if status['status']=='absent_after_rejection':
+                if (label!='primary' or not s.get('maker_timeout_seconds') or o['status']!='REJECTED'
+                        or o.get('order_id') is not None or s['fills'][label]):
+                    raise Reject('changed primary order identity')
+                o.pop('lookup_missing_since',None)
+                o.update(last_status='absent_after_rejection',closed_verified=True)
+                self._save(s,'maker_absent_after_rejection')
+                return False
+            if status.get('lookup_result')=='found_by_oid':
+                self._save(s,'order_found_by_ack_id')
             if status['status']=='UNKNOWN':
+                missing_ack = (status.get('lookup_result')=='both_unknown' and o.get('status')=='ACK_ONLY'
+                               and o.get('order_id') is not None and o['order_id']==status.get('order_id'))
+                placement_error = o.get('status') in ('REJECTED','UNKNOWN')
+                if s.get('maker_timeout_seconds') and label=='primary' and missing_ack:
+                    o.setdefault('lookup_missing_since',status_received)
+                    if not o.get('maker_reconciliation_pending'):
+                        o['maker_reconciliation_pending']=True
+                        s['reason']='acknowledged maker missing from order status; reconciling'
+                        self._save(s,'maker_ack_reconciliation_pending')
+                    return False
+                if s.get('maker_timeout_seconds') and (missing_ack or (label=='primary' and placement_error)):
+                    first = o.setdefault('lookup_missing_since',status_received)
+                    if status_received-first < ACK_LOOKUP_GRACE_SECONDS:
+                        self._save(s,'maker_error_lookup_read_only' if placement_error else 'order_lookup_retry_read_only')
+                        return False
                 s.update(status='UNKNOWN',reason=label+' order unknown; no resubmission')
+                if status.get('lookup_result') in ('unknownOid','both_unknown'):
+                    from .execution_log import emit_unknown_lookup
+                    accepted = o.get('accepted_at')
+                    both=status['lookup_result']=='both_unknown'
+                    o['last_lookup'] = dict(method='orderStatus', key='cloid+oid' if both else 'cloid', result='unknownOid',
+                        at=status_received, duration_ms=round((time.monotonic()-started)*1000),
+                        since_ack_ms=round((status_received-accepted)*1000) if accepted is not None else None)
+                    event = 'unknown_both_ids' if both else 'unknown_cloid_after_ack' if o.get('order_id') is not None else 'unknown_cloid'
+                    self._save(s,event)
+                    emit_unknown_lookup(s, label, venue.identity.deployment)
+                    return False
                 self._save(s,'unknown_'+label);return False
             oid=status.get('order_id')
+            o.pop('lookup_missing_since',None)
+            if o.pop('maker_reconciliation_pending',False):
+                s.pop('reason',None)
+            if status.get('lookup_result')=='found_in_open_orders':
+                o['maker_recovered_open']=True
             if oid is None:raise Reject('order status lacks authoritative order id')
+            if s.get('maker_timeout_seconds') and o.get('order_id') is not None and str(o['order_id']) != str(oid):
+                raise Reject('changed authoritative order identity/history')
+            # Keep the exchange's cancellation reason even if the separate trade read fails.
+            if status['status']=='canceled-too-much-slippage' and o.get('venue_status')!=status['status']:
+                o['venue_status']=status['status']
+                self._save(s,label+'_canceled_slippage')
         with refusal_stage('fills_request'):
             fills=await venue.fills(oid)
         with refusal_stage('fills_validation'):
             seen=set();total=Decimal(0)
+            optional_fees=getattr(getattr(venue,'authority',None),'independent',False)
             for f in fills:
-                expected_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(venue.identity.deployment,'USDC')
-                if f['id'] in seen or f['fee_currency']!=expected_currency:raise Reject('invalid fee/fill identity')
+                expected_currency=FEE_CURRENCY[venue.identity.deployment]
+                if f['id'] in seen or (not optional_fees and f['fee_currency']!=expected_currency):raise Reject('invalid fee/fill identity')
                 seen.add(f['id']);total=exact_sum((total,number(f['quantity'],True)))
-                number(f['price'],True);number(f['fee'])
+                number(f['price'],True)
+                if not optional_fees:number(f['fee'])
                 if 'executed_at' in f:
                     number(f['executed_at'],True)
             previous={f['id']:f for f in s['fills'][label]}
@@ -161,7 +223,8 @@ class Worker:
                 # Exchange time is optional metadata, not economic fill identity.
                 # Old durable rows predate timestamp support. Enrich them only after
                 # every immutable field matches; never erase a previously known time.
-                economic=lambda row:{k:v for k,v in row.items() if k!='executed_at'}
+                ignored={'executed_at','fee','fee_currency'} if optional_fees else {'executed_at'}
+                economic=lambda row:{k:v for k,v in row.items() if k not in ignored}
                 if new is None or economic(new)!=economic(old):
                     raise Reject('fill history lost/changed; reconcile manually')
                 if 'executed_at' in old:
@@ -174,19 +237,52 @@ class Worker:
             s['fills'][label]=fills;s[label+'_filled']=str(total)
             residual=exact_sum((number(s['primary_filled']),number(s['hedge_filled']).copy_negate()))
             s['residual_base']=str(residual if s['intent']['side']=='buy' else residual.copy_negate())
-            currencies={}
-            for rows in s['fills'].values():
-                for f in rows:
-                    currency=f['fee_currency']
-                    currencies[currency]=currencies.get(currency,Decimal(0))+number(f['fee'])
-            s['fees_by_currency']={k:str(v) for k,v in currencies.items()}
-            s['fees_usdc']=str(currencies.get('USDC',Decimal(0)))
+            from .fill_fees import totals
+            currencies=None if optional_fees else totals(f for rows in s['fills'].values() for f in rows)
+            s['fees_by_currency']=currencies or {}
+            s['fees_usdc']=None if currencies is None else currencies.get('USDC','0')
             state=status['status'].lower()
+            if label=='hedge' and s.get('exit_ioc_retry'):
+                from .spread_exit import zero_fill_ioc_cancellation
+                if zero_fill_ioc_cancellation(state,status.get('filled_base'),total):
+                    o['canceled_zero_verified']=True
+            if label == 'primary' and s.get('maker_timeout_seconds'):
+                from .stepwise import maker_terminal, POST_ONLY_REJECTIONS
+                o.update(order_id=oid, last_status=state)
+                if maker_terminal(state):
+                    if state in POST_ONLY_REJECTIONS and total != 0:
+                        raise Reject('post-only rejection conflicts with trades')
+                    if status.get('filled_base') is None or total != number(status['filled_base']):
+                        raise Reject('closed maker cumulative amount disagrees with trades')
+                    o['closed_verified']=True
+                    self._save(s,'maker_closed_verified')
+                    return total > 0
+            pending = o.get('pending_trade_history')
+            reported_full = (label == 'primary' and state == 'filled' and status.get('filled_base') is not None
+                             and number(status['filled_base']) == target)
+            if pending and (not reported_full or oid != pending['order_id']):
+                raise Reject('changed authoritative order identity/history')
             # A terminal status alone never establishes a fill. Individual trades are required.
             complete=state=='filled' and total==target
+            if complete and label=='primary' and s.get('maker_timeout_seconds'):
+                o['status_received_at'] = status_received
+                o['fills_verified_at'] = time.time()
+                if 'stream_received_at' in status:
+                    o['stream_received_at'] = status['stream_received_at']
+            if reported_full and total < target and (not pending or pending['reads'] < PRIMARY_TRADE_HISTORY_RECHECKS):
+                o['pending_trade_history'] = dict(order_id=oid, reads=(pending['reads'] if pending else 0) + 1)
+                s.update(reason='primary filled on venue; awaiting matching trade history')
+                self._save(s,'primary_awaiting_trade_history')
+                return False
+            if pending and complete:
+                del o['pending_trade_history']
+                s.pop('reason', None)
             if state=='filled' and not complete:
                 s.update(status='ATTENTION',reason='filled status disagrees with confirmed trade ledger')
-            elif state in ('rejected','canceled','cancelled','expired') or 'canceled' in state:
+                if pending:
+                    self._save(s,'primary_trade_history_incomplete')
+                    return False
+            elif state in ('rejected','badalopxrejected','canceled','cancelled','expired') or 'canceled' in state:
                 s.update(status='ATTENTION',reason=label+' terminal incomplete; no extra hedge or flatten')
             elif complete:s['status']='RUNNING'
             self._save(s,label+'_confirmed_trades')

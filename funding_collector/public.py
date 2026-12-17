@@ -14,6 +14,10 @@ import uuid
 from .domain import Market, Reject
 
 
+class PublicReadUnavailable(Reject):
+    """Public transport unavailable, distinct from invalid market identity or units."""
+
+
 @dataclass(frozen=True)
 class Deployment:
     name: str
@@ -118,9 +122,13 @@ class PublicClient:
                 body = error.read(12 * 1024 * 1024 + 1)
             envelope['body'] = body[:12 * 1024 * 1024].decode('utf-8', errors='replace')
             envelope['body_truncated'] = len(body) > 12 * 1024 * 1024
+            if error.code == 429 or 500 <= error.code < 600:
+                raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject('public GET failed; no synthetic fallback: ' + str(error)) from error
         except (OSError, ValueError, Reject) as error:
             envelope['error'] = type(error).__name__ + ': ' + str(error)
+            if isinstance(error,OSError):
+                raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject('public GET failed; no synthetic fallback: ' + str(error)) from error
         finally:
             envelope['received_at_unix_s'] = time.time()

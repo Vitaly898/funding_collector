@@ -21,7 +21,8 @@ function protocol(deployment,row){
    if(m.data.coin!==symbol||m.data.time<timestamp)throw Error('scope/time');
    const bid=m.data.levels[0][0],ask=m.data.levels[1][0];
    if(![bid.sz,ask.sz].every(x=>Number.isFinite(Number(x))&&Number(x)>0))throw Error('size');
-   timestamp=m.data.time;return {bid:Number(bid.px),ask:Number(ask.px),event:m.data.time};
+    timestamp=m.data.time;return {bid:Number(bid.px),ask:Number(ask.px),event:m.data.time,
+     levels:()=>m.data.levels.map(side=>side.map(x=>[Number(x.px),Number(x.sz)]))};
   }};
  }
  if(['lighter-core-mainnet','lighter-rh-mainnet'].includes(deployment)){
@@ -36,7 +37,8 @@ function protocol(deployment,row){
    if(m.type==='subscribed/order_book'){bids.clear();asks.clear();}
    else if(nonce===null||b.begin_nonce!==nonce||b.nonce<nonce||b.offset<=offset)throw Error('gap');
    apply(bids,b.bids);apply(asks,b.asks);nonce=b.nonce;offset=b.offset;
-   return {bid:Math.max(...bids.keys()),ask:Math.min(...asks.keys()),event:m.timestamp};
+    return {bid:Math.max(...bids.keys()),ask:Math.min(...asks.keys()),event:m.timestamp,
+     levels:()=>[[...bids].sort((a,b)=>b[0]-a[0]),[...asks].sort((a,b)=>a[0]-b[0])]};
   }};
  }
  if(deployment==='aster-mainnet'){
@@ -44,7 +46,7 @@ function protocol(deployment,row){
   return {url:'wss://fstream.asterdex.com/ws/'+symbol.toLowerCase()+'@bookTicker',read(m){
    if(m.e!=='bookTicker')return null;
    if(m.s!==symbol||!Number.isSafeInteger(m.u)||m.u<=sequence||!(Number(m.B)>0)||!(Number(m.A)>0))throw Error('BBO scope/sequence');
-   sequence=m.u;return {bid:Number(m.b),ask:Number(m.a),event:m.E};
+    sequence=m.u;return {bid:Number(m.b),ask:Number(m.a),event:m.E,levels:()=>[[[Number(m.b),Number(m.B)]],[[Number(m.a),Number(m.A)]]]};
   }};
  }
  if(deployment==='extended-mainnet-starknet'){
@@ -53,12 +55,12 @@ function protocol(deployment,row){
    if(!m.data)return null;
    if(m.type!=='SNAPSHOT'||m.data.m!==symbol||!Number.isSafeInteger(m.seq)||(sequence!==null&&m.seq!==sequence+1))throw Error('snapshot sequence');
    const b=m.data.b,a=m.data.a;if(b.length!==1||a.length!==1||!(Number(b[0].q)>0)||!(Number(a[0].q)>0))throw Error('BBO');
-   sequence=m.seq;return {bid:Number(b[0].p),ask:Number(a[0].p),event:m.ts};
+    sequence=m.seq;return {bid:Number(b[0].p),ask:Number(a[0].p),event:m.ts,levels:()=>[[[Number(b[0].p),Number(b[0].q)]],[[Number(a[0].p),Number(a[0].q)]]]};
   }};
  }
  throw Error('unsupported');
 }
-function createPriceStream({client,onChange,WebSocket:Socket=root.WebSocket,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout}){
+function createPriceStream({client,onChange,depth=false,WebSocket:Socket=root.WebSocket,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout}){
  let active=false,visible=true;const legs=[{},{}];
  const eligible=l=>active&&visible&&client.authenticated&&l.row?.supported===true;
  function emit(n,state){onChange(n,state);}
@@ -72,13 +74,23 @@ function createPriceStream({client,onChange,WebSocket:Socket=root.WebSocket,now=
   try{l.protocol=protocol(l.deployment,l.row);s=new Socket(l.protocol.url);l.socket=s;
    l.stale=setTimer(failed,MAX_AGE);
    s.onopen=()=>{if(!current())return;if(l.protocol.subscribe)s.send(JSON.stringify(l.protocol.subscribe));const ping=()=>{if(!current())return;if(l.protocol.ping)s.send(JSON.stringify(l.protocol.ping));l.ping=setTimer(ping,30000);};l.ping=setTimer(ping,30000);};
-   s.onmessage=e=>{if(!current())return;try{const m=JSON.parse(e.data);if(m.error)throw Error('exchange');const reply=l.protocol.reply?.(m);if(reply)s.send(JSON.stringify(reply));const d=l.protocol.read(m);if(!d)return;const t=now();if(!Number.isFinite(d.event)||t-d.event>MAX_AGE||d.event>t+5000)throw Error('stale');const data={bid:d.bid,ask:d.ask,observed:Math.min(t,d.event)};if(!validBook(data,t))throw Error('book');l.attempt=0;clearTimer(l.stale);l.stale=setTimer(failed,Math.max(1,MAX_AGE-(t-data.observed)));emit(n,{status:'ready',data});}catch{failed();}};
+   s.onmessage=e=>{if(!current())return;try{const m=JSON.parse(e.data);if(m.error)throw Error('exchange');const reply=l.protocol.reply?.(m);if(reply)s.send(JSON.stringify(reply));const d=l.protocol.read(m);if(!d)return;const t=now();if(!Number.isFinite(d.event)||t-d.event>MAX_AGE||d.event>t+5000)throw Error('stale');const data={bid:d.bid,ask:d.ask,observed:Math.min(t,d.event)};if(!validBook(data,t))throw Error('book');if(depth)data.levels=d.levels();l.attempt=0;clearTimer(l.stale);l.stale=setTimer(failed,Math.max(1,MAX_AGE-(t-data.observed)));emit(n,{status:'ready',data});}catch{failed();}};
    s.onclose=s.onerror=failed;
   }catch{emit(n,{status:'error'});}
  }
  function restart(n){const l=legs[n];cancel(l);l.attempt=0;emit(n,{status:'idle'});connect(n);}
  return {select(n,deployment,row){Object.assign(legs[n],{deployment,row});restart(n);},setActive(v){if(active===v)return;active=v;legs.forEach((_,n)=>restart(n));},setVisible(v){if(visible===v)return;visible=v;legs.forEach((_,n)=>restart(n));},reset(){active=false;legs.forEach((l,n)=>{cancel(l);l.row=null;emit(n,{status:'idle'});});}};
 }
-const api={createPriceStream,compactPriceText};
+ function closeVwap(book,buy,quantity,now=Date.now()){
+  if(!(quantity>0)||!validBook(book,now)||now-book.observed>3000)return null;
+  let left=quantity,notional=0;
+  for(const [price,size] of book.levels?.[buy?1:0]||[]){
+   if(!Number.isFinite(price)||!Number.isFinite(size)||price<=0||size<=0)return null;
+   const take=Math.min(left,size);notional+=price*take;left-=take;
+   if(left<=Number.EPSILON*quantity)return notional/quantity;
+  }
+  return null;
+ }
+ const api={createPriceStream,compactPriceText,closeVwap};
 if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.FundingPrices=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

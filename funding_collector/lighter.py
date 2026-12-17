@@ -11,6 +11,36 @@ import re
 from .domain import Instrument, Book, Reject, number
 
 
+def market_ioc_bound(market, quantity, side):
+    """Widest Lighter wire price allowed by uint32 ticks and market notional rules."""
+    from fractions import Fraction
+    from math import ceil, floor
+    quote_per_tick = Fraction(quantity) * Fraction(market.price_step)
+    if side == 'buy':
+        ticks = min(2**32 - 1, floor(Fraction(market.order_quote_limit) / quote_per_tick))
+    elif side == 'sell':
+        ticks = max(1, ceil(Fraction(market.min_quote) / quote_per_tick))
+    else:
+        raise Reject('invalid side')
+    if not 1 <= ticks < 2**32:
+        raise Reject('no valid Lighter market order price')
+    price = ticks * market.price_step
+    market.validate(quantity, price)
+    return price
+
+
+class LighterInstrument(Instrument):
+    def market_ioc_price(self, quantity, side, executable_price):
+        # Lighter requires a price even for MARKET/IOC. Use the last level
+        # needed for this quantity; the wire maximum is only a validation bound.
+        price = number(executable_price, True)
+        bound = market_ioc_bound(self, quantity, side)
+        if (price > bound if side == 'buy' else price < bound) or price >= 2**32 * self.price_step:
+            raise Reject('Lighter executable price outside market order bounds')
+        self.validate(quantity, price)
+        return price
+
+
 def normalize_market(raw):
     symbol=raw.get('symbol')
     if not isinstance(symbol,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,29}',symbol):
@@ -29,7 +59,7 @@ def normalize_market(raw):
     market_id=integer(raw['market_id'])
     if not 0 <= size_decimals <= 18 or not 0 <= price_decimals <= 18:
         raise Reject('unsupported decimal precision')
-    return Instrument(raw['symbol'], market_id, raw.get('base_asset', raw['symbol']),
+    return LighterInstrument(raw['symbol'], market_id, raw.get('base_asset', raw['symbol']),
                       raw.get('quote_asset', 'USD'), raw.get('contract_type', 'linear_perpetual'),
                       raw.get('quantity_unit', 'base'), raw.get('multiplier', '1'), True,
                       Decimal(10) ** -size_decimals, Decimal(10) ** -price_decimals,

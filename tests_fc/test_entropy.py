@@ -83,7 +83,7 @@ class EntropyAdapterTests(unittest.TestCase):
         dexs, spot = inputs()
         book = {'coin': 'io:NVDA', 'time': 1000000, 'levels': [
             [{'px': '159.99', 'sz': '2', 'n': 1}], [{'px': '160.01', 'sz': '2', 'n': 1}]]}
-        with tempfile.TemporaryDirectory() as root, patch.object(e.EntropyPublicClient, 'info',
+        with tempfile.TemporaryDirectory() as root, patch.object(e.time, 'time', return_value=1001), patch.object(e.EntropyPublicClient, 'info',
                 side_effect=[(dexs,1000), (spot,1000), (metadata(),1000), (book,1000)]) as info:
             adapter = e.EntropyPublicAdapter(root)
             market, depth, provenance = adapter.snapshot('io:NVDA')
@@ -102,10 +102,52 @@ class EntropyAdapterTests(unittest.TestCase):
             with self.assertRaises(Reject): market.validate('1','160.011')
             with self.assertRaises(Reject): market.validate('0.0001','160')
         for coin, extras in [('io:NVDA',{'isDelisted':True})]:
-            with self.subTest(coin=coin), tempfile.TemporaryDirectory() as root, patch.object(e.EntropyPublicClient,'info',
+            with self.subTest(coin=coin), tempfile.TemporaryDirectory() as root, patch.object(e.time, 'time', return_value=1001), patch.object(e.EntropyPublicClient,'info',
                     side_effect=[(dexs,1000),(spot,1000),(metadata(coin,**extras),1000)]) as info:
                 with self.assertRaises(Reject): e.EntropyPublicAdapter(root).snapshot(coin)
                 self.assertEqual(info.call_count,3)  # Reject unknown units BEFORE book fetch.
+
+    def test_metadata_shared_between_adapters_without_reusing_book(self):
+        import tempfile
+        from unittest.mock import patch
+        from funding_collector import entropy as e
+        dexs, spot = inputs()
+        book = {'coin': 'io:NVDA', 'levels': [
+            [{'px': '159.99', 'sz': '2'}], [{'px': '160.01', 'sz': '2'}]]}
+        with tempfile.TemporaryDirectory() as root, patch.object(e.time, 'time', return_value=1001) as clock:
+            with patch.object(e.EntropyPublicClient, 'info', side_effect=[
+                (dexs, 1000), (spot, 1000), (metadata(), 1000),
+                (dict(book, time=1001000), 1001), (dict(book, time=1020000), 1020),
+            ]) as info:
+                self.assertEqual(e.EntropyPublicAdapter(root).snapshot('io:NVDA')[1].observed_at, 1001)
+                clock.return_value = 1020
+                _, depth, provenance = e.EntropyPublicAdapter(root).snapshot('io:NVDA')
+                self.assertEqual(depth.observed_at, 1020)
+                self.assertEqual(provenance['metadata_observed_at_unix_s'], 1000)
+                self.assertEqual([call.args[0]['type'] for call in info.call_args_list],
+                                 ['perpDexs', 'spotMeta', 'metaAndAssetCtxs', 'l2Book', 'l2Book'])
+
+    def test_metadata_429_backs_off_without_serving_expired_sample(self):
+        import tempfile
+        from unittest.mock import patch
+        from funding_collector import entropy as e
+        dexs, spot = inputs()
+        with tempfile.TemporaryDirectory() as root, patch.object(e.time, 'time', return_value=1000) as clock:
+            with patch.object(e.EntropyPublicClient, 'info', side_effect=[
+                (dexs, 1000), (spot, 1000), (metadata(), 1000), e.InfoRateLimited('20'),
+                (dexs, 1082), (spot, 1082), (metadata(), 1082),
+            ]) as info:
+                self.assertEqual(e.EntropyPublicAdapter(root)._metadata()[-1], 1000)
+                clock.return_value = 1061
+                with self.assertRaises(e.InfoRateLimited):
+                    e.EntropyPublicAdapter(root)._metadata()
+                clock.return_value = 1080
+                with self.assertRaises(e.InfoRateLimited):
+                    e.EntropyPublicAdapter(root)._metadata()
+                self.assertEqual(info.call_count, 4)
+                clock.return_value = 1082
+                self.assertEqual(e.EntropyPublicAdapter(root)._metadata()[-1], 1082)
+                self.assertEqual(info.call_count, 7)
 
 
 class EntropyIntegrationTests(unittest.TestCase):
@@ -166,7 +208,7 @@ class EntropyCatalogTests(unittest.TestCase):
         raw = metadata()
         raw[0]['universe'] += [dict(name='io:ANTH',szDecimals=3),dict(name='io:OLD',szDecimals=2,isDelisted=True)]
         raw[1] += [{},{}]
-        with tempfile.TemporaryDirectory() as root, patch.object(e.EntropyPublicClient,'info',
+        with tempfile.TemporaryDirectory() as root, patch.object(e.time, 'time', return_value=1001), patch.object(e.EntropyPublicClient,'info',
                 side_effect=[(dexs,1000),(spot,1000),(raw,1000)]):
             data = e.EntropyPublicAdapter(root).catalog()
             self.assertEqual(data['own_dex'],'io')

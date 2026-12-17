@@ -41,6 +41,33 @@ def configure_execution_logging():
     logger.setLevel(logging.INFO)
 
 
+def emit_unknown_lookup(state, leg, deployment):
+    """Keep actual order/account identifiers in the scoped local worker journal."""
+    try:
+        order = state['orders'][leg]
+        observation = order['last_lookup']
+        record = dict(timestamp=observation['at'], event='order_lookup_miss',
+                      task_ref=hashlib.sha256(state['intent']['id'].encode()).hexdigest(),
+                      step=state.get('step'), leg=leg, deployment=deployment,
+                      method='orderStatus', lookup_key=observation['key'], reason_code='unknownOid',
+                      has_ack_order_id=order.get('order_id') is not None,
+                      since_ack_ms=observation['since_ack_ms'], duration_ms=observation['duration_ms'])
+        logging.getLogger('funding_collector.execution').warning(json.dumps(record,separators=(',',':')))
+    except Exception:
+        pass
+
+
+def emit_entry_check(task, step, reason, spread_bps, minimum_bps):
+    try:
+        record = dict(timestamp=time.time(), event='entry_spread_check', stage='entry',
+                      task_ref=hashlib.sha256(task.encode()).hexdigest(), step=step,
+                      reason_code=reason, spread_bps=None if spread_bps is None else str(spread_bps),
+                      minimum_bps=str(minimum_bps))
+        logging.getLogger('funding_collector.execution').info(json.dumps(record, separators=(',', ':')))
+    except Exception:
+        pass
+
+
 LIFECYCLE = {
     'preflight_started': ('preflight', 'started', False),
     'preflight_succeeded': ('preflight', 'succeeded', False),

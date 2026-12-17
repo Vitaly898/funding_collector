@@ -81,6 +81,58 @@ def test_catalog_resolves_dynamic_ids_and_both_primary_directions(tmp_path):
     for bad in ['NaN','-1','101']:
         with pytest.raises(Reject):d.quote(HL,CORE,'ETH',offset_pct=bad)
 
+
+def test_round_trip_preview_uses_full_depth_in_both_directions_without_changing_pair_quote(tmp_path):
+    from funding_collector.live_markets import MarketDirectory
+
+    def with_distinct_books(root,deployment):
+        adapter=adapters(root,deployment)
+        snapshot=adapter.snapshot
+        if deployment==HL:
+            def levels(symbol):
+                market,original,extra=snapshot(symbol)
+                return market,Book(dict(
+                    bids=[dict(price='3004',remaining_base_amount='1'),dict(price='3002',remaining_base_amount='5')],
+                    asks=[dict(price='3006',remaining_base_amount='1'),dict(price='3008',remaining_base_amount='5')],
+                ),original.observed_at),extra
+            adapter.snapshot=levels
+        return adapter
+
+    directory=MarketDirectory(tmp_path,factory=with_distinct_books)
+    quote=directory.quote(HL,CORE,'ETH',side='sell',preview_quantity='2')
+    preview=quote['round_trip']
+    assert preview['short']==dict(mid='3005',entry='3003',close='3007')
+    assert preview['long']==dict(mid='3000',entry='3001',close='2999')
+    reverse=directory.quote(HL,CORE,'ETH',side='buy',preview_quantity='2')['round_trip']
+    assert reverse['long']['entry']=='3007'
+    assert directory.quote(HL,CORE,'ETH',preview_quantity='7')['round_trip']['status']=='insufficient_depth'
+    assert 'round_trip' not in directory.quote(HL,CORE,'ETH')
+    assert MarketDirectory._round_trip([book(time.time()-4),book(time.time())],'buy','1')['status']=='stale_book'
+
+
+def test_dollar_sizing_rounds_orders_to_the_common_lot_without_a_dust_order(tmp_path):
+    from decimal import Decimal
+    from funding_collector.live_markets import MarketDirectory
+
+    def uneven_steps(root,deployment):
+        adapter=adapters(root,deployment)
+        snapshot=adapter.snapshot
+        def custom_snapshot(symbol):
+            market,original,extra=snapshot(symbol)
+            market.size_step=Decimal('0.02' if deployment==HL else '0.03')
+            return market,original,extra
+        adapter.snapshot=custom_snapshot
+        return adapter
+
+    directory=MarketDirectory(tmp_path,factory=uneven_steps)
+    quote=directory.quote(HL,CORE,'ETH',preview_notional='400',order_notional='200')
+    assert quote['sizing']['status']=='ready'
+    assert quote['sizing']['quantity']=='0.12' and quote['sizing']['order_quantity']=='0.06'
+    assert quote['round_trip']['quantity']=='0.12'
+    assert directory.quote(HL,CORE,'ETH',preview_notional='410',order_notional='200')['sizing']['status']=='remainder_below_minimum'
+    assert directory.quote(HL,CORE,'ETH',preview_notional='400',order_notional='500')['sizing']['status']=='order_above_total'
+    assert directory.quote(HL,CORE,'ETH',preview_notional='100')['sizing']['status']=='below_minimum'
+
 @pytest.mark.parametrize('pair',[(HL,HL),(CORE,CORE),('evil',CORE)])
 def test_unsupported_deployments_fail_before_transport(tmp_path,pair):
     from funding_collector.live_markets import MarketDirectory

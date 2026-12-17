@@ -77,7 +77,8 @@ def test_real_service_check_launch_worker_ignores_fees_inventory_age_and_shallow
         for index in range(2):
             p.done.add(p.calls[index].client_id)
             wait_for(lambda:len(h.calls)==index+1)
-            assert h.calls[index].quantity==D('.1') and h.calls[index].price==D('101')
+            # RH/Core market sells use the venue minimum notional, not the snapshot bid.
+            assert h.calls[index].quantity==D('.1') and h.calls[index].price==D('10')
             if index==0:
                 time.sleep(.25);assert len(p.calls)==1
             h.done.add(h.calls[index].client_id)

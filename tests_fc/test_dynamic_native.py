@@ -35,7 +35,7 @@ from tests_fc.test_live_markets import HL, CORE
 from tests_fc.test_supervised import config
 
 
-def dynamic_adapters(root, deployment):
+def dynamic_adapters(root, deployment, symbol='DOGE', bid='2.49', ask='2.51'):
     from funding_collector.hyperliquid import HyperliquidPublicAdapter
     from funding_collector.lighter import LighterPublicAdapter
     now=time.time()
@@ -51,10 +51,10 @@ def dynamic_adapters(root, deployment):
         adapter.client.info=info
         return adapter
     adapter=LighterPublicAdapter('rh' if deployment=='lighter-rh-mainnet' else 'core',root)
-    raw=dict(code=200,order_book_details=[dict(symbol='DOGE',market_id=77,market_type='perp',status='active',supported_size_decimals=2,supported_price_decimals=2,min_base_amount='0.01',min_quote_amount='10')])
+    raw=dict(code=200,order_book_details=[dict(symbol=symbol,market_id=77,market_type='perp',status='active',supported_size_decimals=2,supported_price_decimals=2,min_base_amount='0.01',min_quote_amount='10')])
     def get(route,**kwargs):
         if route=='orderBookDetails':return raw,now
-        return dict(code=200,bids=[dict(price='2.49',remaining_base_amount='100')],asks=[dict(price='2.51',remaining_base_amount='100')]),now
+        return dict(code=200,bids=[dict(price=bid,remaining_base_amount='100')],asks=[dict(price=ask,remaining_base_amount='100')]),now
     adapter.client.get=get
     return adapter
 

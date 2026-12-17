@@ -81,7 +81,8 @@ def main():
       page.locator('#tab-trade').click();page.locator('#new-strategy').click()
       for n,symbol in enumerate(symbols):
        expect(page.locator(f'#pair-select-{n} option[value="{symbol}"]')).to_be_enabled();page.locator(f'#pair-select-{n}').select_option(symbol)
-      page.locator('#config [name=quantity]').fill('.02');page.locator('#config [name=per_order_step]').fill('.02')
+       budget='60.42' if pair[1]==ASTER else '60.22'
+       page.locator('#config [name=notional_usd]').fill(budget);page.locator('#config [name=order_notional_usd]').fill(budget)
       with page.expect_response('**/api/live/quote') as quote_response:page.locator('#quote').click()
       assert quote_response.value.status==200
       quote=quote_response.value.json()

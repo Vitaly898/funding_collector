@@ -5,6 +5,7 @@ Economic correspondence across independently selected contracts is operator-owne
 """
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
+import fcntl
 import json
 import math
 from pathlib import Path
@@ -14,13 +15,23 @@ import urllib.error
 import urllib.request
 import uuid
 from .domain import Instrument, Book, Reject, number
-from .public import NoRedirect
+from .public import NoRedirect, PublicReadUnavailable
 
 INFO_URL = 'https://api.hyperliquid.xyz/info'
 USDC_TOKEN_ID = '0x6d1e7cde53ba9467b783cb7c530ce054'
 EQUITY_SOURCE = 'https://docs.entropy.io/asset-directory/equity-assets'
 UNITS_SOURCE = 'https://docs.entropy.io/market-types/equity-perpetuals'
 LIGHTER_SOURCE = 'https://docs.lighter.xyz/trading/real-world-assets-rwas/market-specifications'
+METADATA_MAX_AGE = 60
+METADATA_RETRY_DELAY = 15
+
+
+class InfoRateLimited(PublicReadUnavailable):
+    def __init__(self, retry_after):
+        super().__init__('public info rate limited')
+        self.retry_after = retry_after
+
+
 def contract_identity(coin):
     if not isinstance(coin,str) or not re.fullmatch(r'io:[A-Z0-9_.-]{1,30}',coin):
         raise Reject('exact Entropy io contract required')
@@ -95,9 +106,15 @@ class EntropyPublicClient:
             envelope.update(status=error.code, headers=dict(error.headers),
                 body=body[:self.MAX_BODY].decode('utf-8', errors='replace'),
                 body_truncated=len(body) > self.MAX_BODY, error='HTTPError')
+            if error.code == 429:
+                raise InfoRateLimited(error.headers.get('Retry-After')) from error
+            if 500 <= error.code < 600:
+                raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject(self.venue + ' public HTTP error: ' + str(error.code)) from error
         except (OSError, ValueError, Reject) as error:
             envelope['error'] = type(error).__name__ + ': ' + str(error)
+            if isinstance(error,OSError):
+                raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject(self.venue + ' public read failed; no synthetic fallback: ' + str(error)) from error
         finally:
             envelope['received_at_unix_s'] = time.time()
@@ -139,7 +156,24 @@ def resolve_contract(meta_context, dexs, spot, coin):
                 units_sources=[EQUITY_SOURCE, UNITS_SOURCE])
 
 
-class EntropyInstrument(Instrument):
+class HyperCoreInstrument(Instrument):
+    def price_tick(self, price):
+        tick = max(self.price_step, Decimal(1).scaleb(-(6 - self.sz_decimals)))
+        if price != price.to_integral_value():
+            tick = max(tick, Decimal(1).scaleb(min(0, price.adjusted() - 4)))
+        return tick
+
+    def market_ioc_price(self, quantity, side, executable_price):
+        # HyperCore represents a market order as a marketable limit IOC.
+        # Follow the SDK market convention, including for HIP-3 perp precision.
+        from hyperliquid.exchange import Exchange
+        slip = number(Exchange.DEFAULT_SLIPPAGE)
+        price = executable_price * (1 + slip if side == 'buy' else 1 - slip)
+        tick = self.price_tick(price)
+        return (price / tick).to_integral_value() * tick
+
+
+class EntropyInstrument(HyperCoreInstrument):
     def __init__(self, contract):
         if contract['is_delisted'] or not contract['units_verified']:
             raise Reject('Entropy delisted or unverified underlying/price units; no compatible hedge')
@@ -179,15 +213,51 @@ class EntropyPublicAdapter:
         self.client = EntropyPublicClient(artifacts)
 
     def _metadata(self):
-        dexs,da=self.client.info({'type':'perpDexs'})
-        spot,sa=self.client.info({'type':'spotMeta'})
-        meta,ma=self.client.info({'type':'metaAndAssetCtxs','dex':'io'})
-        return dexs,spot,meta,min(da,sa,ma)
+        # Preflight and both signer processes use the same public artifact directory.
+        # Lock only the catalog refresh; live order books are always fetched separately.
+        root = self.client.artifacts
+        path = root / 'entropy-metadata.cache'
+        pending = path.with_suffix('.pending')
+        with (root / 'entropy-metadata.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                cached = json.loads(path.read_text())
+            except (FileNotFoundError, ValueError):
+                cached = {}
+            if not isinstance(cached, dict):
+                cached = {}
+            now = time.time()
+            sample = cached.get('sample')
+            if (isinstance(sample, list) and len(sample) == 4 and type(sample[-1]) in (int, float)
+                    and 0 <= now - sample[-1] <= METADATA_MAX_AGE):
+                return tuple(sample)
+            retry_at = cached.get('retry_at')
+            if type(retry_at) in (int, float) and now < retry_at:
+                raise InfoRateLimited(None)
+            try:
+                dexs, da = self.client.info({'type': 'perpDexs'})
+                spot, sa = self.client.info({'type': 'spotMeta'})
+                meta, ma = self.client.info({'type': 'metaAndAssetCtxs', 'dex': 'io'})
+            except InfoRateLimited as error:
+                now = time.time()
+                try:
+                    retry_after = error.retry_after
+                    retry_at = (now + int(retry_after) if retry_after.isdecimal()
+                                else parsedate_to_datetime(retry_after).timestamp())
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    retry_at = now + METADATA_RETRY_DELAY
+                pending.write_text(json.dumps({'retry_at': max(now + 1, retry_at)}))
+                pending.replace(path)
+                raise
+            sample = (dexs, spot, meta, min(da, sa, ma))
+            if not 0 <= time.time() - sample[-1] <= METADATA_MAX_AGE:
+                raise PublicReadUnavailable('stale Entropy metadata')
+            pending.write_text(json.dumps({'sample': sample}))
+            pending.replace(path)
+            return sample
 
     def catalog(self):
-        dexs, dex_at = self.client.info({'type': 'perpDexs'})
-        spot, spot_at = self.client.info({'type': 'spotMeta'})
-        meta, meta_at = self.client.info({'type': 'metaAndAssetCtxs', 'dex': 'io'})
+        dexs, spot, meta, observed_at = self._metadata()
         markets = [resolve_contract(meta, dexs, spot, row['name']) for row in meta[0]['universe']]
         for row in markets:
             row['pairing_status'] = ('REFUSED_DELISTED' if row['is_delisted'] else
@@ -195,16 +265,14 @@ class EntropyPublicAdapter:
         return dict(own_dex='io', venue='entropy', total=len(markets), markets=markets,
             active_count=sum(not m['is_delisted'] for m in markets),
             reviewed_unit_count=sum(m['units_verified'] and not m['is_delisted'] for m in markets),
-            observed_at_unix_s=min(dex_at,spot_at,meta_at), trading_enabled=False,
+            observed_at_unix_s=observed_at, trading_enabled=False,
             scope='own io deployment only; NOT every market aggregated by Entropy frontend',
             warning='Reviewed units are not a liquidity/hedge recommendation. Countervenue exact contract and fresh depth required.')
 
     def snapshot(self, symbol):
         if not isinstance(symbol, str) or not re.fullmatch(r'io:[A-Z0-9_.-]{1,30}', symbol):
             raise Reject('Entropy requires exact io:COIN; no generic Hyperliquid symbol')
-        dexs, dex_at = self.client.info({'type': 'perpDexs'})
-        spot, spot_at = self.client.info({'type': 'spotMeta'})
-        meta, meta_at = self.client.info({'type': 'metaAndAssetCtxs', 'dex': 'io'})
+        dexs, spot, meta, metadata_at = self._metadata()
         contract = resolve_contract(meta, dexs, spot, symbol)
         market = EntropyInstrument(contract)  # Fail before book if units unknown.
         raw, receipt_at = self.client.info({'type': 'l2Book', 'coin': symbol})
@@ -213,7 +281,7 @@ class EntropyPublicAdapter:
         event = raw.get('time')
         if type(event) is not int or event <= 0 or event / 1000 > receipt_at + 5:
             raise Reject('Entropy book event timestamp invalid/future')
-        at = min(receipt_at, event / 1000, dex_at, spot_at, meta_at)
+        at = min(receipt_at, event / 1000)
         levels = raw['levels']
         if len(levels) != 2:
             raise Reject('Entropy book requires bids and asks')
@@ -222,13 +290,14 @@ class EntropyPublicAdapter:
         return market, Book(normalized, at), dict(
             base_url=INFO_URL, dex='io', asset_id=contract['asset_id'],
             book_observed_at_unix_s=at, book_age_seconds_at_preview=time.time() - at,
+            metadata_observed_at_unix_s=metadata_at,
             exchange_event_timestamp=event, collateral_asset='USDC', collateral_token_id=USDC_TOKEN_ID,
             price_unit=contract['price_unit'], underlying_id=contract['underlying_id'],
             multiplier='1', units_sources=contract['units_sources'],
             context=contract['context'], funding_interval_seconds=3600,
             funding_unit=contract['funding_unit'], margin=contract['raw'].get('marginMode',
                 'isolated' if contract['raw'].get('onlyIsolated') else 'cross available'),
-            freshness_basis='minimum of book exchange time, metadata and conservative HTTP Date/Age; no stale fallback',
+            freshness_basis='book exchange time and conservative HTTP Date/Age; separate bounded metadata cache',
             fees='explicit user assumptions; tier not read; no builder attribution or approvals',
             public_status='public connected / private disabled',
             market_execution='LIMIT GTC/ALO; MARKET means protected aggressive LIMIT IOC, partial or no fill possible')

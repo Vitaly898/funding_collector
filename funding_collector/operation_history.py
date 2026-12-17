@@ -6,11 +6,22 @@ A shared reservation commits before the local write-ahead reservation: a crash
 may consume a nonce without sending, but can never make it reusable.
 """
 import json
+import hashlib
+import fcntl
 import os
 from pathlib import Path
 import sqlite3
 import stat
+from contextlib import contextmanager
 from .domain import Reject
+
+
+STRATEGY_DIRECTORY = 'live-strategies'
+
+
+def account_history_root(journal):
+    root = Path(journal).parent
+    return root.parent.parent if root.parent.name == STRATEGY_DIRECTORY else root
 
 
 class NonceHistory:
@@ -29,39 +40,52 @@ class NonceHistory:
         finally:os.close(fd)
         self.db=sqlite3.connect(path)
         self.scope=json.dumps(identity.nonce_scope)
+        name=hashlib.sha256(self.scope.encode()).hexdigest()
+        self.writer_lock=folder/f'{name}.lock'
         try:
             self.db.execute('PRAGMA synchronous=FULL')
             self.db.execute('CREATE TABLE IF NOT EXISTS nonces (scope TEXT PRIMARY KEY, last INTEGER NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS reserved (scope TEXT, id TEXT, PRIMARY KEY(scope,id))')
             self.db.execute('CREATE TABLE IF NOT EXISTS client_map (scope TEXT, n INTEGER, id TEXT, PRIMARY KEY(scope,n), UNIQUE(scope,id))')
-            self.db.execute('INSERT OR IGNORE INTO nonces VALUES (?,-1)',(self.scope,))
             # Read old evidence without rebinding or resetting its immutable grant.
             paths=[root/f'signer-{n}'/'orders.sqlite3' for n in (0,1)]
             paths+=list((root/'archives').glob('*/signer-*/orders.sqlite3'))
+            evidence=[]
             for source in paths:
-                if source.exists():self._import(source)
+                if source.exists():
+                    snapshot=self._read_evidence(source)
+                    if snapshot is not None:evidence.append(snapshot)
+            self.db.execute('INSERT OR IGNORE INTO nonces VALUES (?,-1)',(self.scope,))
+            for snapshot in evidence:self._import(snapshot)
             self.db.commit()
         except BaseException:
             self.db.close();raise
 
-    def _import(self,path):
+    def _read_evidence(self,path):
         if path.is_symlink():raise Reject('unsafe historical nonce journal')
         source=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)
         try:
+            source.execute('BEGIN')
             if source.execute('PRAGMA quick_check').fetchone()!=('ok',):raise Reject('corrupt historical nonce journal')
             row=source.execute('SELECT value,nonce FROM scope WHERE id=1').fetchone()
             if row is None:raise Reject('missing historical nonce scope')
             if row[0]!=self.scope:return
-            self.db.execute('UPDATE nonces SET last=MAX(last,?) WHERE scope=?',(row[1],self.scope))
-            self.db.executemany('INSERT OR IGNORE INTO reserved VALUES (?,?)',((self.scope,r[0]) for r in source.execute('SELECT id FROM orders')))
-            if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_map'").fetchone():
-                for n,ident in source.execute('SELECT n,id FROM client_map'):
-                    old=self.db.execute('SELECT n FROM client_map WHERE scope=? AND id=?',(self.scope,ident)).fetchone()
-                    if old is not None and old!=(n,):raise Reject('historical wire identity changed')
-                    collision=self.db.execute('SELECT id FROM client_map WHERE scope=? AND n=?',(self.scope,n)).fetchone()
-                    if collision is not None and collision!=(ident,):raise Reject('historical wire identity collision')
-                    self.db.execute('INSERT OR IGNORE INTO client_map VALUES (?,?,?)',(self.scope,n,ident))
+            orders=source.execute('SELECT id FROM orders').fetchall()
+            has_map=source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_map'").fetchone()
+            clients=source.execute('SELECT n,id FROM client_map').fetchall() if has_map else []
+            return row[1],orders,clients
         finally:source.close()
+
+    def _import(self,snapshot):
+        last,orders,clients=snapshot
+        self.db.execute('UPDATE nonces SET last=MAX(last,?) WHERE scope=?',(last,self.scope))
+        self.db.executemany('INSERT OR IGNORE INTO reserved VALUES (?,?)',((self.scope,ident) for ident, in orders))
+        for n,ident in clients:
+            old=self.db.execute('SELECT n FROM client_map WHERE scope=? AND id=?',(self.scope,ident)).fetchone()
+            if old is not None and old!=(n,):raise Reject('historical wire identity changed')
+            collision=self.db.execute('SELECT id FROM client_map WHERE scope=? AND n=?',(self.scope,n)).fetchone()
+            if collision is not None and collision!=(ident,):raise Reject('historical wire identity collision')
+            self.db.execute('INSERT OR IGNORE INTO client_map VALUES (?,?,?)',(self.scope,n,ident))
 
     def reserve(self, ident, nonce, *, monotonic=False):
         try:
@@ -87,5 +111,18 @@ class NonceHistory:
             else:n=row[0]
             self.db.commit();return n
         except BaseException:self.db.rollback();raise
+
+    @contextmanager
+    def transaction_writer(self):
+        """Serialize nonce fetch, reservation and send for a shared signing key."""
+        fd=os.open(self.writer_lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        try:
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode&0o077 or info.st_uid!=os.getuid():
+                raise Reject('unsafe nonce writer lock')
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def close(self):self.db.close()

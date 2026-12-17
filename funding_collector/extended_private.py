@@ -188,10 +188,14 @@ class ExtendedPrivate:
         from aiohttp import ClientTimeout
         from x10.models.http import WrappedApiResponseModel
         allowed = {'user/account/info', 'user/positions', 'user/orders', 'user/trades',
-                   'user/fees', 'info/markets'}
+                   'user/fees', 'info/markets','user/leverage'}
         if not ((method == 'GET' and (route in allowed or re.fullmatch(
                 r'user/orders/external/0x[0-9a-f]{32}', route)))
-                or (method == 'POST' and route == 'user/order')):
+                or (method == 'POST' and route == 'user/order')
+                or (method == 'PATCH' and route == 'user/leverage' and set(payload or {})=={'market','leverage'}
+                    and payload['market']==self.instrument.symbol)
+                or (method == 'DELETE' and route == 'user/order' and set(params or {}) == {'externalId'}
+                    and re.fullmatch(r'0x[0-9a-f]{32}',params['externalId']))):
             raise Reject('Extended route not permitted')
         try:
             async with asyncio.timeout(self.timeout):
@@ -209,6 +213,8 @@ class ExtendedPrivate:
                         if size > 2_000_000: raise Reject('Extended response too large')
                         chunks.append(chunk)
                     raw = json.loads(b''.join(chunks))
+                    if method in ('DELETE','PATCH') and isinstance(raw,dict) and raw.get('status')=='OK' and not raw.get('error'):
+                        return None  # acknowledgement only
                     if (not isinstance(raw, dict) or raw.get('status') != 'OK'
                             or raw.get('error') is not None or raw.get('data') is None):
                         raise Reject('Extended missing or failed response')
@@ -217,7 +223,8 @@ class ExtendedPrivate:
                     if route == 'user/trades':
                         for row in raw['data']:
                             if any(row.get(k, 'USD') != 'USD' for k in ('feeCurrency','feeAsset')):
-                                raise Reject('Extended fill fee currency mismatch')
+                                if not self.authority.independent:raise Reject('Extended fill fee currency mismatch')
+                                row['fee']=None
                     return WrappedApiResponseModel[model].model_validate(raw)
         except asyncio.CancelledError:
             raise
@@ -292,10 +299,21 @@ class ExtendedPrivate:
             intent = json.loads(known[0])
             if (number(intent['quantity']) != qty or number(intent['price']) != row.price
                     or intent['side'].upper() != str(row.side) or intent['kind'] != str(row.type)
-                    or row.reduce_only or row.post_only != (intent['kind'] == 'LIMIT')
+                    or row.reduce_only != (intent['reduce_only']=='True') or row.post_only != (intent['kind'] == 'LIMIT')
                     or str(row.time_in_force) != ('GTT' if intent['kind'] == 'LIMIT' else 'IOC')):
                 raise Reject('Extended recovered order differs from durable intent')
         return filled
+
+    async def leverage_state(self,target):
+        from x10.models.account import AccountLeverageModel
+        from .leverage import observation
+        symbol=self.instrument.symbol
+        response=await self._request('GET','user/leverage',list[AccountLeverageModel],params={'market':symbol})
+        if len(response.data)!=1 or response.data[0].market!=symbol:raise Reject('Extended market leverage unavailable')
+        return observation(response.data[0].leverage,self.market.raw['tradingConfig']['maxLeverage'],'venue',target)
+
+    async def set_leverage(self,target,mode):
+        await self._request('PATCH','user/leverage',dict,payload=dict(market=self.instrument.symbol,leverage=str(target)))
 
     async def order_status(self, client_id):
         from x10.models.order import OpenOrderModel
@@ -310,8 +328,12 @@ class ExtendedPrivate:
         if str(row.status) != 'UNKNOWN':
             self.ledger.status(client_id, str(row.status))
         # Cumulative order quantity is diagnostic only. Worker uses fills().
-        return dict(status=str(row.status), order_id=row.id, filled_base=None,
+        terminal_qty = filled if str(row.status).lower() in ('cancelled','canceled','expired','rejected') else None
+        return dict(status=str(row.status), order_id=row.id, filled_base=None if terminal_qty is None else str(terminal_qty),
                     cumulative_base=None if filled is None else str(filled))
+
+    async def cancel_maker(self, client_id, order_id):
+        await self._request('DELETE','user/order',dict,params={'externalId':client_id})
 
     async def open_orders(self):
         from x10.models.order import OpenOrderModel
@@ -331,6 +353,13 @@ class ExtendedPrivate:
 
     async def fills(self, order_id):
         from x10.models.trade import AccountTradeModel
+        if self.authority.independent:
+            from typing import Any
+            class ExecutionTrade(AccountTradeModel):
+                fee: Any = None
+            trade_model=ExecutionTrade
+        else:
+            trade_model=AccountTradeModel
         if type(order_id) is not int or order_id < 0:
             raise Reject('Extended numeric order id required')
         await self._guard()
@@ -340,18 +369,21 @@ class ExtendedPrivate:
         for _ in range(self.max_pages):
             params = {'market': self.instrument.symbol, 'limit':100}
             if cursor is not None: params['cursor'] = cursor
-            response = await self._request('GET', 'user/trades', list[AccountTradeModel], params=params)
+            response = await self._request('GET', 'user/trades', list[trade_model], params=params)
             for row in response.data:
                 self._row_scope(row)
                 if row.id in seen: raise Reject('duplicate Extended trade id')
                 seen.add(row.id)
                 if row.order_id != order_id: continue
                 if str(row.trade_type) != 'TRADE': raise Reject('Extended non-trade fill')
-                qty, price, fee = number(row.qty, True), number(row.price, True), number(row.fee)
+                qty, price = number(row.qty, True), number(row.price, True)
                 if number(row.value, True) != qty * price:
                     raise Reject('Extended fill notional mismatch')
-                out.append(dict(id=str(row.id), quantity=str(qty), price=str(price), fee=str(fee),
-                                fee_currency=self.instrument.quote_asset))
+                from .fill_fees import fee_fields
+                out.append(dict(id=str(row.id), quantity=str(qty), price=str(price),
+                                **fee_fields(row.fee,self.instrument.quote_asset,'USD',optional=self.authority.independent)))
+                if type(row.created_time) is int and row.created_time>0:
+                    out[-1]['executed_at']=str(number(row.created_time)/1000)
             page = response.pagination
             next_cursor = None if page is None else page.cursor
             if next_cursor is None:
@@ -419,7 +451,7 @@ class ExtendedPrivate:
                 time_in_force=TimeInForce.GTT if order.kind == 'LIMIT' else TimeInForce.IOC,
                 expire_time=datetime.now(timezone.utc) + timedelta(seconds=60),
                 order_external_id=order.client_id, nonce=nonce, taker_fee=self.fee_rate,
-                reduce_only=False, builder_id=None, builder_fee=None)
+                reduce_only=order.reduce_only, builder_id=None, builder_fee=None)
             expected_base = base if order.side == 'buy' else -base
             expected_quote = -quote if order.side == 'buy' else quote
             if (built.qty != order.quantity or built.price != order.price or built.id != order.client_id

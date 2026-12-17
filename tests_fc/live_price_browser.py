@@ -71,8 +71,9 @@ def main():
                 for n in range(2):
                     expect(page.locator(f'#market-search-status-{n}')).to_have_text('')
                 direction=page.locator('#config [name=side]').bounding_box()
-                quantity=page.locator('#config [name=quantity]').bounding_box()
-                assert abs(direction['y']-quantity['y'])<=1,(direction,quantity)
+                quantity=page.locator('#config [name=notional_usd]').bounding_box()
+                order=page.locator('#config [name=order_notional_usd]').bounding_box()
+                assert direction['y']<quantity['y'] and abs(quantity['y']-order['y'])<=1,(direction,quantity,order)
                 page.locator('#strategy-title').evaluate("e=>e.textContent='Новая стратегия · синтетический WS'")
                 for width,height,name in [(1440,1100,'desktop'),(390,844,'mobile')]:
                     page.set_viewport_size({'width':width,'height':height});page.locator('#strategy-modal').evaluate('e=>e.scrollTop=0')

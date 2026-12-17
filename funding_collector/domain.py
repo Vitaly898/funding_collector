@@ -105,6 +105,28 @@ class Instrument:
         if qty * price > self.order_quote_limit:
             raise Reject('order quote limit exceeded')
 
+    def price_tick(self, price):
+        return self.price_step
+
+    def ioc_price_tick(self, quantity, price):
+        return self.price_tick(price)
+
+    def protected_ioc_price(self, quantity, side, executable, limit):
+        """Round towards a price bound without losing coverage of executable depth."""
+        from decimal import ROUND_CEILING, ROUND_FLOOR
+        tick = self.ioc_price_tick(quantity,limit)
+        buy = side=='buy'
+        rounding = ROUND_FLOOR if buy else ROUND_CEILING
+        price = (limit/tick).to_integral_value(rounding=rounding)*tick
+        if (buy and price<executable) or (not buy and price>executable):
+            raise Reject('exit hedge depth outside authorized IOC price')
+        self.validate(quantity,price)
+        return price
+
+    def market_ioc_price(self, quantity, side, executable_price):
+        """Adapter contract: return the wire price for an immediate hedge."""
+        raise Reject('market hedge not implemented for this instrument')
+
 
 def Market(raw):
     """Compatibility constructor; Lighter wire parsing is adapter-owned."""

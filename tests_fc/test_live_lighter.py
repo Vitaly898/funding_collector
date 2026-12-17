@@ -12,6 +12,20 @@ from funding_collector.domain import Reject
 
 
 class LighterPrivateTests(unittest.TestCase):
+    def test_market_ioc_bounds_round_inside_venue_notional_and_wire_limits(self):
+        from funding_collector.lighter import normalize_market, market_ioc_bound
+        market=normalize_market(dict(symbol='SNDK',market_id=4110,market_type='perp',status='active',
+            supported_size_decimals=4,supported_price_decimals=2,min_base_amount='.08',
+            min_quote_amount='10',order_quote_limit='25000000'))
+        self.assertEqual(market_ioc_bound(market,D('.5'),'buy'),D('42949672.95'))
+        self.assertEqual(market_ioc_bound(market,D('.5'),'sell'),D('20'))
+        self.assertEqual(market_ioc_bound(market,D('3'),'buy'),D('8333333.33'))
+        self.assertEqual(market_ioc_bound(market,D('3'),'sell'),D('3.34'))
+        self.assertEqual(market.market_ioc_price(D('.5'),'buy',D('89.01')),D('89.01'))
+        self.assertEqual(market.market_ioc_price(D('.5'),'sell',D('88.90')),D('88.90'))
+        with self.assertRaises(Reject):
+            market.market_ioc_price(D('.5'),'sell',D('19.99'))
+
     def test_real_signer_integer_units_postonly_market_protection_and_durable_id_mapping(self):
         import lighter
         from funding_collector.live import Identity,Authority,Order
@@ -46,6 +60,13 @@ class LighterPrivateTests(unittest.TestCase):
                 await b.submit(Order('0x'+'ef'*16,'buy',D('.02'),D('3000'),D('3000'),'MARKET',reduce_only=True))
                 self.assertTrue(signed[-1][0]['reduce_only'])
                 self.assertEqual(signed[-1][0]['integrator_account_index'],0)
+                from funding_collector.lighter import market_ioc_bound
+                a.independent=True
+                s.tx_api.next_nonce.return_value=NS(nonce=4,code=200)
+                wide_buy=market_ioc_bound(m,D('.02'),'buy')
+                wide_ack=await b.submit(Order('0x'+'aa'*16,'buy',D('.02'),wide_buy,D('3000'),'MARKET'))
+                self.assertEqual(wide_ack['status'],'ACK_ONLY')
+                self.assertEqual(signed[-1][1]['Price'],2**32-1)
             k,tx=signed[0]
             self.assertEqual((k['base_amount'],k['price'],k['time_in_force'],k['order_type']),(200,300000,2,0))
             self.assertEqual((k['nonce'],k['api_key_index'],k['integrator_account_index']),(1,4,0))
@@ -64,6 +85,18 @@ class LighterPrivateTests(unittest.TestCase):
                 integrator_taker_fee=0,integrator_maker_fee=0)]))
             fills=await b.fills(7)
             self.assertEqual(fills[0]['fee'],'0.012')
+            trade=s.order_api.trades.return_value.trades[0]
+            trade.integrator_taker_fee=None
+            trade.ask_client_id=signed[1][0]['client_order_index']  # our sell
+            self.assertEqual((await b.fills(7))[0]['fee'],'0.012')
+            trade.ask_client_id=ack['client_order_index']  # our buy, not this side
+            self.assertIsNone((await b.fills(7))[0]['fee'])
+            trade.ask_client_id=signed[1][0]['client_order_index']
+            trade.integrator_taker_fee_collector_index=123
+            self.assertIsNone((await b.fills(7))[0]['fee'])
+            trade.integrator_taker_fee_collector_index=None
+            trade.taker_fee=None
+            self.assertIsNone((await b.fills(7))[0]['fee'])
             b.close();await s.close()
         with tempfile.TemporaryDirectory() as root,patch.object(socket.socket,'connect',side_effect=AssertionError('NO NETWORK')):
             asyncio.run(run(root))

@@ -7,6 +7,29 @@
 существующий isolated signer/worker → подтверждённые fills и журнал.
 Это **не** прежний paper UI из команды `funding_collector serve` ниже.
 
+### Разработка на Mac: проверка ордеров без VPS
+
+Live-процесс подписи использует Linux `prctl`. На macOS сам UI может
+открыться, но нативный `live_web` не пройдёт запуск signer. Для проверки
+на Mac запускайте тот же Linux-образ локально через Docker (Lima или Docker Desktop).
+Из корня репозитория:
+
+```sh
+docker build -t funding-collector:local -f deployment/live-web/Dockerfile .
+docker run --rm --network none \
+  -v "$PWD/funding_collector:/app/funding_collector:ro" \
+  -v "$PWD/tests_fc:/app/tests_fc:ro" \
+  --entrypoint python funding-collector:local -m pytest -q -p no:cacheprovider \
+  tests_fc/test_natgas_execution.py tests_fc/test_live_lighter.py tests_fc/test_order_observation_diagnostics.py \
+  tests_fc/test_stepwise_fresh_hedge.py
+```
+
+Это проверка подписи, чтения сделок и перехода к хеджу с тестовыми
+аккаунтами. Код и тесты берутся с вашего диска, поэтому после правок в
+Python образ пересобирать не нужно. Для разбора конкретного отказа
+используйте `phase` и `failure` из технического JSON задачи:
+[диагностика исполнения](EXECUTION_REFUSAL_DIAGNOSTICS.md).
+
 Локальный запуск web-live (Linux, отдельное окружение):
 
 ```sh

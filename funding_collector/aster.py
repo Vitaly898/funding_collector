@@ -25,6 +25,20 @@ def local_market_id(symbol):
 
 
 class AsterInstrument(Instrument):
+    def market_ioc_price(self, quantity, side, executable_price):
+        from decimal import ROUND_CEILING, ROUND_FLOOR
+        price_filter = self.filters['PRICE_FILTER']
+        percent = self.filters['PERCENT_PRICE']
+        if side == 'buy':
+            bound = min(number(price_filter['maxPrice']), self.mark_price * number(percent['multiplierUp']),
+                        self.order_quote_limit / quantity)
+            rounding = ROUND_FLOOR
+        else:
+            bound = max(number(price_filter['minPrice']), self.mark_price * number(percent['multiplierDown']),
+                        self.min_quote / quantity)
+            rounding = ROUND_CEILING
+        return (bound / self.price_step).to_integral_value(rounding=rounding) * self.price_step
+
     def __init__(self, raw, mark_price=None):
         symbol=raw.get('symbol')
         identity=local_market_id(symbol)

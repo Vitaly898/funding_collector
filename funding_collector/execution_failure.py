@@ -12,12 +12,15 @@ STAGES = frozenset(('preflight_authority','market_validation','client_mapping',
     'amount_encoding','initial_snapshot','account_fees','adapter_submit','rpc_transport',
     'order_observation','order_status_request','order_status_validation','fills_request',
     'fills_validation','status_proof_validation','fill_proof_validation','worker_runtime',
-    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history'))
+    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history','registration'))
 CODES = frozenset(('unclassified','pricegate_refused','metadata_changed','budget_refused',
     'pairedproof_refused','duplicate_reserved','nonce_refused','unresolved_reservation',
-    'book_stale','authority_expired','api_refused','rpc_unavailable',
-    'observation_proof_refused','observation_identity_refused','observation_history_refused'))
+    'book_stale','authority_expired','api_refused','rpc_unavailable','maker_quote_moved',
+    'observation_proof_refused','observation_identity_refused','observation_history_refused','entropy_agent_name_mismatch'))
 LITERALS = {
+    'exit spread no longer available':'maker_quote_moved',
+    'maker quote no longer meets fresh hedge bound':'maker_quote_moved',
+    'post-only limit crosses book':'maker_quote_moved',
     'stale book or clock moved backwards':'book_stale',
     'EXECUTION_DISABLED: explicit local runtime arm required':'authority_expired',
     'runtime authorization expired':'authority_expired',

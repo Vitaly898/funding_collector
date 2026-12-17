@@ -144,8 +144,10 @@ def test_directional_hl_significant_digits(side, price, expected):
     import time
     from funding_collector.domain import Instrument, Book
     def snapshot(bid, ask, asset):
-        market = Instrument('ETH', asset, 'ETH', 'USD', 'linear_perpetual', 'base', 1,
+        from funding_collector.entropy import HyperCoreInstrument
+        market = HyperCoreInstrument('ETH', asset, 'ETH', 'USD', 'linear_perpetual', 'base', 1,
                             True, '.01', '.000001', '.01', 0)
+        market.sz_decimals = 2
         book = Book({k: [dict(price=str(v), remaining_base_amount='10')]
                      for k,v in [('bids', bid), ('asks', ask)]}, time.time())
         return market, book, {}

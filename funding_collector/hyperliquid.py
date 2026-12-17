@@ -1,6 +1,6 @@
 """Native Hyperliquid (dex=''), never Entropy/HIP-3 fallback. Public only."""
 import re
-from .entropy import EntropyPublicClient
+from .entropy import EntropyPublicClient, HyperCoreInstrument
 
 
 class HyperliquidPublicClient(EntropyPublicClient):
@@ -96,7 +96,7 @@ def resolve_contract(meta_context, spot, coin):
         raise Reject('malformed native metadata/collateral') from error
 
 
-class HyperliquidInstrument(Instrument):
+class HyperliquidInstrument(HyperCoreInstrument):
     def __init__(self, contract):
         if (contract.get('dex') != '' or contract.get('namespace') != 'hyperliquid-mainnet-native'
                 or not contract.get('units_verified') or contract.get('is_delisted')

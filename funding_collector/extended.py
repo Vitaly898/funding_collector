@@ -22,6 +22,22 @@ def private_market(raw):
     return market
 
 
+class ExtendedInstrument(Instrument):
+    def ioc_price_tick(self, quantity, price):
+        from fractions import Fraction
+        # Both the tick and the signed collateral amount must be representable.
+        resolution = number(self.raw['l2Config']['collateralResolution'], True)
+        return self.price_step * (Fraction(quantity)*Fraction(self.price_step)*Fraction(resolution)).denominator
+
+    def market_ioc_price(self, quantity, side, executable_price):
+        from fractions import Fraction
+        from math import floor
+        tick = self.ioc_price_tick(quantity,executable_price)
+        if side == 'buy':
+            tick *= floor(Fraction(self.order_quote_limit) / (Fraction(quantity)*Fraction(tick)))
+        return tick
+
+
 def normalize_market(raw):
     if (raw.get('type') != 'PERPETUAL' or raw.get('active') is not True
             or raw.get('status') != 'ACTIVE' or raw.get('isRfq') is not False
@@ -30,7 +46,7 @@ def normalize_market(raw):
             or raw.get('name') != raw.get('assetName', '') + '-USD'):
         raise Reject('Extended supports only active continuous non-RFQ USD perpetuals')
     tc = raw['tradingConfig']
-    return Instrument(raw['name'], raw['name'], raw['assetName'], 'USD',
+    return ExtendedInstrument(raw['name'], raw['name'], raw['assetName'], 'USD',
                       'linear_perpetual', 'base', '1', True,
                       tc['minOrderSizeChange'], tc['minPriceChange'], tc['minOrderSize'], '0',
                       str(min(number(tc['maxMarketOrderValue'], True), number(tc['maxLimitOrderValue'], True))), raw)

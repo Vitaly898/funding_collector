@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="660" viewBox="0 0 1040 660" role="img" aria-labelledby="title desc">
+  <title id="title">Карточка стратегии META</title>
+  <desc id="desc">Демонстрационные данные. Удержание захеджированной позиции на Entropy и Lighter Core.</desc>
+  <style>
+    text {font-family: -apple-system, BlinkMacSystemFont, Arial, sans-serif; fill:#e8edef; font-variant-numeric:tabular-nums}
+    .label {fill:#a6b3be;font-size:16px} .value {font-size:17px;text-anchor:end}
+    .mint {fill:#82e7bf} .small {font-size:13px} .head {font-size:22px;font-weight:600}
+  </style>
+  <rect width="1040" height="660" fill="#10151b"/>
+  <rect x="24" y="24" width="992" height="612" rx="20" fill="#192128" stroke="#38434c"/>
+  <text x="54" y="63" class="label small" letter-spacing="2">FUNDING COLLECTOR  /  СТРАТЕГИЯ</text>
+  <text x="984" y="63" text-anchor="end" class="label small">МАКЕТ · ДЕМОДАННЫЕ</text>
+  <text x="52" y="123" font-size="52" font-weight="700">META</text>
+  <rect x="228" y="91" width="153" height="33" rx="8" fill="#3c302b"/>
+  <text x="244" y="113" font-size="15" fill="#ffc599" style="fill:#ffc599">Шорт · Entropy</text>
+  <rect x="391" y="91" width="186" height="33" rx="8" fill="#203932"/>
+  <text x="407" y="113" font-size="15" class="mint">Лонг · Lighter Core</text>
+  <circle cx="61" cy="163" r="5" fill="#82e7bf"/>
+  <text x="75" y="169" font-size="16">Удержание</text>
+  <text x="212" y="169" class="label">3/3 шага</text>
+  <text x="330" y="169" class="label">Хедж: 0,071 / 0,071 META</text>
+  <text x="982" y="169" class="value">Время удержания: 3 мин 18 с</text>
+  <rect x="52" y="197" width="936" height="110" rx="12" fill="#1d302d"/>
+  <text x="76" y="241" class="head">Если закрыть сейчас</text>
+  <text x="76" y="274" class="label">Весь объём · с учётом выплат и расходов на выход</text>
+  <text x="962" y="269" class="mint" text-anchor="end" font-size="44" font-weight="600">≈ +$0,08</text>
+  <path d="M518 334V557 M52 580H988" stroke="#38434c"/>
+  <text x="54" y="357" class="head">Как вошли</text>
+  <text x="542" y="357" class="head">Сейчас</text>
+  <text x="982" y="356" text-anchor="end" class="mint small">●  2 с назад</text>
+  <g class="label">
+    <text x="54" y="400">Спред по сделкам входа</text><text x="54" y="439">Средняя продажа · Entropy</text>
+    <text x="54" y="478">Средняя покупка · Core</text><text x="54" y="517">Комиссии уплачены</text>
+    <text x="542" y="400">Спред выхода · шаг 0,024</text><text x="542" y="439">Порог выхода</text>
+    <text x="542" y="478">uPnL двух ног</text><text x="542" y="517">Фандинг начислен</text>
+    <text x="542" y="556">Спред фандинга</text>
+  </g>
+  <g class="value">
+    <text x="488" y="400" class="mint">+8,4 б.п.</text><text x="488" y="439">$655,45</text>
+    <text x="488" y="478">$654,90</text><text x="488" y="517">$0,02</text>
+    <text x="982" y="400" class="mint">+1,2 б.п.</text><text x="982" y="439">0 б.п.</text>
+    <text x="982" y="478" class="mint">+$0,05</text><text x="982" y="517" class="mint">+$0,06</text>
+    <text x="982" y="556" class="mint">+0,008% / ч</text>
+  </g>
+  <text x="54" y="615" class="label">Детали сделок и комиссий</text>
+  <path d="m972 601 7 6-7 6" fill="none" stroke="#a6b3be" stroke-width="2"/>
+</svg>

@@ -6,7 +6,8 @@ from funding_collector.domain import Instrument, Book, Reject
 
 
 def sample(bid='100', ask='101', depth='10', asset=1):
-    market=Instrument('ETH',asset,'ETH','USD','linear_perpetual','base',1,True,'.01','.01','.01',1)
+    from funding_collector.lighter import LighterInstrument
+    market=LighterInstrument('ETH',asset,'ETH','USD','linear_perpetual','base',1,True,'.01','.01','.01',1)
     book=Book({name:[dict(price=price,remaining_base_amount=depth)] for name,price in [('bids',bid),('asks',ask)]},time.time())
     return market,book,{}
 

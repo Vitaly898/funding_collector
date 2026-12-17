@@ -366,6 +366,9 @@ class EntropyPrivateTests(unittest.TestCase):
             self.addCleanup(bridge.close);bridge.authority.arm('ARM EXACT SCOPED ORDERS',lifetime=30)
             order=Order('0x'+'ab'*16,'buy','1','160','160','LIMIT')
             good=dict(name='funding-collector:entropy:io',address=spec.identity.signer,validUntil=int(time.time()*1000)+60000)
+            for name in ('funding-collector:entropy:io','arb:entropy:io'):
+                with patch.object(bridge.info,'extra_agents',return_value=[dict(good,name=name)]):
+                    asyncio.run(bridge.registration())
             for rows in ([],[dict(good,name='native')],[dict(good,address='0x'+'22'*20)],
                          [dict(good,validUntil=0)],[good,good]):
                 with self.subTest(rows=rows),patch.object(bridge.info,'extra_agents',return_value=rows) as read, \
@@ -381,9 +384,10 @@ class EntropyPrivateTests(unittest.TestCase):
         native=Identity('hyperliquid-mainnet-native','0x'+'11'*20,'0x'+'22'*20)
         bridge=object.__new__(_NativePrivate);bridge.identity=native
         bridge.authority=Authority(native,'ETH',0,'1','500','50')
-        bridge.info=NS(extra_agents=Mock(return_value=[dict(address=native.signer,
-            name='funding-collector:entropy:io',validUntil=int(time.time()*1000)+60000)]))
-        with self.assertRaises(Reject):asyncio.run(bridge.registration())
+        for name in ('funding-collector:entropy:io','arb:entropy:io'):
+            bridge.info=NS(extra_agents=Mock(return_value=[dict(address=native.signer,
+                name=name,validUntil=int(time.time()*1000)+60000)]))
+            with self.assertRaises(Reject):asyncio.run(bridge.registration())
 
     def test_supervised_public_nvda_config_and_inert_capabilities(self):
         import json

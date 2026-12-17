@@ -52,7 +52,7 @@ def main():
                     expect(page.locator('#pair-select-0 option[value=XRP]')).to_have_count(1)
                     expect(page.locator('#pair-select-1 option[value=DOGE]')).to_be_enabled()
                     page.locator('#pair-select-0').select_option('XRP');page.locator('#pair-select-1').select_option('DOGE')
-                    page.locator('#config [name=quantity]').fill('10');page.locator('#config [name=per_order_step]').fill('5');page.locator('#config [name=label]').fill('dynamic-browser')
+                    page.locator('#config [name=notional_usd]').fill('25');page.locator('#config [name=order_notional_usd]').fill('12,50');page.locator('#config [name=label]').fill('dynamic-browser')
                     expect(page.locator('#market-status')).to_contain_text('без списка разрешённых тикеров')
                     page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
                     assert not any('/api/live/configure' in u for u in requests)
@@ -64,6 +64,7 @@ def main():
                     with page.expect_response('**/api/live/configure') as reply:page.locator('#save-config').click()
                     assert reply.value.status==200
                     data=json.loads(reply.value.request.post_data)['config']
+                    assert data['intent']['quantity']=='10' and data['intent']['stepwise']['per_order_step']=='5'
                     assert [(leg['symbol'],leg['asset_id']) for leg in data['legs']]==[('XRP',1),('DOGE',77)]
                     expect(page.locator('#strategy-list')).to_contain_text('XRP')
                     expect(page.locator('#strategy-list')).to_contain_text('DOGE')

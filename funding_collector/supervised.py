@@ -133,7 +133,8 @@ def status(root):
                 raise Reject('invalid stepwise waiting observation')
             row={k:s[k] for k in ('status','phase')}
             if v2: row['mode'] = STEPWISE_MODE
-            row.update({k:str(number(s[k])) for k in ('primary_filled','hedge_filled','residual_base','fees_usdc')})
+            row.update({k:str(number(s[k])) for k in ('primary_filled','hedge_filled','residual_base')})
+            row['fees_usdc']=None if s['fees_usdc'] is None else str(number(s['fees_usdc']))
             row['fees_by_currency']={k:str(number(v)) for k,v in s.get('fees_by_currency',{'USDC':s['fees_usdc']}).items() if k in ('USD','USDC','USDT')}
             row['event_count']=len(s['journal']);row['possible_open_orders_or_unobserved_fills']=s['phase']!='COMPLETE'
             result['tasks'].append(row)
@@ -196,6 +197,9 @@ def validate_public(c, *, reader=None):
                 from .stepwise import executable_depth
                 depth=executable_depth(i['stepwise'],sample[1],side,q)
                 market.validate(q,depth['worst_price'])
+                from .stepwise import independent
+                if label == 'hedge' and independent(i['stepwise']):
+                    market.validate(q, market.market_ioc_price(q, side, depth['worst_price']))
                 from .stepwise import check_remaining_budget
                 check_remaining_budget(spec.authority(), q, depth['worst_price'])
             continue
@@ -208,7 +212,9 @@ def validate_public(c, *, reader=None):
         from .signer_session import read_stepwise_reservations
         reservations = [read_stepwise_reservations(spec, allow_unbound_empty=True)
                         if (Path(spec.journal)/'orders.sqlite3').exists() else [] for spec in c.specs]
-        if len(reservations[0]) != len(reservations[1]):
+        from .stepwise import timed_maker
+        timed = timed_maker(c.intent['stepwise'])
+        if not timed and len(reservations[0]) != len(reservations[1]):
             raise Reject('paired journal requires reconciliation before preflight')
         if any(status in ('PENDING', 'UNKNOWN') for rows in reservations for _, _, status in rows):
             raise Reject('unresolved reservation remains consumed')
@@ -216,8 +222,7 @@ def validate_public(c, *, reader=None):
         index = len(reservations[0])
         if index < len(plan):
             quantity = plan[index]
-            quote = price_step(c.intent['stepwise'], c.intent['side'], quantity, *samples,
-                               deployment=c.specs[0].identity.deployment)
+            quote = price_step(c.intent['stepwise'], c.intent['side'], quantity, *samples)
             for n, (spec, sample, rows) in enumerate(zip(c.specs, samples, reservations)):
                 side = c.intent['side'] if n==0 else ('sell' if c.intent['side']=='buy' else 'buy')
                 from .stepwise import executable_depth
@@ -239,11 +244,12 @@ def validate_public(c, *, reader=None):
         validate_pair(entries)
 
 
-def open_sessions(c, root, *, session_factory=None):
+def open_sessions(c, root, *, session_factory=None, vault_paths=None):
     """Validate ALL encrypted public identities before creating ANY signer."""
     from .keystore import KeyStore
     from .signer_session import SignerSession
-    paths=[Path(root)/f'vault-{n}' for n in range(2)]
+    paths=vault_paths if vault_paths is not None else [Path(root)/f'vault-{n}' for n in range(2)]
+    if len(paths)!=2:raise Reject('both encrypted vaults required')
     if any(not (p/'key.json').is_file() for p in paths):raise Reject('both encrypted vaults required')
     vaults=[KeyStore(p) for p in paths]
     if any(v.identity()!=s.identity for v,s in zip(vaults,c.specs)):raise Reject('vault public identity mismatch')

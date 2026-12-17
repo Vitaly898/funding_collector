@@ -22,11 +22,40 @@ COST_FIELDS = ('maker_fee_bps', 'taker_fee_bps', 'reserve_bps', 'min_entry_edge_
 BPS_PER_UNIT = Decimal(10000)
 MAX_STEPS = 100
 INDEPENDENT = 'DN_PRIVATE_INDEPENDENT_V1'
+HEDGE_BOUND = 'HEDGE_BOUND_V1'
 INDEPENDENT_FIELDS = {'mode', 'total_target', 'per_order_step'}
+
+
+class UnsentMakerQuoteMoved(Reject):
+    """The signer has verified this client ID has no order reservation."""
+
+
+def requotable_maker(grant):
+    return bool(grant and ('exit_spread' in grant or
+                (grant['role']=='primary' and timed_maker(grant['policy']))))
 
 
 def independent(policy):
     return isinstance(policy, dict) and policy.get('mode') == INDEPENDENT
+
+
+def timed_maker(policy):
+    return independent(policy) and policy.get('maker_timeout_seconds') == 60
+
+
+def remaining_step(policy, filled):
+    remaining = exact_sum((number(policy['total_target']), number(filled).copy_negate()))
+    return min(number(remaining, True), number(policy['per_order_step'], True))
+
+
+MAKER_CLOSED = {'canceled', 'cancelled', 'expired', 'canceled-expired'}
+MAKER_OPEN = {'open', 'new', 'partially_filled'}
+POST_ONLY_REJECTIONS = {'badalopxrejected', 'canceled-post-only'}
+
+
+def maker_terminal(status):
+    return (status in POST_ONLY_REJECTIONS or status in MAKER_CLOSED or status=='rejected'
+            or status.startswith('canceled-') or status.endswith('canceled'))
 
 
 class QuantityPlan:
@@ -81,7 +110,25 @@ class QuantityPlan:
 def validate_policy(p):
     policy = p
     if independent(policy):
-        if set(policy) != INDEPENDENT_FIELDS or any(not isinstance(policy[k], str) for k in INDEPENDENT_FIELDS):
+        fields = INDEPENDENT_FIELDS | ({'maker_timeout_seconds'} if timed_maker(policy) else set())
+        if policy.get('pricing_rule')==HEDGE_BOUND:
+            if not timed_maker(policy) or not isinstance(policy.get('buffer_bps'),str) or not 0<=number(policy['buffer_bps'])<10000:
+                raise Reject('hedge-bound maker requires a nonnegative entry buffer and cancel policy')
+            fields = fields | {'pricing_rule','buffer_bps'}
+            if policy.get('wait_for_mid_spread') is True:
+                # Read saved policies from the brief opt-in release.
+                fields = fields | {'wait_for_mid_spread'}
+            if policy.get('maker_placement') == 'near_taker':
+                fields = fields | {'maker_placement'}
+            if 'staged_entry' in policy:
+                if policy['staged_entry'] is not True or number(policy['buffer_bps'])!=0:
+                    raise Reject('staged entry requires a zero starting buffer')
+                fields = fields | {'staged_entry'}
+        if 'leverage' in policy:
+            if type(policy['leverage']) is not int or policy['leverage'] < 1:
+                raise Reject('positive integer leverage required')
+            fields = fields | {'leverage'}
+        if set(policy) != fields or any(not isinstance(policy[k], str) for k in INDEPENDENT_FIELDS):
             raise Reject('exact independent quantity policy required')
         import re
         for key in ('total_target','per_order_step'):
@@ -144,25 +191,59 @@ def check_remaining_budget(authority, quantity, price, reserved=(), *, depth_pri
         raise Reject('full step exceeds remaining aggregate grant')
 
 
-def rounded(price, market, side, deployment=None):
+def rounded(price, market, side):
     """Round away from worse entry cost, retaining venue-specific tick constraints."""
-    tick = market.price_step
-    if deployment in ('hyperliquid-mainnet-native', 'entropy-mainnet-io'):
-        # HL perp prices: <=5 significant figures (integer prices excepted),
-        # and <=6-sizeDecimals decimals. Metadata tick alone is insufficient.
-        size_decimals = max(0, -market.size_step.normalize().as_tuple().exponent)
-        tick = max(tick, Decimal(1).scaleb(-max(0, 6 - size_decimals)))
-        if price != price.to_integral_value():
-            tick = max(tick, Decimal(1).scaleb(price.adjusted() - 4))
+    tick = market.price_tick(price)
     direction = ROUND_FLOOR if side == 'buy' else ROUND_CEILING
     return (price / tick).to_integral_value(rounding=direction) * tick
+
+
+def staged_entry_minimum(started_at, now):
+    elapsed = number(now) - number(started_at, True)
+    if elapsed >= 7 * 60:
+        return number('-10')
+    if elapsed >= 2 * 60:
+        return number('-5')
+    return number('0')
+
+
+def entry_minimum(policy, started_at, now):
+    if policy.get('staged_entry') and started_at is not None:
+        return staged_entry_minimum(started_at, now)
+    return number(policy.get('buffer_bps', '0'))
+
+
+def entry_mid_spread_bps(side, primary_book, hedge_book, *, now):
+    if not all(0 <= now - book.observed_at <= 3 for book in (primary_book, hedge_book)):
+        return None
+    long, short = (primary_book, hedge_book) if side == 'buy' else (hedge_book, primary_book)
+    long_sum = long.sides['bids'][0][0] + long.sides['asks'][0][0]
+    short_sum = short.sides['bids'][0][0] + short.sides['asks'][0][0]
+    return (short_sum - long_sum) * BPS_PER_UNIT / long_sum
+
+
+def entry_mid_spread_meets(policy, side, primary_book, hedge_book, *, started_at=None, now):
+    spread = entry_mid_spread_bps(side, primary_book, hedge_book, now=now)
+    return spread is not None and spread >= entry_minimum(policy, started_at, now)
+
+
+def maker_price_bound(policy, side, hedge_vwap, *, started_at=None, now=None):
+    reserve = entry_minimum(policy, started_at, now) / BPS_PER_UNIT
+    return hedge_vwap * (1 - reserve if side == 'buy' else 1 + reserve)
+
+
+def near_taker_price(market, side, bid, ask, bound):
+    """Closest passive tick on this book within the full-step hedge bound."""
+    if side == 'buy':
+        return rounded(min(bound, ask - market.price_step), market, 'buy')
+    return rounded(max(bound, bid + market.price_step), market, 'sell')
 
 
 def executable_depth(policy, book, side, quantity, now=None):
     """Independent operations price available levels, without inventing fills.
 
-    If the snapshot is shallow, VWAP covers ONLY visible quantity and the IOC
-    limit is the last available executable price. No promise of a full fill.
+    If the snapshot is shallow, VWAP covers ONLY visible quantity and worst_price
+    is the last visible executable level. No promise of a full fill.
     Legacy policies retain their original freshness/full-depth semantics.
     """
     if not independent(policy):
@@ -192,7 +273,7 @@ def executable_depth(policy, book, side, quantity, now=None):
                 visible_quantity=visible, complete_depth=not bool(left))
 
 
-def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None):
+def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, started_at=None):
     """Return an admissible maker/hedge plan, or None to wait without orders.
 
     OWN_VENUE_OFFSET_V1: gate BUY own ask-walk VWAP < counter bid-walk VWAP;
@@ -215,7 +296,12 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None):
     quantity = number(quantity, True)
     try:
         opposite = 'sell' if side == 'buy' else 'buy'
-        hedge_depth = executable_depth(policy, hedge_book, opposite, quantity, now)
+        hedge_bound=policy.get('pricing_rule')==HEDGE_BOUND
+        if timed_maker(policy) and not entry_mid_spread_meets(
+                policy, side, primary_book, hedge_book, started_at=started_at, now=now):
+            return None
+        hedge_depth = hedge_book.walk(opposite,quantity,now,3) if hedge_bound else executable_depth(policy, hedge_book, opposite, quantity, now)
+        if hedge_bound and not 0<=now-primary_book.observed_at<=3:return None
         primary_depth = executable_depth(policy, primary_book, side, quantity, now)
         bid = primary_book.sides['bids'][0][0]
         ask = primary_book.sides['asks'][0][0]
@@ -230,36 +316,48 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None):
         own_offset = independent(policy) or policy.get('pricing_rule') == OWN_VENUE_OFFSET
         if own_offset:
             own_vwap = primary_depth['vwap']
-            if (side == 'buy' and own_vwap >= hedge_vwap) or (side == 'sell' and own_vwap <= hedge_vwap):
+            if not hedge_bound and ((side == 'buy' and own_vwap >= hedge_vwap) or (side == 'sell' and own_vwap <= hedge_vwap)):
                 return None
-            factor = 1 - number(MAKER_OFFSET_BPS) / BPS_PER_UNIT if side == 'buy' else 1 + number(MAKER_OFFSET_BPS) / BPS_PER_UNIT
-            bound = own_vwap * factor
-            candidate = min(bound, ask - primary_market.price_step) if side == 'buy' else max(bound, bid + primary_market.price_step)
-            price = rounded(candidate, primary_market, side, deployment)
+            if hedge_bound:
+                if bid >= ask:return None
+                bound = maker_price_bound(policy, side, hedge_vwap, started_at=started_at, now=now)
+                if policy.get('maker_placement') == 'near_taker':
+                    price = near_taker_price(primary_market, side, bid, ask, bound)
+                elif side=='buy':
+                    improved=rounded(bid+primary_market.price_step,primary_market,'sell')
+                    price=rounded(min(improved if improved<ask else bid,bound),primary_market,'buy')
+                else:
+                    improved=rounded(ask-primary_market.price_step,primary_market,'buy')
+                    price=rounded(max(improved if improved>bid else ask,bound),primary_market,'sell')
+            else:
+                factor = 1 - number(MAKER_OFFSET_BPS) / BPS_PER_UNIT if side == 'buy' else 1 + number(MAKER_OFFSET_BPS) / BPS_PER_UNIT
+                bound = own_vwap * factor
+                candidate = min(bound, ask - primary_market.price_step) if side == 'buy' else max(bound, bid + primary_market.price_step)
+                price = rounded(candidate, primary_market, side)
             advantage = (hedge_vwap * (1 - taker_fee) - price * (1 + maker_fee) - reserve
                          if side == 'buy' else price * (1 - maker_fee) - hedge_vwap * (1 + taker_fee) - reserve)
         elif directional:
             # Nearest venue-valid price strictly beyond the full-step hedge VWAP.
             # Rounding first avoids unnecessarily losing a tick for off-grid VWAPs.
-            bound = rounded(hedge_vwap, primary_market, side, deployment)
+            bound = rounded(hedge_vwap, primary_market, side)
             if (side == 'buy' and bound >= hedge_vwap) or (side == 'sell' and bound <= hedge_vwap):
                 delta = -primary_market.price_step if side == 'buy' else primary_market.price_step
-                bound = rounded(bound + delta, primary_market, side, deployment)
+                bound = rounded(bound + delta, primary_market, side)
             candidate = min(bound, ask - primary_market.price_step) if side == 'buy' else max(bound, bid + primary_market.price_step)
-            price = rounded(candidate, primary_market, side, deployment)
+            price = rounded(candidate, primary_market, side)
             advantage = (hedge_vwap * (1 - taker_fee) - price * (1 + maker_fee) - reserve
                          if side == 'buy' else price * (1 - maker_fee) - hedge_vwap * (1 + taker_fee) - reserve)
         elif side == 'buy':
             bound = (hedge_vwap * (1 - taker_fee) - reserve - minimum) / (1 + maker_fee)
             candidate = min(bound, ask - primary_market.price_step)
-            price = rounded(candidate, primary_market, side, deployment)
+            price = rounded(candidate, primary_market, side)
             if price < bid:
                 return None
             advantage = hedge_vwap * (1 - taker_fee) - price * (1 + maker_fee) - reserve
         else:
             bound = (hedge_vwap * (1 + taker_fee) + reserve + minimum) / (1 - maker_fee)
             candidate = max(bound, bid + primary_market.price_step)
-            price = rounded(candidate, primary_market, side, deployment)
+            price = rounded(candidate, primary_market, side)
             if price > ask:
                 return None
             advantage = price * (1 - maker_fee) - hedge_vwap * (1 + taker_fee) - reserve

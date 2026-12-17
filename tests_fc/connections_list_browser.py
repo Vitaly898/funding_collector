@@ -37,8 +37,8 @@ def extended_regression(page, out, server, root):
     for n, symbol in enumerate(('XRP','XRP-USD')):
         expect(page.locator(f'#pair-select-{n} option[value="{symbol}"]')).to_be_enabled()
         page.locator(f'#pair-select-{n}').select_option(symbol)
-    page.locator('#config [name=quantity]').fill('.02')
-    page.locator('#config [name=per_order_step]').fill('.02')
+    page.locator('#config [name=notional_usd]').fill('60')
+    page.locator('#config [name=order_notional_usd]').fill('60')
     page.locator('#quote').click()
     expect(page.locator('#save-config')).to_be_enabled()
     with page.expect_response('**/api/live/configure') as response:

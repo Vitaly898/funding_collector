@@ -81,7 +81,7 @@ def main():
                 page.locator('#tab-trade').click();page.locator('#new-strategy').click()
                 expect(page.locator('#pair-select-0 option[value=ETH]')).to_have_count(1);expect(page.locator('#pair-select-1 option[value=ETH]')).to_have_count(1)
                 for n in range(2):page.locator('#pair-select-'+str(n)).select_option('ETH')
-                page.locator('#config [name=quantity]').fill('0.02');page.locator('#config [name=per_order_step]').fill('0.02');page.locator('#config [name=label]').fill('farming-browser')
+                page.locator('#config [name=notional_usd]').fill('60');page.locator('#config [name=order_notional_usd]').fill('60');page.locator('#config [name=label]').fill('farming-browser')
                 with page.expect_response('**/api/live/quote') as quote_response:page.locator('#quote').click()
                 assert quote_response.value.status==200
                 quote=quote_response.value.json()

@@ -2,6 +2,13 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const prices=require('../funding_collector/live_ui/ws-prices.js');
+test('close quote walks full remaining depth and rejects stale or insufficient books',()=>{
+ const book={bid:10,ask:11,levels:[[[10,1],[9,2]],[[11,1],[13,2]]],observed:1000};
+ assert.equal(prices.closeVwap(book,true,2,2000),12);
+ assert.equal(prices.closeVwap(book,false,2,2000),9.5);
+ assert.equal(prices.closeVwap(book,false,4,2000),null);
+ assert.equal(prices.closeVwap(book,true,1,4001),null);
+});
 function harness(){
  const sockets=[],events=[],jobs=new Map();let id=0,time=100000;
  class Socket{constructor(url){this.url=url;this.readyState=0;this.sent=[];sockets.push(this);}send(s){this.sent.push(JSON.parse(s));}close(){this.readyState=3;this.closed=true;}open(){this.readyState=1;this.onopen?.();}message(m){this.onmessage?.({data:JSON.stringify(m)});}}

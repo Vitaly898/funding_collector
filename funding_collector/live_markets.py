@@ -5,6 +5,7 @@ check/start revalidate fresh scopes before constructing either private signer.
 """
 from pathlib import Path
 import math
+import re
 import time
 from .domain import Reject
 
@@ -15,6 +16,68 @@ EXT='extended-mainnet-starknet'
 LIGHTER={'lighter-core-mainnet':'core','lighter-rh-mainnet':'rh'}
 SUPPORTED=(HL,ENT,ASTER,EXT,*LIGHTER)
 MAX_AGE=60
+PREVIEW_BOOK_AGE=3
+
+
+def _preview_amount(value):
+    from .domain import number
+    if value is None:
+        return None
+    if (not isinstance(value,str) or len(value)>48
+            or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]{1,18})?|\.[0-9]{1,18})',value)):
+        raise Reject('invalid preview amount')
+    return number(value,True)
+
+
+def _dollar_sizing(total_usd, order_usd, markets, legs):
+    from decimal import Decimal, localcontext
+    from fractions import Fraction
+    from math import gcd, lcm
+    from .domain import quantity_parts
+    from .stepwise import QuantityPlan
+
+    quantity_parts(tuple(market.size_step for market in markets))
+    first,second=(Fraction(market.size_step) for market in markets)
+    lot=Fraction(lcm(first.numerator,second.numerator),gcd(first.denominator,second.denominator))
+    references=[Decimal(leg['reference']) for leg in legs]
+    reference=max(references)
+    lot_usd=lot*Fraction(reference)
+    result=dict(requested_usd=format(total_usd,'f'),
+                requested_order_usd=None if order_usd is None else format(order_usd,'f'))
+    total_lots=Fraction(total_usd)//lot_usd
+
+    def base_units(lots):
+        quantity=lots*lot
+        with localcontext() as context:
+            context.prec=100
+            return Decimal(quantity.numerator)/Decimal(quantity.denominator)
+
+    def valid_size(qty):
+        return all(qty>=market.min_size and Fraction(qty)*Fraction(price)>=Fraction(market.min_quote)
+                   for market,price in zip(markets,references))
+
+    total=base_units(total_lots)
+    if not valid_size(total):
+        return dict(result,status='below_minimum'),None
+    if order_usd is None:
+        return dict(result,status='missing_order_usd',quantity=format(total,'f')),total
+    if order_usd>total_usd:
+        return dict(result,status='order_above_total',quantity=format(total,'f')),total
+    full,remainder=divmod(Fraction(total_usd),Fraction(order_usd))
+    order_lots=Fraction(order_usd)//lot_usd
+    order=base_units(order_lots)
+    if not valid_size(order):
+        return dict(result,status='order_below_minimum',quantity=format(total,'f')),total
+    # Round each dollar tranche down. Two $20 orders cannot create a third
+    # dust order when the total budget is exactly $40.
+    remainder_lots=remainder//lot_usd
+    final_total=base_units(full*order_lots+remainder_lots)
+    if remainder and not valid_size(base_units(remainder_lots)):
+        return dict(result,status='remainder_below_minimum',quantity=format(total,'f')),total
+    plan=QuantityPlan(final_total,order,markets)
+    result.update(status='ready',quantity=format(plan.total,'f'),order_quantity=format(plan.step,'f'),
+                  actual_usd=str(plan.total*reference),actual_order_usd=str(plan.step*reference))
+    return result,plan.total
 
 
 def public_adapter(root, deployment):
@@ -175,12 +238,38 @@ class MarketDirectory:
                     observed_at=min(c['observed_at'] for c in catalogs),max_age_seconds=MAX_AGE,
                     warning='Контрактные единицы разных бирж не гарантируют равную spot/share экспозицию; экономическое соответствие выбирает пользователь. Aster: USDT, USD только расчётный ориентир.')
 
-    def quote(self, primary, hedge, base=None, *, primary_symbol=None, hedge_symbol=None, side='buy', offset_pct='0', protection_bps='50'):
+    @staticmethod
+    def _round_trip(books, side, quantity):
+        now=time.time()
+        observed=min(book.observed_at for book in books)
+        if not all(0<=now-book.observed_at<=PREVIEW_BOOK_AGE for book in books):
+            return dict(status='stale_book')
+        long,short=books if side=='buy' else books[::-1]
+        def prices(book, entry_side, close_side):
+            mid=(book.sides['bids'][0][0]+book.sides['asks'][0][0])/2
+            return dict(mid=str(mid),
+                        entry=str(book.walk(entry_side,quantity,now,PREVIEW_BOOK_AGE)['vwap']),
+                        close=str(book.walk(close_side,quantity,now,PREVIEW_BOOK_AGE)['vwap']))
+        try:
+            return dict(status='ready',quantity=str(quantity),observed_at=observed,
+                        long=prices(long,'buy','sell'),short=prices(short,'sell','buy'))
+        except Reject:
+            return dict(status='insufficient_depth')
+
+    def quote(self, primary, hedge, base=None, *, primary_symbol=None, hedge_symbol=None, side='buy',
+              offset_pct='0', protection_bps='50', preview_quantity=None,
+              preview_notional=None, order_notional=None):
         from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
         from .domain import number
         offset=number(offset_pct);protection=number(protection_bps)
         if side not in ('buy','sell') or not 0<=offset<100 or not 0<protection<=1000:
             raise Reject('invalid offset or protection')
+        if (preview_quantity is not None and preview_notional is not None
+                or order_notional is not None and preview_notional is None):
+            raise Reject('conflicting preview amounts')
+        preview_quantity=_preview_amount(preview_quantity)
+        preview_notional=_preview_amount(preview_notional)
+        order_notional=_preview_amount(order_notional)
         catalog=self.catalog(primary,hedge)
         if primary_symbol is None and hedge_symbol is None:
             if not isinstance(base,str) or not 1<=len(base)<=40:raise Reject('invalid base')
@@ -195,9 +284,18 @@ class MarketDirectory:
                 selected.append(matches[0])
             base=selected[0]['base']
         try:
-            legs=[];markets=[];times=[catalog['observed_at']]
-            for dep,leg in zip((primary,hedge),selected):
-                market,book,_=self._adapter(dep).snapshot(leg['symbol'])
+            legs=[];markets=[];books=[];times=[catalog['observed_at']]
+            scopes=list(zip((primary,hedge),selected))
+            def snapshot(scope):
+                dep,leg=scope
+                return self._adapter(dep).snapshot(leg['symbol'])
+            if preview_quantity is not None or preview_notional is not None:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    samples=list(pool.map(snapshot,scopes))
+            else:
+                samples=map(snapshot,scopes)
+            for (dep,leg),(market,book,_) in zip(scopes,samples):
                 # Verify wire identity BEFORE converting to private base-symbol scope.
                 if market.symbol!=leg['symbol']:raise Reject('metadata symbol changed')
                 if dep==ASTER:market.symbol=market.base_asset
@@ -206,7 +304,7 @@ class MarketDirectory:
                     market=private_market(market.raw)
                 if str(market.market_id)!=str(leg['asset_id']):raise Reject('metadata ID changed')
                 leg=self._leg(market)
-                markets.append(market);times.append(fresh(book.observed_at))
+                markets.append(market);books.append(book);times.append(fresh(book.observed_at))
                 bid=book.sides['bids'][0][0];ask=book.sides['asks'][0][0]
                 reference=(bid+ask)/2
                 n=len(legs);buy=(side=='buy') if n==0 else (side!='buy')
@@ -220,6 +318,11 @@ class MarketDirectory:
                 if price<=0:raise Reject('nonpositive rounded price')
                 legs.append(dict(leg,bid=str(bid),ask=str(ask),reference=str(reference),price=str(price)))
             self._validate(primary,hedge,markets)
-            return dict(base=base,legs=legs,observed_at=min(times),max_age_seconds=MAX_AGE)
+            result=dict(base=base,legs=legs,observed_at=min(times),max_age_seconds=MAX_AGE)
+            if preview_notional is not None:
+                result['sizing'],preview_quantity=_dollar_sizing(preview_notional,order_notional,markets,legs)
+            if preview_quantity is not None:
+                result['round_trip']=self._round_trip(books,side,preview_quantity)
+            return result
         except Exception:
             raise Reject('fresh public quote unavailable; no fallback') from None

@@ -72,6 +72,9 @@ class AsterPrivate:
         allowed={('GET','/fapi/v3/positionSide/dual'):set(),('GET','/fapi/v3/account'):set(),
                  ('GET','/fapi/v3/positionRisk'):set(),('GET','/fapi/v3/openOrders'):set(),
                  ('GET','/fapi/v3/order'):{'symbol','origClientOrderId'},
+                 ('DELETE','/fapi/v3/order'):{'symbol','origClientOrderId'},
+                 ('GET','/fapi/v3/leverageBrackets'):{'symbol'},
+                 ('POST','/fapi/v3/leverage'):{'symbol','leverage'},
                  ('GET','/fapi/v3/userTrades'):{'symbol','orderId','limit'},
                  ('POST','/fapi/v3/order'):{'symbol','side','positionSide','type','timeInForce','quantity','price','newClientOrderId','reduceOnly','newOrderRespType'}}
         self.authority.require_read(self.identity)
@@ -87,7 +90,7 @@ class AsterPrivate:
                 message_types={'Message':[dict(name='msg',type='string')]},message_data={'msg':payload})
             signature=self._wallet.sign_message(message).signature.hex()
             wire=payload+'&signature='+signature
-            url=BASE_URL+route+('?' + wire if method=='GET' else '')
+            url=BASE_URL+route+('?' + wire if method in ('GET','DELETE') else '')
             transport=self._transport or HTTPTransport()
             try:
                 raw=await transport.send(method,url,body=wire if method=='POST' else None,headers={'Content-Type':'application/x-www-form-urlencoded'})
@@ -100,6 +103,27 @@ class AsterPrivate:
         if not isinstance(mode,dict) or mode.get('dualSidePosition') is not False:raise Reject('Aster requires existing one-way mode; no settings changed')
         account=await self._request('GET','/fapi/v3/account',{})
         if not isinstance(account,dict) or account.get('canTrade') is not True:raise Reject('Aster account trading eligibility unverified')
+
+    async def leverage_state(self,target):
+        from .leverage import observation
+        symbol=self.market.raw['symbol']
+        positions=await self._request('GET','/fapi/v3/positionRisk',{})
+        rows=[r for r in positions if r['symbol']==symbol and r['positionSide']=='BOTH']
+        if len(rows)!=1:raise Reject('Aster leverage scope unavailable')
+        brackets=await self._request('GET','/fapi/v3/leverageBrackets',dict(symbol=symbol))
+        if isinstance(brackets,list) and len(brackets)==1:brackets=brackets[0]
+        if brackets['symbol']!=symbol:raise Reject('Aster leverage bracket scope mismatch')
+        maximum=max(number(b['initialLeverage'],True) for b in brackets['brackets'])
+        mode=rows[0]['marginType'].lower()
+        return observation(rows[0]['leverage'],maximum,'cross' if mode=='crossed' else mode,target)
+
+    async def set_leverage(self,target,mode):
+        from uuid import uuid4
+        nonce=self.ledger.nonce_history.reserve('leverage:'+uuid4().hex,
+            max(int(time.time()*1000000),self._last_nonce+1),monotonic=True)
+        raw=await self._request('POST','/fapi/v3/leverage',dict(symbol=self.market.raw['symbol'],leverage=target),nonce=nonce)
+        if raw['symbol']!=self.market.raw['symbol'] or number(raw['leverage'])!=target:
+            raise Reject('Aster leverage acknowledgement mismatch')
 
     async def positions(self):
         raw=await self._request('GET','/fapi/v3/positionRisk',{})
@@ -142,8 +166,13 @@ class AsterPrivate:
             oid=self._bind_ack(raw,client_id)
             if raw.get('status') not in ('NEW','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'):raise Reject('unknown order status')
             self.ledger.status(client_id,'ACK_ONLY')
-            return dict(status=raw['status'],order_id=oid,filled_base=None)
+            filled = raw.get('executedQty') if raw['status'] in ('CANCELED','EXPIRED','REJECTED') else None
+            return dict(status=raw['status'],order_id=oid,filled_base=filled)
         except Reject:return dict(status='UNKNOWN',filled_base=None)
+
+    async def cancel_maker(self, client_id, order_id):
+        nonce=self.ledger.nonce_history.reserve('cancel:'+client_id,max(int(time.time()*1000000),self._last_nonce+1),monotonic=True)
+        await self._request('DELETE','/fapi/v3/order',dict(symbol=self.market.raw['symbol'],origClientOrderId=client_id),nonce=nonce)
 
     async def fills(self, order_id):
         import json
@@ -156,10 +185,14 @@ class AsterPrivate:
         out=[];seen=set()
         for r in raw:
             if (r.get('symbol')!=self.market.raw['symbol'] or r.get('orderId')!=order_id or type(r.get('id')) is not int
-                or r['id'] in seen or r.get('commissionAsset')!='USDT' or r.get('positionSide')!='BOTH'
+                or r['id'] in seen or r.get('positionSide')!='BOTH'
                 or r.get('side')!=expected['side'].upper()):raise Reject('Aster fill identity/fee mismatch')
             seen.add(r['id'])
-            out.append(dict(id=str(r['id']),quantity=str(number(r['qty'],True)),price=str(number(r['price'],True)),fee=str(number(r['commission'])),fee_currency='USDT'))
+            from .fill_fees import fee_fields
+            out.append(dict(id=str(r['id']),quantity=str(number(r['qty'],True)),price=str(number(r['price'],True)),
+                            **fee_fields(r.get('commission'),r.get('commissionAsset'),'USDT',optional=self.authority.independent)))
+            if type(r.get('time')) is int and r['time']>0:
+                out[-1]['executed_at']=str(number(r['time'])/1000)
         if sum((number(r['quantity']) for r in out),number('0'))>number(expected['quantity']):raise Reject('Aster overfill')
         return out
 
@@ -171,7 +204,7 @@ class AsterPrivate:
         nonce=self.ledger.reserve(order,max(int(time.time()*1000000),getattr(self,'_last_nonce',0)+1),monotonic=True)
         params=dict(symbol=self.market.raw['symbol'],side=order.side.upper(),positionSide='BOTH',type='LIMIT',
             timeInForce='GTX' if order.kind=='LIMIT' else 'IOC',quantity=str(order.quantity),price=str(order.price),
-            newClientOrderId=order.client_id,reduceOnly='false',newOrderRespType='ACK')
+            newClientOrderId=order.client_id,reduceOnly=str(order.reduce_only).lower(),newOrderRespType='ACK')
         try:
             raw=await self._request('POST','/fapi/v3/order',params,nonce=nonce)
             oid=self._bind_ack(raw,order.client_id)

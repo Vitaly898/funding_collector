@@ -14,7 +14,7 @@ import stat
 import uuid
 from .domain import Reject, number
 
-PATHS=('config.json','entry-cost-policy.json','worker','signer-0','signer-1')
+PATHS=('config.json','entry-cost-policy.json','worker','signer-0','signer-1','exit-worker','exit-signer-0','exit-signer-1')
 
 
 def sync(path):
@@ -101,7 +101,7 @@ def _task_evidence(row):
 def has_execution_evidence(root):
     """Only a demonstrably never-sent ledger may admit a distinct future grant."""
     try:
-        for name in ('worker','signer-0','signer-1'):
+        for name in PATHS[2:]:
             folder=root/name
             if not folder.exists():continue
             if any(p.name not in ('orders.sqlite3','orders.sqlite3-wal','orders.sqlite3-shm','orders.sqlite3-journal','writer.lock') for p in folder.iterdir()):return True
@@ -135,7 +135,7 @@ def has_execution_evidence(root):
 def writers_stopped(root):
     fds=[]
     try:
-        for name in ('worker','signer-0','signer-1'):
+        for name in PATHS[2:]:
             path=root/name/'writer.lock'
             if path.exists():
                 fd=os.open(path,os.O_RDWR|os.O_NOFOLLOW);fds.append(fd)

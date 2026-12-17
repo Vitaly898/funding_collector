@@ -6,6 +6,7 @@ sandbox: same-user/root/dependency compromise remains out of scope. Python/SDK
 immutable copies cannot be reliably erased; kill fences active authority.
 """
 import asyncio
+from contextlib import nullcontext
 import ctypes
 from dataclasses import dataclass
 import json
@@ -18,11 +19,18 @@ import time
 from types import SimpleNamespace
 from .domain import Reject, number, exact_sum
 from .execution_failure import refusal_stage, exception_failure, validate_failure, validate_submit_ack, ExecutionRefusal
-from .live import Authority, Order
+from .live import Authority, FEE_CURRENCY, Order
+from .stepwise import timed_maker, remaining_step, independent, maker_terminal, POST_ONLY_REJECTIONS, MAKER_OPEN
+from .stepwise import UnsentMakerQuoteMoved, requotable_maker
 from .keystore import MAX_SECRET_BYTES, _decode_secret
 
 ACK='ARM EXACT SCOPED ORDERS'
 LIMIT=1024*1024
+
+
+def transaction_writer(bridge):
+    history = getattr(getattr(bridge, 'ledger', None), 'nonce_history', None)
+    return history.transaction_writer() if history is not None else nullcontext()
 
 
 @dataclass(frozen=True)
@@ -84,7 +92,29 @@ def _receive(conn):
     return json.loads(conn.recv_bytes(LIMIT))
 
 
-def validate_read_result(method, value):
+def prepared_entry_start(spec, order):
+    """Use the committed start for the same in-flight maker, as with staged exits."""
+    from contextlib import closing
+    import sqlite3
+    from pathlib import Path
+
+    grant = spec.stepwise
+    path = Path(spec.journal).parent/'worker'/'orders.sqlite3'
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT data FROM tasks WHERE id=?',(grant['intent_id'],)).fetchone()
+    if not row:
+        raise Reject('staged entry has no committed worker state')
+    state = json.loads(row[0])
+    intent = state['intent']
+    if (intent['id'] != grant['intent_id'] or intent['side'] != grant['side']
+            or intent['stepwise'] != grant['policy'] or state['scope'] != grant['scope']
+            or state['phase'] != 'PRIMARY_PENDING' or not state['children']
+            or state['children'][-1]['orders'].get('primary') != dict(client_id=order.client_id,status='PENDING')):
+        raise Reject('staged entry order not prepared on this leg')
+    return number(state.get('entry_started_at'), True)
+
+
+def validate_read_result(method, value, *, optional_fees=False):
     """Validate the existing normalized read contract, never a raw SDK body.
 
     This grants no authority and does not infer a fill from a status or ACK.
@@ -99,6 +129,8 @@ def validate_read_result(method, value):
             raise Reject('invalid normalized observation')
         number(v, positive)
     if method=='order_status':
+        if value == dict(status='absent_after_rejection',filled_base='0'):
+            return dict(value)
         statuses={'UNKNOWN','open','pending','filled','partially_filled','canceled','cancelled','expired','rejected',
                   'NEW','OPEN','PENDING','FILLED','PARTIALLY_FILLED','CANCELED','CANCELLED','EXPIRED','REJECTED','UNTRIGGERED',
                   'triggered','marginCanceled','vaultWithdrawalCanceled','openInterestCapCanceled',
@@ -106,23 +138,33 @@ def validate_read_result(method, value):
                   'liquidatedCanceled','scheduledCancel','canceled-post-only','canceled-reduce-only',
                   'canceled-position-not-allowed','canceled-margin-not-allowed','canceled-too-much-slippage',
                   'canceled-not-enough-liquidity','canceled-self-trade','canceled-expired','canceled-oco',
-                  'in-progress','canceled-child','canceled-liquidation','canceled-invalid-balance'}
-        if (type(value) is not dict or not {'status'} <= set(value) <= {'status','order_id','filled_base'}
+                  'in-progress','canceled-child','canceled-liquidation','canceled-invalid-balance','badAloPxRejected'}
+        if (type(value) is not dict or not {'status'} <= set(value) <= {'status','order_id','filled_base','stream_received_at','lookup_result'}
                 or type(value['status']) is not str or value['status'] not in statuses
                 or ('order_id' in value and not ident(value['order_id']))):
             raise Reject('invalid normalized observation')
         if value.get('filled_base') is not None: numeric(value['filled_base'])
+        if 'lookup_result' in value:
+            lookup=value['lookup_result']
+            if not ((value['status']=='UNKNOWN' and lookup=='unknownOid')
+                     or ('order_id' in value and ((value['status']=='UNKNOWN' and lookup=='both_unknown')
+                                                  or (value['status']!='UNKNOWN' and lookup=='found_by_oid')
+                                                  or (value['status']=='open' and lookup=='found_in_open_orders')))):
+                raise Reject('invalid normalized observation')
+        if 'stream_received_at' in value:
+            if value['status'] != 'filled': raise Reject('invalid stream observation')
+            numeric(value['stream_received_at'], True)
         return dict(value)
     if method!='fills' or type(value) is not list:
         raise Reject('invalid normalized observation')
     for row in value:
         required={'id','quantity','price','fee','fee_currency'}
         if (type(row) is not dict or not required <= set(row) <= required|{'executed_at'}
-                or not ident(row['id']) or type(row['fee_currency']) is not str
-                or row['fee_currency'] not in ('USD','USDC','USDT')):
+                or not ident(row['id']) or not (row['fee_currency'] in ('USD','USDC','USDT')
+                    or optional_fees and row['fee_currency'] is None and row['fee'] is None)):
             raise Reject('invalid normalized observation')
         for field in ('quantity','price','fee','executed_at'):
-            if field in row: numeric(row[field],field!='fee')
+            if field in row and not (field=='fee' and optional_fees and row[field] is None): numeric(row[field],field!='fee')
     return [dict(row) for row in value]
 
 
@@ -151,10 +193,51 @@ class StepwiseFillProof:
                 e.update(confirmed=False, invalid=True)
                 self.save(ident, e)
 
+    async def rejected_and_absent(self, bridge, ident):
+        """Only an explicit venue rejection (never UNKNOWN) can use empty open orders."""
+        if not timed_maker(self.spec.stepwise['policy']):
+            return False
+        row = self.db.execute('SELECT request FROM orders WHERE id=? AND status=?',(ident,'REJECTED')).fetchone()
+        if not row or json.loads(row[0])['kind']!='LIMIT':
+            return False
+        if self.db.execute('SELECT 1 FROM stepwise_fills WHERE id=?',(ident,)).fetchone():
+            return False
+        if await bridge.open_orders() != []:
+            return False
+        self.save(ident,dict(grant=self.grant,request=row[0],trades={},invalid=False,confirmed=True,
+                            order_id=None,status='absent_after_rejection',filled_base='0'))
+        return True
+
+    async def reconcile_acknowledged_maker(self, bridge, ident, status):
+        if status.get('lookup_result')!='both_unknown' or not timed_maker(self.spec.stepwise['policy']):
+            return status
+        reconcile = getattr(bridge,'reconcile_maker',None)
+        row = self.db.execute('SELECT request FROM orders WHERE id=? AND status=?',(ident,'ACK_ONLY')).fetchone()
+        if reconcile is None or row is None:
+            return status
+        request = json.loads(row[0])
+        if request['kind']!='LIMIT':
+            return status
+        from hyperliquid.utils.error import ClientError, ServerError
+        from requests.exceptions import RequestException
+        try:
+            return await reconcile(request,status['order_id']) or status
+        except (OSError, RequestException, ServerError):
+            return status
+        except ClientError as error:
+            if error.status_code != 429:
+                raise
+            return status
+
     def status(self, ident, status):
-        row = self.db.execute('SELECT request FROM orders WHERE id=?', (ident,)).fetchone()
+        row = self.db.execute('SELECT request,status FROM orders WHERE id=?', (ident,)).fetchone()
         if row is None: raise Reject('status outside reserved child scope')
         old = self.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?', (ident,)).fetchone()
+        if (not old and row[1] in ('PENDING','UNKNOWN','REJECTED')
+                and status['status']=='UNKNOWN' and status.get('order_id') is None):
+            # No exchange identity to bind yet. The durable rejected reservation
+            # still blocks replacement until we record terminal status AND trades.
+            return
         e: dict = json.loads(old[0]) if old else dict(grant=self.grant, request=row[0], trades={}, invalid=False)
         oid = status.get('order_id')
         oid = str(oid) if oid is not None else None
@@ -165,7 +248,7 @@ class StepwiseFillProof:
                 or (filled is not None and (number(filled) < exact_sum(number(f['quantity']) for f in e['trades'].values())
                                             or number(filled) > number(json.loads(row[0])['quantity'])))):
             e['invalid'] = True
-        if e.get('confirmed') and str(status['status']).lower() != 'filled': e['invalid'] = True
+        if e.get('confirmed') and (str(status['status']).lower() != e['status'] or filled != e.get('filled_base')): e['invalid'] = True
         e.update(status=str(status['status']).lower(), order_id=oid, filled_base=filled, confirmed=False)
         self.save(ident, e)
         if e['invalid']: raise Reject('changed authoritative order identity/history')
@@ -182,28 +265,43 @@ class StepwiseFillProof:
             if len(current) != len(rows) or any(not k for k in current): raise Reject('duplicate/missing trade ID')
             for key, old in e['trades'].items():
                 new = current.get(key)
-                economic = lambda f: {k: v for k, v in f.items() if k != 'executed_at'}
+                ignored={'executed_at','fee','fee_currency'} if independent(self.spec.stepwise['policy']) else {'executed_at'}
+                economic = lambda f: {k: v for k, v in f.items() if k not in ignored}
                 if new is None or economic(old) != economic(new): raise Reject('trade history lost/changed')
                 if 'executed_at' in old:
                     if 'executed_at' in new and old['executed_at'] != new['executed_at']: raise Reject('trade time changed')
                     new['executed_at'] = old['executed_at']
             for other, raw in self.db.execute('SELECT id, evidence FROM stepwise_fills'):
                 if other != ident and set(current).intersection(json.loads(raw)['trades']): raise Reject('trade reused across children')
-            target = number(json.loads(e['request'])['quantity'], True)
+            request = json.loads(e['request'])
+            target = number(request['quantity'], True)
             total = exact_sum(number(f['quantity'], True) for f in current.values())
             if total > target: raise Reject('trade overfill')
             reported = e['filled_base']
             complete = e['status'] == 'filled' and total == target
             if complete and reported is not None and number(reported) != target:
                 raise Reject('status/trade conservation mismatch')
+            if (timed_maker(self.spec.stepwise['policy']) and request['kind']=='LIMIT'
+                    and maker_terminal(e['status'])):
+                if e['status'] in POST_ONLY_REJECTIONS and total != 0:
+                    raise Reject('post-only rejection conflicts with trades')
+                complete = reported is not None and total == number(reported)
+            if self.spec.stepwise.get('exit_ioc_retry'):
+                from .spread_exit import zero_exit_ioc
+                complete=complete or zero_exit_ioc(self.spec.stepwise,request,e['status'],reported,total)
             e.update(trades=current, confirmed=complete)
+            if complete:
+                # Only authenticated terminal status plus conserved trades settles
+                # a reserved submission whose transport returned no outcome.
+                self.db.execute("UPDATE orders SET status=? WHERE id=? AND status IN ('PENDING','UNKNOWN')",
+                                (e['status'],ident))
             self.save(ident, e)
         except Exception:
             self.invalidate(client=ident)
             raise
 
 
-def require_stepwise_fill_proof(db, spec, ident, request):
+def require_stepwise_fill_proof(db, spec, ident, request, *, allow_closed=False):
     """Read-only boundary check; old/absent evidence is never a confirmation."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stepwise_fills'").fetchone():
         raise Reject('child has no authenticated full-fill proof')
@@ -211,9 +309,27 @@ def require_stepwise_fill_proof(db, spec, ident, request):
     if row is None: raise Reject('child has no authenticated full-fill proof')
     e = json.loads(row[0])
     if (e['grant'] != stepwise_budget(spec)['grant_id'] or json.loads(e['request']) != request
-            or not e['confirmed'] or e['invalid'] or e['status'] != 'filled' or e['order_id'] is None
-            or exact_sum(number(f['quantity'], True) for f in e['trades'].values()) != number(request['quantity'], True)):
+            or not e['confirmed'] or e['invalid']):
         raise Reject('child lacks exact authenticated full-fill proof')
+    if e['order_id'] is None:
+        if (allow_closed and timed_maker(spec.stepwise['policy']) and request['kind']=='LIMIT'
+                and e['status']=='absent_after_rejection' and not e['trades'] and e['filled_base']=='0'
+                and db.execute("SELECT 1 FROM orders WHERE id=? AND status='REJECTED'",(ident,)).fetchone()):
+            return number('0')
+        raise Reject('child lacks exact authenticated full-fill proof')
+    total = exact_sum(number(f['quantity'], True) for f in e['trades'].values())
+    if allow_closed and spec.stepwise.get('exit_ioc_retry'):
+        from .spread_exit import zero_exit_ioc
+        if zero_exit_ioc(spec.stepwise,request,e['status'],e['filled_base'],total):
+            return total
+    if (allow_closed and timed_maker(spec.stepwise['policy']) and request['kind']=='LIMIT'
+            and maker_terminal(e['status'])
+            and (e['status'] not in POST_ONLY_REJECTIONS or total == 0)
+            and e['filled_base'] is not None and total == number(e['filled_base']) and total <= number(request['quantity'],True)):
+        return total
+    if e['status']!='filled' or total != number(request['quantity'],True):
+        raise Reject('child lacks exact authenticated full-fill proof')
+    return total
 
 
 def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=None):
@@ -232,6 +348,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
         async def run_bridge(bridge,snapshot):
             proof = None
             fee_observation = None
+            target=spec.stepwise['policy'].get('leverage') if spec.stepwise else None
+            leverage_ready=target is None
             if not read_only:
                 if until is None:bridge.authority.arm_operation(ACK)
                 else:bridge.authority.arm(ACK,lifetime=max(1,min(900,int(until-time.monotonic()))))
@@ -251,23 +369,80 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                     if spec.stepwise.get('server_auto'):
                         from .entry_cost_policy import require_fee_bound
                         require_fee_bound(spec,fee_observation)
-                    own=snapshot()
+                    paired_maker = order.kind=='LIMIT' and requotable_maker(spec.stepwise)
+                    if paired_maker:
+                        from concurrent.futures import ThreadPoolExecutor
+                        from .public import PublicReadUnavailable
+                        try:
+                            with ThreadPoolExecutor(max_workers=1) as pool:
+                                paired_read=pool.submit(public_snapshot,counter_spec)
+                                own=snapshot()
+                                counter=paired_read.result()
+                        except PublicReadUnavailable:
+                            raise Reject('maker quote no longer meets fresh hedge bound') from None
+                    else:
+                        own=snapshot()
                     # A confirmed directional maker already passed the paired gate.
                     # Its immutable fill proof is still required below, but a maker
                     # public outage must not block the risk-reducing opposite IOC.
                     from .stepwise import independent
                     directional_hedge = (spec.stepwise['role']=='hedge'
                                          and (independent(spec.stepwise['policy']) or spec.stepwise['policy'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1')))
-                    counter=None if independent(spec.stepwise['policy']) or directional_hedge else public_snapshot(counter_spec)
-                    step = validate_stepwise_order(spec,bridge,own,counter,order)
-                    validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
+                    if not paired_maker:
+                        counter=None if independent(spec.stepwise['policy']) or directional_hedge else public_snapshot(counter_spec)
+                    settled = None
+                    if 'exit_spread' in spec.stepwise:
+                        from .spread_exit import verify_exit_order, exit_edge
+                        settled, minimum = verify_exit_order(spec, bridge.ledger, order)
+                        if order.kind == 'LIMIT':
+                            market, book, _ = counter
+                            if (market.symbol,market.market_id) != (counter_spec.symbol,counter_spec.asset_id):
+                                raise Reject('exit hedge market mismatch')
+                            buy = order.side == 'buy'
+                            now = time.time()
+                            try:
+                                h = book.walk('sell' if buy else 'buy',order.quantity,now,3)['vwap']
+                            except Reject:
+                                raise Reject('exit spread no longer available') from None
+                            sale,purchase = (h,order.price) if buy else (order.price,h)
+                            edge = exit_edge(sale,purchase,spec.stepwise.get('entry_basis'))
+                            if not 0 <= now-own[1].observed_at <= 3 or edge < minimum:
+                                raise Reject('exit spread no longer available')
+                    elif timed_maker(spec.stepwise['policy']):
+                        from .stepwise import HEDGE_BOUND, entry_mid_spread_meets, maker_price_bound
+                        policy = spec.stepwise['policy']
+                        if spec.stepwise['role'] == 'primary':
+                            market, book, _ = counter
+                            if (market.symbol, market.market_id) != (counter_spec.symbol, counter_spec.asset_id):
+                                raise Reject('countervenue metadata identity changed')
+                            buy = order.side == 'buy'
+                            now = time.time()
+                            started_at = prepared_entry_start(spec,order) if policy.get('staged_entry') else None
+                            if not entry_mid_spread_meets(
+                                    policy, order.side, own[1], book, started_at=started_at, now=now):
+                                raise Reject('maker quote no longer meets fresh hedge bound')
+                            if policy.get('pricing_rule') == HEDGE_BOUND:
+                                try:
+                                    depth = book.walk('sell' if buy else 'buy', order.quantity, now, 3)
+                                except Reject:
+                                    raise Reject('maker quote no longer meets fresh hedge bound') from None
+                                bound = maker_price_bound(policy, order.side, depth['vwap'],
+                                                          started_at=started_at, now=now)
+                                if order.price > bound if buy else order.price < bound:
+                                    raise Reject('maker quote no longer meets fresh hedge bound')
+                        settled = validate_timed_reservation(spec,bridge.ledger,order)
+                    else:
+                        step = validate_stepwise_order(spec,bridge,own,counter,order)
+                        validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
                     validate_snapshot(bridge,own,order,stepwise_spec=spec)
                     bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
+                    return settled
                 bridge.ledger.bind_budget(stepwise_budget(spec),guard=grant_guard)
                 proof = StepwiseFillProof(spec, bridge.ledger)
             stream_start=getattr(bridge,'start_order_stream',None)
             if not read_only and wake_event is not None and stream_start is not None:
                 stream_start(wake_event)
+            fee_currency = FEE_CURRENCY[spec.identity.deployment]
             _send(conn,dict(ok=True,market=dict(symbol=m.symbol,market_id=m.market_id,size_step=str(m.size_step))))
             while until is None or time.monotonic()<until:
                 request=_receive(conn)
@@ -275,21 +450,26 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                 try:
                     if not isinstance(request,dict) or set(request)!={'method','arg'}:raise Reject('typed RPC required')
                     method,arg=request['method'],request['arg']
-                    if read_only and method not in ('positions','open_orders','registration','account_fees'):
+                    if read_only and method not in ('positions','open_orders','registration','account_fees','leverage_state'):
                         raise Reject('read-only signer forbids execution')
                     if method=='submit':
+                        if not leverage_ready:raise Reject('market leverage not verified')
                         if not isinstance(arg,dict) or set(arg)!=set(Order.__dataclass_fields__):raise Reject('typed order required')
                         order=Order(**arg)
                         with refusal_stage('preflight_authority'):
                             bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                         # Guard is implemented below; hydration tests never contact network.
                         with refusal_stage('initial_snapshot'):
-                            validate_snapshot(bridge,snapshot(),order,stepwise_spec=spec)
+                            # Timed independent hedges re-read and validate this
+                            # market inside the mandatory reservation guard before signing.
+                            guarded_maker = order.kind=='LIMIT' and requotable_maker(spec.stepwise)
+                            if not guarded_maker and not (spec.stepwise and timed_maker(spec.stepwise['policy']) and spec.stepwise['role']=='hedge'):
+                                validate_snapshot(bridge,snapshot(),order,stepwise_spec=spec)
                         if spec.stepwise and spec.stepwise.get('server_auto'):
                             from .entry_cost_policy import read_fees, require_fee_bound
                             with refusal_stage('account_fees'):
                                 fee_observation=require_fee_bound(spec,await read_fees(bridge,spec))
-                        with refusal_stage('adapter_submit'):
+                        with refusal_stage('adapter_submit'), transaction_writer(bridge):
                             result=await bridge.submit(order)
                         # Only Lighter's known private tx hash is discarded. Every
                         # other extra field or malformed value fails closed.
@@ -297,6 +477,33 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                                 ('lighter-core-mainnet','lighter-rh-mainnet')):
                             result={k:v for k,v in result.items() if k!='tx_hash'}
                         result=validate_submit_ack(result)
+                    elif method in ('leverage_state','apply_leverage') and arg is None and target is not None:
+                        if method=='leverage_state':
+                            result=await bridge.leverage_state(target)
+                        else:
+                            from .leverage import apply_leverage
+                            with transaction_writer(bridge):
+                                result=await apply_leverage(bridge,target)
+                            leverage_ready=True
+                    elif method=='cancel_maker':
+                        if not proof or not timed_maker(spec.stepwise['policy']) or (spec.stepwise['role']!='primary' and 'exit_spread' not in spec.stepwise):
+                            raise Reject('maker cancellation outside grant')
+                        row=bridge.ledger.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?',(arg,)).fetchone()
+                        if not row:raise Reject('unobserved maker')
+                        e=json.loads(row[0])
+                        if (e['grant']!=proof.grant or e['invalid'] or e['status'] not in MAKER_OPEN
+                                or not e['order_id'] or e.get('cancel_requested') or json.loads(e['request'])['kind']!='LIMIT'):
+                            raise Reject('cancel requires one known working maker')
+                        e['cancel_requested']=True
+                        proof.save(arg,e)
+                        try:
+                            with transaction_writer(bridge):
+                                await bridge.cancel_maker(arg,e['order_id'])
+                            result=True
+                        except Exception:
+                            # The order may have filled during cancellation, or
+                            # the response may be lost. Only reconcile from here.
+                            result=False
                     elif method=='close_quote':
                         result=make_close_quote(bridge,snapshot(),arg)
                     elif method=='registration' and arg is None:
@@ -313,11 +520,17 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         try:
                             with refusal_stage('order_status_request'):
                                 result=await bridge.order_status(arg)
+                                if proof:
+                                    result=await proof.reconcile_acknowledged_maker(bridge,arg,result)
                             with refusal_stage('order_status_validation'):
-                                result={k:result[k] for k in ('status','order_id','filled_base') if k in result}
+                                result={k:result[k] for k in ('status','order_id','filled_base','stream_received_at','lookup_result') if k in result}
                                 result=validate_read_result('order_status',result)
                             with refusal_stage('status_proof_validation'):
-                                if proof: proof.status(arg, result)
+                                if (proof and result['status']=='UNKNOWN' and result.get('order_id') is None
+                                        and await proof.rejected_and_absent(bridge,arg)):
+                                    result=dict(status='absent_after_rejection',filled_base='0')
+                                elif proof:
+                                    proof.status(arg, result)
                         except Exception:
                             with refusal_stage('status_proof_validation'):
                                 if proof: proof.invalidate(client=arg)
@@ -326,14 +539,13 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         with refusal_stage('fills_request'):
                             rows=await bridge.fills(arg)
                         with refusal_stage('fills_validation'):
-                            fee_currency={'extended-mainnet-starknet':'USD','aster-mainnet':'USDT'}.get(spec.identity.deployment,'USDC')
+                            from .fill_fees import fee_fields
                             result=[dict(id=str(r['id']),quantity=str(number(r['quantity'],True)),price=str(number(r['price'],True)),
-                                         fee=str(number(r['fee'])),fee_currency=fee_currency) for r in rows if r['fee_currency']==fee_currency]
-                            if len(result)!=len(rows):raise Reject('unsupported fee')
+                                         **fee_fields(r.get('fee'),r.get('fee_currency'),fee_currency,optional=bridge.authority.independent)) for r in rows]
                             for source,fill in zip(rows,result):
                                 if source.get('executed_at') is not None:
                                     fill['executed_at']=str(number(source['executed_at'],True))
-                            result=validate_read_result('fills',result)
+                            result=validate_read_result('fills',result,optional_fees=bridge.authority.independent)
                         with refusal_stage('fill_proof_validation'):
                             if proof: proof.fills(arg, result)
                     else:raise Reject('operation not allowlisted')
@@ -344,7 +556,23 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                             if proof and method == 'fills': proof.invalidate(order_id=arg)
                     except Exception as invalidation_error:
                         error=invalidation_error
-                    failure=exception_failure(error) if method in ('submit','order_status','fills') else None
+                    failure=exception_failure(error) if method in ('submit','order_status','fills','registration') else None
+                    if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
+                        _send(conn,dict(ok=False,code='lighter_nonce_conflict'))
+                        continue
+                    if (method=='submit' and requotable_maker(spec.stepwise)
+                            and failure and failure['code']=='maker_quote_moved' and order.kind=='LIMIT'
+                            and not bridge.ledger.db.execute('SELECT 1 FROM orders WHERE id=?',(order.client_id,)).fetchone()):
+                        # Every adapter reserves durably before sending. Only this
+                        # pre-reservation refusal can release the worker's intent.
+                        _send(conn,dict(ok=True,unreserved=order.client_id))
+                        continue
+                    if (method=='submit' and spec.stepwise and timed_maker(spec.stepwise['policy'])
+                            and isinstance(arg,dict) and arg.get('kind')=='LIMIT' and set(arg)==set(Order.__dataclass_fields__)
+                            and bridge.ledger.db.execute('SELECT 1 FROM orders WHERE id=? AND request=?',
+                                (arg['client_id'],json.dumps({k:str(v) for k,v in arg.items()},sort_keys=True))).fetchone()):
+                        _send(conn,dict(ok=True,result=dict(status='UNKNOWN',filled_base=None)))
+                        continue
                     _send(conn,dict(ok=False, failure=failure) if failure else dict(ok=False))
         async def serve():
             try:
@@ -395,7 +623,7 @@ def validate_stepwise_order(spec, bridge, own, counter, order):
     if (order.side!=side or order.quantity!=plan[step] or order.reduce_only
             or order.kind!=('LIMIT' if primary else 'MARKET')):raise Reject('child role/quantity mismatch')
     if primary and not independent(g['policy']):
-        quote=price_step(g['policy'],g['side'],order.quantity,own,counter,deployment=spec.identity.deployment)
+        quote=price_step(g['policy'],g['side'],order.quantity,own,counter)
         if quote is None or (side=='buy' and order.price>quote['primary_price']) or (side=='sell' and order.price<quote['primary_price']):
             raise Reject('fresh after-cost entry edge outside grant')
     return step
@@ -412,7 +640,7 @@ def paired_stepwise_spec(spec):
     return replace(SessionSpec(**data), stepwise=grant)
 
 
-def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confirmed=False):
+def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confirmed=False, settled=False):
     """Read only the exact bound counter journal; absence is NOT an empty grant."""
     import sqlite3
     from pathlib import Path
@@ -432,12 +660,46 @@ def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confi
         if not budget or json.loads(budget[0]) != stepwise_budget(spec):
             raise Reject('counter immutable grant mismatch')
         rows = [(ident, json.loads(raw), status) for ident, raw, status in
-                db.execute('SELECT id, request, status FROM orders')]
+                db.execute('SELECT id, request, status FROM orders ORDER BY rowid')]
+        if settled:
+            return [(ident, require_stepwise_fill_proof(db,spec,ident,request,allow_closed=True))
+                    for ident,request,_ in rows]
         if require_confirmed:
             for ident, request, _ in rows: require_stepwise_fill_proof(db, spec, ident, request)
         return rows
     finally:
         db.close()
+
+
+def validate_timed_reservation(spec, ledger, order):
+    """Replay terminal maker attempts against their exact hedges under the reservation lock."""
+    from .stepwise_worker import client_id
+    g=spec.stepwise
+    own=[(ident,require_stepwise_fill_proof(ledger.db,spec,ident,json.loads(raw),allow_closed=True))
+         for ident,raw in ledger.db.execute('SELECT id,request FROM orders ORDER BY rowid')]
+    other=read_stepwise_reservations(paired_stepwise_spec(spec),settled=True)
+    primary=g['role']=='primary'
+    makers,hedges=(own,other) if primary else (other,own)
+    due=[]
+    for index,(ident,qty) in enumerate(makers):
+        if ident!=client_id(g['scope'],g['intent_id'],index,'primary'):
+            raise Reject('maker attempt identity mismatch')
+        if qty:
+            due.append((client_id(g['scope'],g['intent_id'],index,'hedge'),qty))
+    filled=exact_sum(q for _,q in makers)
+    if primary:
+        if hedges!=due:raise Reject('previous maker not fully hedged')
+        ident=client_id(g['scope'],g['intent_id'],len(makers),'primary')
+        quantity=remaining_step(g['policy'],filled)
+        side=g['side']
+    else:
+        if not due or hedges!=due[:-1]:raise Reject('no unique unhedged maker')
+        ident,quantity=due[-1]
+        side='sell' if g['side']=='buy' else 'buy'
+    if (order.client_id!=ident or order.quantity!=quantity or order.side!=side or order.reduce_only
+            or order.kind!=('LIMIT' if primary else 'MARKET')):
+        raise Reject('order differs from proven maker/hedge quantity or scope')
+    return exact_sum(q for _,q in own)
 
 
 def validate_stepwise_reservation(spec, ledger, own, counter, order, step):
@@ -626,11 +888,16 @@ class SignerSession:
                     if method=='submit':raise ExecutionRefusal('rpc_transport') from None
                     raise
                 if response.get('ok') is not True:
-                    if method in ('submit','order_status','fills') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
+                    if method=='apply_leverage' and response==dict(ok=False,code='lighter_nonce_conflict'):
+                        raise Reject('lighter_nonce_conflict')
+                    if method in ('submit','order_status','fills','registration') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
                         failure=validate_failure(response['failure'])
                         if failure is not None:raise ExecutionRefusal(**failure)
                     raise Reject('signer refused')
                 if method=='submit':
+                    if ('unreserved' in response and requotable_maker(self.spec.stepwise) and arg['kind']=='LIMIT'
+                            and response==dict(ok=True,unreserved=arg['client_id'])):
+                        raise UnsentMakerQuoteMoved()
                     if type(response) is not dict or set(response)!={'ok','result'} or response['ok'] is not True:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable')
                     return validate_submit_ack(response['result'])
@@ -638,13 +905,16 @@ class SignerSession:
                     if type(response) is not dict or set(response)!={'ok','result'}:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable')
                     try:
-                        return validate_read_result(method,response['result'])
+                        return validate_read_result(method,response['result'],optional_fees=getattr(getattr(self,'authority',None),'independent',False))
                     except Exception:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable') from None
                 return response['result']
             except Exception as error:
+                if isinstance(error, UnsentMakerQuoteMoved):raise
                 self.close()
-                failure=exception_failure(error) if method in ('submit','order_status','fills') else None
+                if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
+                    raise
+                failure=exception_failure(error) if method in ('submit','order_status','fills','registration') else None
                 if method in ('submit','order_status','fills'):
                     failure=failure or dict(stage='rpc_transport',code='rpc_unavailable')
                     # The whole metadata/logging path is best effort.
@@ -669,5 +939,8 @@ class SignerSession:
         from .entry_cost_policy import validate_fee_snapshot
         return validate_fee_snapshot(self.spec,self._rpc('account_fees'))
     async def open_orders(self):return self._rpc('open_orders')
+    async def cancel_maker(self,client_id):return self._rpc('cancel_maker',client_id)
+    async def leverage_state(self):return self._rpc('leverage_state')
+    async def apply_leverage(self):return self._rpc('apply_leverage')
     async def order_status(self,client_id):return self._rpc('order_status',client_id)
     async def fills(self,order_id):return self._rpc('fills',order_id)

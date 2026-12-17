@@ -62,7 +62,7 @@ test('read-only source rendering uses literal rows, units, missing/zero costs, s
  assert.equal(typeof ui.renderEntrySources,'function');
  const host=new Element('div');ui.renderEntrySources(doc,host,fixture());
  const text=host.textContent;
- for(const expected of ['<img src=x onerror=alert(1)>','Core ↔ RH · нужна проверка аккаунтов','Только обзор','-0.25','Funding · годовое представление истории','bps/hr','100k','Медиана 7д','Рынок закрыт','as_of: —','Усечено upstream','Ограниченное покрытие'])assert.ok(text.includes(expected),expected);
+ for(const expected of ['<img src=x onerror=alert(1)>','Core ↔ RH · нужна проверка аккаунтов','Только обзор','-0,0025','Funding · годовое представление истории','%/ч','100k','Медиана 7д','Рынок закрыт','as_of: —','Усечено upstream','Ограниченное покрытие'])assert.ok(text.includes(expected),expected);
  assert.equal(descendants(host,'img').length,0);
  const links=descendants(host,'a');assert.equal(links.length,2);
  for(const link of links){assert.equal(link.rel,'noopener noreferrer');assert.equal(link.target,'_blank');assert.ok(ui.entrySourceURL(link.href));}
