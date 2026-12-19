@@ -111,10 +111,11 @@ def partial_ioc_factory(spec, secret):
     return bridge, snapshot
 
 
-def test_service_completes_partial_ioc_through_signer_and_adapter(tmp_path):
+@pytest.mark.parametrize('entry_terms', [{}, dict(entry_target_bps='20', wait_until_stopped=True)])
+def test_service_completes_partial_ioc_through_signer_and_adapter(tmp_path, entry_terms):
     config, keys = configuration(tmp_path, HL, 'lighter-core-mainnet')
     config['intent']['stepwise'] = dict(mode='DN_PRIVATE_INDEPENDENT_V1',
-                                       total_target='.04', per_order_step='.02', maker_timeout_seconds=60)
+                                       total_target='.04', per_order_step='.02', maker_timeout_seconds=60, **entry_terms)
     service = LiveService(tmp_path/'private', public_reader=reader,
                           session_factory=lambda v, s: SignerSession(v, s, factory=partial_ioc_factory))
     try:

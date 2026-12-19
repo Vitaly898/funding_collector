@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Funding Collector · LIVE</title><link rel="stylesheet" href="/style.css"><script src="/ws-prices.js" defer></script><script src="/app.js" defer></script></head>
 <body><header><div><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#203932"/><path d="M7 21h5l4-11 2 12 3-8h4" fill="none" stroke="#82e7bf" stroke-width="2.4" stroke-linejoin="round"/></svg><strong>Funding Collector</strong><span class="badge">LIVE</span></div><button id="logout" hidden>Выйти</button></header>
-<main><aside class="risk"><strong>Реальные средства · LIMIT → подтверждённые сделки → встречный IOC</strong> Попытка набора по целевому спреду длится до часа. После подтверждённой отмены остатка хеджируется только исполненное количество. Стоп не отменяет ордера и не закрывает позиции. Выход из браузера не останавливает исполнение. Неизвестный результат требует сверки.</aside><p id="message" role="status" aria-live="polite"></p>
+<main><aside class="risk"><strong>Реальные средства · LIMIT → подтверждённые сделки → встречный IOC</strong> После подтверждённой отмены остатка хеджируется только исполненное количество. Стоп не отменяет ордера и не закрывает позиции. Выход из браузера не останавливает исполнение. Неизвестный результат требует сверки.</aside><p id="message" role="status" aria-live="polite"></p>
 <section id="login-panel" class="login"><h1>Вход владельца</h1><p>Пароль создаётся оператором через локальный <code>init</code>. Веб-сессия — 60 минут. Выход не останавливает запущенную стратегию.</p><form id="login"><label>Пароль владельца<input type="password" name="password" required autocomplete="current-password" maxlength="1024"></label><button type="submit">Войти</button></form></section>
 <div id="workspace" hidden>
 <nav role="tablist" aria-label="Рабочее пространство"><button id="tab-trade" role="tab" aria-controls="trade" aria-selected="true" type="button">Торговля</button><button id="tab-history" role="tab" aria-controls="history" aria-selected="false" tabindex="-1" type="button">История</button><button id="tab-connections" role="tab" aria-controls="connections" aria-selected="false" tabindex="-1" type="button">Подключения</button><button id="tab-diagnostics" role="tab" aria-controls="diagnostics" aria-selected="false" tabindex="-1" type="button">Диагностика</button></nav>
@@ -93,7 +93,7 @@
 </div>
 <div class="strategy-footer">
  <div class="strategy-feedback"><p id="config-message" role="alert" tabindex="-1"></p><button id="config-connections" type="button" class="secondary" hidden>Перейти к подключению</button></div>
- <span class="strategy-timing">Вход и выход — до 1 часа. После запуска бот ждёт выбранный спред.</span>
+  <span class="strategy-timing">Пока стратегия активна, бот ждёт спред входа без ограничения времени. На выход по целевому спреду отводится 1 час.</span>
  <label class="consent"><input id="create-flat-confirmed" type="checkbox" required>Беру ответственность за существующие позиции и ордера</label>
  <div class="strategy-buttons"><button id="save-config" type="submit" disabled>Создать и запустить</button><button id="cancel-strategy" class="secondary" type="button">Отмена</button></div>
 </div>

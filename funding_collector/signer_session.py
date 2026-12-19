@@ -550,8 +550,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         state = prepared_entry_state(spec, order)
                         if type(state.get('entry_attempt')) is not int or state['entry_attempt'] < 1:
                             raise Reject('invalid timed entry attempt')
-                        deadline = number(state.get('entry_deadline'), True)
-                        if number(time.time()) >= deadline:
+                        from .stepwise import entry_deadline_reached
+                        if entry_deadline_reached(spec.stepwise['policy'], state['entry_deadline'], time.time()):
                             # The RPC reports an unsent maker only after independently
                             # checking that this client ID has no durable reservation.
                             raise ExecutionRefusal('reservation', 'maker_quote_moved')

@@ -17,7 +17,7 @@ from .domain import Reject, number, exact_sum
 from .execution_log import emit_entry_check
 from .live import Order
 from .live_worker import Worker, elapsed_ms, submission_response_lost
-from .stepwise import ENTRY_WINDOW_SECONDS, UnsentMakerQuoteMoved, entry_mid_spread_bps, entry_minimum, set_entry_fees
+from .stepwise import ENTRY_WINDOW_SECONDS, UnsentMakerQuoteMoved, entry_deadline_reached, entry_mid_spread_bps, entry_minimum, set_entry_fees
 from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, target_maker_check
 
 TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ENTRY_FINISHED', 'ENTRY_PAUSED', 'ATTENTION', 'UNKNOWN'}
@@ -27,7 +27,8 @@ EXIT_CANCEL_RECHECK_SECONDS = 60
 
 
 def _entry_expired(state):
-    return 'entry_deadline' in state and time.time() >= state['entry_deadline']
+    return 'entry_deadline' in state and entry_deadline_reached(
+        state['intent']['stepwise'], state['entry_deadline'], time.time())
 
 
 def _maker_window_expired(state):
@@ -98,7 +99,9 @@ class StepwiseWorker(Worker):
         grant = getattr(getattr(self.primary, 'spec', None), 'stepwise', None)
         if timed_maker(intent['stepwise']) and 'exit_spread' not in (grant or {}):
             start = time.time()
-            state.update(entry_deadline=start + ENTRY_WINDOW_SECONDS, entry_attempt=1)
+            # Keep timed-maker reconciliation even when the approved entry has no expiry.
+            deadline = None if intent['stepwise'].get('wait_until_stopped') else start + ENTRY_WINDOW_SECONDS
+            state.update(entry_deadline=deadline, entry_attempt=1)
             if intent['stepwise'].get('staged_entry'):
                 state['entry_started_at'] = start
         self._save(state, 'created')

@@ -83,6 +83,11 @@ def main():
         page.reload()
         expect(clock).to_contain_text('До паузы')
         expect(card.locator('.position-summary')).not_to_contain_text('До паузы')
+        # Previously approved hourly strategies still have a real deadline;
+        # a newly configured open-ended entry has no countdown at all.
+        policy['wait_until_stopped'] = True
+        state['entry_deadline'] = None
+        expect(clock).to_have_count(0)
         spread=card.locator('.strategy-entry-spread')
         expect(spread).to_have_text('Спред на графике: +0,2124%')
         maker=card.locator('.strategy-maker-spread')

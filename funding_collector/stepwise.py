@@ -47,6 +47,12 @@ def timed_maker(policy):
     return independent(policy) and policy.get('maker_timeout_seconds') == 60
 
 
+def entry_deadline_reached(policy, deadline, now):
+    if deadline is None and policy.get('wait_until_stopped') is True:
+        return False
+    return number(now) >= number(deadline)
+
+
 def set_entry_fees(state):
     from .fill_fees import totals
     fees = totals(fill for rows in state['fills'].values() for fill in rows)
@@ -180,6 +186,10 @@ def validate_policy(p):
         if 'entry_target_bps' in policy:
             if not timed_maker(policy):
                 raise Reject('signed target requires timed maker reconciliation')
+            if 'wait_until_stopped' in policy:
+                if policy['wait_until_stopped'] is not True:
+                    raise Reject('wait_until_stopped must be true when present')
+                fields.add('wait_until_stopped')
             for key in ('entry_target_bps', 'exit_target_bps'):
                 if key not in policy:
                     continue

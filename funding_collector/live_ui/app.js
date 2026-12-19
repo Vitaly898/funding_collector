@@ -331,7 +331,7 @@ function buildSimpleConfig(common,identities,quote,feeCaps=[],selectedMarkets){
   if(common.history_entry_pct!==undefined||common.history_exit_pct!==undefined){
    const entry=exitParameters(common.history_entry_pct),exit=exitParameters(common.history_exit_pct);
    if(!entry||!exit)throw Error('INVALID_TARGETS');
-   Object.assign(policy,{entry_target_bps:entry.target_spread_bps,exit_target_bps:exit.target_spread_bps});
+    Object.assign(policy,{entry_target_bps:entry.target_spread_bps,exit_target_bps:exit.target_spread_bps,wait_until_stopped:true});
   }else if(common.entry_pricing==='hedge'||common.entry_pricing==='near_taker'){
      const staged=common.entry_threshold_mode==='staged',buffer=staged?'0':common.buffer_bps;
      if(!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(buffer)||!(Number(buffer)>=0&&Number(buffer)<10000))throw Error('INVALID_ENTRY_THRESHOLD');

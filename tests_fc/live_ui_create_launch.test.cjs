@@ -10,6 +10,7 @@ const quote={legs:[{symbol:'BTCUSDT',asset_id:1},{symbol:'BTC-USD',asset_id:8}]}
 test('both chart targets become exact scoped strategy terms, without a time-based price relaxation',()=>{
  const config=buildSimpleConfig(common,identities,quote,['','.001']);
  assert.equal(config.intent.stepwise.entry_target_bps,'-5');
+ assert.equal(config.intent.stepwise.wait_until_stopped,true);
  assert.equal(config.intent.stepwise.exit_target_bps,'-12.5');
  assert.equal(config.intent.stepwise.staged_entry,undefined);
  assert.deepEqual(config.legs.map(l=>l.symbol),['BTCUSDT','BTC-USD']);

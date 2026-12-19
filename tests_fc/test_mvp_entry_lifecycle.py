@@ -35,6 +35,22 @@ def paused(state):
     assert Decimal(state['residual_base']) == 0
 
 
+def test_open_ended_target_enters_after_a_day_without_restarting_the_clock(tmp_path, clock):
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20', wait_until_stopped=True))
+    with entry.worker() as worker:
+        books(entry, favorable=False)
+        assert tick(worker)['status'] == 'WAITING'
+    clock[0] += 86401
+    with entry.worker() as worker:
+        books(entry, favorable=False)
+        state = tick(worker)
+        assert state['status'] == 'WAITING' and state['entry_deadline'] is None
+        assert not entry.p.calls
+        books(entry)
+        assert tick(worker)['phase'] == 'PRIMARY_PENDING'
+        assert len(entry.p.calls) == 1
+
+
 def test_one_attempt_covers_wait_reprice_hedged_step_and_restart(tmp_path, clock):
     entry = Entry(tmp_path, TIMED)
     with entry.worker() as worker:
