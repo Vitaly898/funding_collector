@@ -126,11 +126,13 @@ def status(root):
             statuses = {'NEW','RUNNING','UNKNOWN','ATTENTION','COMPLETED_CONFIRMED'}
             phases = {'BASELINE','PRIMARY_PENDING','HEDGE_PENDING','COMPLETE'}
             if v2:
-                statuses.add('WAITING'); phases.add('PRIMARY_READY')
+                statuses.update(('WAITING','ENTRY_PAUSED','ENTRY_FINISHED')); phases.add('PRIMARY_READY')
             if s.get('status') not in statuses:raise Reject('invalid worker status')
             if s.get('phase') not in phases:raise Reject('invalid worker phase')
-            if s.get('status') == 'WAITING' and s.get('phase') != 'BASELINE':
+            if s.get('status') in ('WAITING','ENTRY_PAUSED') and s.get('phase') != 'BASELINE':
                 raise Reject('invalid stepwise waiting observation')
+            if s.get('status') == 'ENTRY_FINISHED' and s.get('phase') != 'COMPLETE':
+                raise Reject('invalid finished entry observation')
             row={k:s[k] for k in ('status','phase')}
             if v2: row['mode'] = STEPWISE_MODE
             row.update({k:str(number(s[k])) for k in ('primary_filled','hedge_filled','residual_base')})
@@ -319,7 +321,7 @@ async def supervise(worker, c, sessions):
                 if entry['event'] in EVENTS:
                     log_event(entry['event'],sequence=entry['sequence'],status=state['status'],phase=state['phase'])
             seen=len(state['journal'])
-            if state['status'] in {'COMPLETED_CONFIRMED','ATTENTION','UNKNOWN'}:
+            if state['status'] in {'COMPLETED_CONFIRMED','ATTENTION','UNKNOWN','ENTRY_PAUSED','ENTRY_FINISHED'}:
                 log_event('worker_session_finished',status=state['status'],
                           possible_remaining_exposure=True,automatic_flatten=False)
                 return 0

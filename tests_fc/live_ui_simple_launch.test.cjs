@@ -11,10 +11,28 @@ const response=(data,status=200)=>({ok:status<400,status,json:async()=>data});
 test('client permits exact CSRF new API payloads and exposes only safe conflict enums',async()=>{
  const calls=[];const client=UI.createClient({fetch:async(path,options)=>{calls.push({path,options});return path==='/api/auth/status'?response({authenticated:true,csrf_token:'synthetic-csrf'}):response({error:'runtime_locked'},409);}});
  await client.bootstrap();
- for(const [name,body] of [['unlock-runtime',{passphrases:['synthetic-first-pass','synthetic-second-pass']}],['launch',{strategy_id:'a',positions_flat_confirmed:true}],['launch-exit',{strategy_id:'a',min_spread_bps:'0',confirmed:true}],['delete-strategy',{strategy_id:'a',confirmed:true}]]){
+ for(const [name,body] of [['unlock-runtime',{passphrases:['synthetic-first-pass','synthetic-second-pass']}],['launch',{strategy_id:'a',positions_flat_confirmed:true}],['entry-decision',{strategy_id:'a',decision:'continue',attempt:2}],['launch-exit',{strategy_id:'a',min_spread_bps:'0',confirmed:true}],['delete-strategy',{strategy_id:'a',confirmed:true}]]){
   await assert.rejects(client.mutate(name,body),{message:'runtime_locked'});
   const req=calls.at(-1);assert.equal(req.path,'/api/live/'+name);assert.deepEqual(JSON.parse(req.options.body),body);assert.equal(req.options.headers['X-CSRF-Token'],'synthetic-csrf');
  }
+});
+test('a pause offers decisions for the observed attempt instead of normal launch',()=>{
+ const f=fixture();
+ const state={status:'ENTRY_PAUSED',entry_attempt:2,hedge_filled:'0.00',intent:{id:'a'}};
+ f.flow.update({...f.row,state});f.flow.open('a');
+ assert.equal(f.dialog.open,false);
+ assert.match(UI.statusText(state.status,{running:false}),/пауз/i);
+ assert.deepEqual(UI.entryDecisionLabels(state),{continue:'Продолжить ожидание ещё на час',finish:'Завершить попытку'});
+ assert.deepEqual(UI.entryDecisionLabels({...state,hedge_filled:'.00000001'}),{continue:'Продолжить набор ещё на час',accept:'Оставить текущий объём'});
+ assert.deepEqual(UI.entryDecisionLabels({...state,status:'RUNNING'}),{});
+ f.flow.update({...f.row,state:{...state,status:'ENTRY_FINISHED'}});f.flow.open('a');
+ assert.equal(f.dialog.open,false);
+});
+test('switching position monitoring requests funding for that exact strategy',async()=>{
+ let requested;
+ const client=UI.createClient({fetch:async path=>{requested=path;return response({id:'extra-2'});}});
+ assert.deepEqual(await client.positionFunding('extra-2'),{id:'extra-2'});
+ assert.equal(requested,'/api/live/position-funding?strategy_id=extra-2');
 });
 function fixture(){
  const node=()=>Object.assign(new EventTarget(),{disabled:false,textContent:'',hidden:false});
@@ -72,28 +90,57 @@ test('runtime binds new dialogs and unlock while deleting old page handlers',()=
  for(const id of ['launch-form','exit-form','delete-form','runtime-unlock'])assert.ok(code.includes("$('"+id+"').addEventListener('submit'"),id);
  assert.match(code,/action:'delete-strategy'/);assert.match(code,/client\.mutate\('unlock-runtime'/);
 });
-test('exit opens without submitting, confirms one selected policy and preserves a resumed exit',async()=>{
- const f=fixture(),exitMode={value:'wait'};
- const flow=UI.createLaunchFlow({client:f.client,dialog:f.dialog,submit:f.submit,message:f.message,cancel:f.cancel,action:'launch-exit',exitMode,onResult:r=>f.renders.push(r)});
+test('exit submits a signed chart spread in bps and resumes the exact previous grant',async()=>{
+ const f=fixture(),exitTarget=Object.assign(new EventTarget(),{value:'0'});
+ const flow=UI.createLaunchFlow({client:f.client,dialog:f.dialog,submit:f.submit,message:f.message,cancel:f.cancel,action:'launch-exit',exitTarget,onResult:r=>f.renders.push(r)});
  const state={status:'COMPLETED_CONFIRMED',intent:{id:'a',stepwise:{mode:'DN_PRIVATE_INDEPENDENT_V1'}}};
  flow.update({...f.row,state});
  flow.open('b');assert.equal(f.dialog.open,false);
  flow.open('a');assert.equal(f.dialog.open,true);assert.equal(f.calls.length,0);
  f.cancel.dispatchEvent(new Event('click'));assert.equal(f.calls.length,0);
- for(const [mode,exit,expected] of [
-  ['wait',null,{min_spread_bps:'0',round_trip:true,staged_exit:false}],
-  ['fast',null,{min_spread_bps:'-5',round_trip:true,staged_exit:true}],
-  ['wait',{status:'WAITING',min_spread_bps:'0',entry_basis:{},staged_exit:true},{min_spread_bps:'0',round_trip:true,staged_exit:true}]
+ for(const [pct,exit,expected] of [
+  ['0',null,{target_spread_bps:'0'}],
+  ['-0,05',null,{target_spread_bps:'-5'}],
+  ['+0.1291',null,{target_spread_bps:'12.91'}],
+  ['99.999999999999999999',null,{target_spread_bps:'9999.9999999999999999'}],
+  ['99',{status:'WAITING',exit_target_bps:'-10',min_spread_bps:'-10',exit_deadline:1000},{target_spread_bps:'-10'}],
+  ['0',{status:'WAITING',min_spread_bps:'0',entry_basis:{},staged_exit:true},{min_spread_bps:'0',round_trip:true,staged_exit:true}]
  ]){
   flow.update({...f.row,state:{...state,exit}});
-  flow.open('a');exitMode.value=mode;
+  flow.open('a');exitTarget.value=pct;
   const count=f.calls.length,pending=flow.submit();await flow.submit();
   assert.equal(f.calls.length,count+1);
   assert.deepEqual(f.calls.at(-1),{name:'launch-exit',body:{strategy_id:'a',confirmed:true,...expected}});
   f.resolve({});await pending;
  }
+ flow.update({...f.row,state});flow.open('a');
+ for(const bad of ['','not numeric','-100','1e-2']){
+  exitTarget.value=bad;exitTarget.dispatchEvent(new Event('input'));
+  const count=f.calls.length;await flow.submit();
+  assert.equal(f.calls.length,count);assert.equal(f.submit.disabled,true);
+ }
+ // A command accepted by another tab must not turn this already-open form
+ // into consent to resume a different target.
+ flow.update({...f.row,state:{...state,exit:{status:'WAITING',exit_target_bps:'5',exit_deadline:4900}}});
+ assert.equal(f.dialog.open,false);
  flow.update({...f.row,state:{...state,exit:{status:'COMPLETED_CONFIRMED'}}});
  flow.open('a');assert.equal(f.dialog.open,false);
+});
+test('unbound historical exit requires explicit original legacy terms, including decimal spelling',async()=>{
+ const f=fixture(),field=value=>Object.assign(new EventTarget(),{value});
+ const exitTarget=field('0'),legacyMinimum=field(''),legacyScope=field('');
+ const flow=UI.createLaunchFlow({client:f.client,dialog:f.dialog,submit:f.submit,message:f.message,cancel:f.cancel,
+  action:'launch-exit',exitTarget,legacyMinimum,legacyScope,onResult:r=>f.renders.push(r)});
+ const state={status:'COMPLETED_CONFIRMED',intent:{id:'a',stepwise:{mode:'DN_PRIVATE_INDEPENDENT_V1'}},
+  exit:{status:'NEW',legacy_exit_unbound:true}};
+ flow.update({...f.row,state});flow.open('a');
+ assert.equal(f.submit.disabled,true);
+ legacyMinimum.value='-5.0';legacyMinimum.dispatchEvent(new Event('input'));
+ assert.equal(f.submit.disabled,true);
+ legacyScope.value='staged';legacyScope.dispatchEvent(new Event('change'));
+ assert.equal(f.submit.disabled,false);
+ const pending=flow.submit();assert.deepEqual(f.calls[0].body,{strategy_id:'a',confirmed:true,min_spread_bps:'-5.0',round_trip:true,staged_exit:true});
+ f.resolve({});await pending;
 });
 test('actual markup replaces legacy page and forms with accessible compact native dialogs',()=>{
  const html=fs.readFileSync('funding_collector/live_ui/index.html','utf8');

@@ -15,6 +15,7 @@ import uuid
 from .domain import Reject, number
 
 PATHS=('config.json','entry-cost-policy.json','worker','signer-0','signer-1','exit-worker','exit-signer-0','exit-signer-1')
+FUNDING_OBSERVATIONS = 'funding-monitor.json'
 
 
 def sync(path):
@@ -104,7 +105,10 @@ def has_execution_evidence(root):
         for name in PATHS[2:]:
             folder=root/name
             if not folder.exists():continue
-            if any(p.name not in ('orders.sqlite3','orders.sqlite3-wal','orders.sqlite3-shm','orders.sqlite3-journal','writer.lock') for p in folder.iterdir()):return True
+            known = {'orders.sqlite3','orders.sqlite3-wal','orders.sqlite3-shm','orders.sqlite3-journal','writer.lock'}
+            if name == 'worker':
+                known.add(FUNDING_OBSERVATIONS)
+            if any(p.name not in known for p in folder.iterdir()):return True
             path=folder/'orders.sqlite3'
             if not path.exists():
                 if any(folder.iterdir()):return True

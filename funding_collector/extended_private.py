@@ -150,6 +150,8 @@ class ExtendedPrivate:
     SDK HTTP helpers are deliberately avoided because they log error payloads.
     """
     DEPLOYMENT = 'extended-mainnet-starknet'
+    supports_target_exit = True
+    repeatable_exact_cancel = True  # Unsigned DELETE by the original external ID.
 
     def __init__(self, credentials, identity, raw_market, authority, journal, *,
                  session, fee_rate, timeout_seconds=10, max_pages=20):

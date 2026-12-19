@@ -1,0 +1,79 @@
+"""Verify holding decisions and the final dollar result without exchange traffic."""
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+def main():
+    assets = Path(__file__).resolve().parents[1] / 'funding_collector/live_ui'
+    venues = ['lighter-core-mainnet', 'lighter-rh-mainnet']
+    legs = [dict(deployment=v, symbol=s, asset_id=i) for i, (v, s) in enumerate(zip(venues, ['AAA', 'BBB']))]
+    policy = dict(mode='DN_PRIVATE_INDEPENDENT_V1', total_target='1', per_order_step='1',
+                  entry_target_bps='20', exit_target_bps='-12.5', maker_timeout_seconds=60)
+    intent = dict(id='holding', side='buy', quantity='1', stepwise=policy)
+    def analytics(long_price, short_price):
+        return {key: dict(average_price=price, quantity='1', fees_by_currency={'USD': '.2'})
+                for key, price in zip(('primary', 'hedge'), (long_price, short_price))}
+    monitor = dict(warnings=[dict(code='loss_8h', level='suggest_exit')], coverage_seconds=3600,
+                   start_usd_hr='1', current_usd_hr='-2', held_usd_hr='-2', average_1h_usd_hr='-1',
+                   loss_8h_usd='16', loss_threshold_usd='9.6', budget_usd='28.8', f4_start_usd='96',
+                   paid_fees_known_usd='.4', fees_complete=True, actions=['start_exit', 'continue_holding', 'details'])
+    state = dict(intent=intent, status='COMPLETED_CONFIRMED', primary_filled='1', hedge_filled='1',
+                 residual_base='0', analytics=analytics('100', '104'), funding_monitor=monitor)
+    strategy = dict(id=intent['id'], legs=legs, intent=intent, status=state['status'], analytics=state['analytics'])
+    settled = None
+    errors = []
+
+    def offline(route):
+        url = urlsplit(route.request.url)
+        if route.request.method != 'GET' or url.hostname != 'card.test':
+            errors.append(route.request.url)
+            return route.abort()
+        if url.path in ('/', '/style.css', '/app.js', '/ws-prices.js', '/caret.svg'):
+            return route.fulfill(path=assets / (url.path.strip('/') or 'index.html'))
+        if url.path == '/api/auth/status':
+            return route.fulfill(json={'authenticated': True, 'csrf_token': 'fixture'})
+        if url.path == '/api/live/status':
+            return route.fulfill(json=dict(mode='LIVE', strategies=[strategy], state=state,
+                                           vaults=[dict(automatic_ready=True)] * 2))
+        if url.path == '/api/live/position-funding':
+            return route.fulfill(json=dict(id='holding', funding_usdc=settled))
+        if url.path == '/api/live/price':
+            return route.fulfill(status=409, json={})
+        errors.append(url.path)
+        route.abort()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'))
+        page = browser.new_page(service_workers='block')
+        page.route('**/*', offline)
+        page.route_web_socket('**/*', lambda ws: ws.close())
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto('http://card.test/')
+        card = page.locator('#strategy-list .strategy-card')
+        expect(card).to_contain_text('Шорт · Lighter · RH · BBB')
+        expect(card).to_contain_text('За следующие 8 часов возможен расход 16,00')
+        card.get_by_role('button', name='Продолжить удержание').click()
+        expect(card).to_contain_text('Удержание продолжается')
+        card.get_by_role('button', name='Начать выход').click()
+        expect(page.locator('#exit-target')).to_have_value('-0.125')
+        page.locator('#cancel-exit').click()
+        state['exit'] = dict(status='COMPLETED_CONFIRMED', primary_filled='1', hedge_filled='1',
+                             analytics=analytics('99.9', '105'))
+        monitor.update(warnings=[], paid_fees_known_usd='.8')
+        pnl = card.locator('.position-result')
+        expect(pnl).to_contain_text('Фактический результат')
+        expect(pnl.locator('b')).to_have_text('—')
+        expect(pnl).to_contain_text('не хватает данных: фандинг')
+        settled = '8'
+        page.reload()
+        expect(pnl.locator('b')).to_contain_text('6,10')
+        expect(card).to_contain_text('Ценовой P/L двух ног')
+        browser.close()
+    assert not errors, errors
+
+
+if __name__ == '__main__':
+    main()

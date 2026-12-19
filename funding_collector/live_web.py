@@ -101,7 +101,15 @@ class Handler(BaseHTTPRequestHandler):
                 status,result=429,{'error':'rate_limited'}
             else:
                 acquired=True
-                data=self.body(fields,('round_trip','staged_exit')) if name=='launch_exit' else self.body(fields)
+                if name == 'launch_exit':
+                    data = self.body(fields, ('target_spread_bps', 'min_spread_bps', 'round_trip', 'staged_exit'))
+                    if 'target_spread_bps' in data:
+                        if set(data) != fields | {'target_spread_bps'} or not isinstance(data['target_spread_bps'], str):
+                            raise ValueError('invalid target exit')
+                    elif 'min_spread_bps' not in data:
+                        raise ValueError('missing exit threshold')
+                else:
+                    data = self.body(fields)
                 s.service._authorization_lock=s.sessions.lock
                 s.service._authorization=lambda:s.sessions.validate(token)==csrf
                 result=getattr(s.service,name)(**data,authority_id=authority_id,epoch=epoch)
@@ -110,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
             safe={'runtime_locked','positions_not_flat','open_orders_present','strategy_mismatch',
                     'strategy_running','archive_reconciliation_required','entropy_agent_name_mismatch','leverage_limit','leverage_unavailable','lighter_nonce_conflict',
                      'connection_in_use','connection_not_found','connection_exists','strategy_market_in_use',
-                     'strategy_account_in_use'}
+                      'strategy_account_in_use','entry_decision_stale','exit_adapter_unsupported'}
             code=str(error)
             status,result=409,{'error':code if code in safe else 'operation_refused'}
         except (ValueError,TypeError,KeyError,UnicodeError):status,result=400,{'error':'invalid_request'}
@@ -211,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
         history_capture=self.command=='POST' and path=='/api/live/history/snapshot'
         spread_history=self.command=='GET' and history=='/api/live/spread-history'
         if spread_history or history_stats or history_capture or (self.command=='GET' and
-                (history=='/api/live/history' or path in ('/api/live/entry-sources','/api/live/position-funding'))):
+                (history in ('/api/live/history','/api/live/position-funding') or path=='/api/live/entry-sources')):
             token=self.token('fc_session')
             status,result=200,None
             try:
@@ -221,8 +229,10 @@ class Handler(BaseHTTPRequestHandler):
                     else:result=s.service.capture_history_balances(**fields)
                 elif spread_history:
                     from urllib.parse import parse_qsl
-                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=5))
-                    if set(fields)!={'primary','hedge','primary_symbol','hedge_symbol','side'}:
+                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=8))
+                    pair={'primary','hedge','primary_symbol','hedge_symbol','side'}
+                    analysis={'period_days','history_entry_pct','history_exit_pct'}
+                    if set(fields) not in (pair,pair|analysis):
                         raise ValueError()
                     if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
                     else:result=s.service.spread_history(**fields)
@@ -233,18 +243,18 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError()
                     if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
                     else:result=s.service.history_stats(int(fields['start']),int(fields['end']),fields.get('deployment'))
-                elif history=='/api/live/history':
+                elif history in ('/api/live/history','/api/live/position-funding'):
                     import re
                     from urllib.parse import parse_qsl
                     fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=1))
                     ident=fields.get('strategy_id')
                     if fields and (ident is None or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',ident)):
                         raise ValueError()
-                    if ident is not None and not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    funding=history=='/api/live/position-funding'
+                    if (funding or ident is not None) and not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    elif funding:result=s.service.position_funding(ident)
                     else:result=s.service.trade_history(ident)
-                elif path=='/api/live/entry-sources':result=s.service.entry_sources()
-                elif not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
-                else:result=s.service.position_funding()
+                else:result=s.service.entry_sources()
             except Reject:status,result=409,{'error':'operation_refused'}
             except (ValueError,TypeError):status,result=400,{'error':'invalid_request'}
             except Exception:status,result=500,{'error':'operation_failed'}
@@ -265,7 +275,8 @@ class Handler(BaseHTTPRequestHandler):
         runtime_operations={
             '/api/live/unlock-runtime':('unlock_runtime',{'passphrases'}),
             '/api/live/launch':('launch',{'strategy_id','positions_flat_confirmed'}),
-            '/api/live/launch-exit':('launch_exit',{'strategy_id','min_spread_bps','confirmed'}),
+            '/api/live/entry-decision':('entry_decision',{'strategy_id','decision','attempt'}),
+            '/api/live/launch-exit':('launch_exit',{'strategy_id','confirmed'}),
             '/api/live/inspect-leverage':('inspect_leverage',{'strategy_id'}),
             '/api/live/delete-connection':('delete_connection',{'identity','confirmed'}),
             '/api/live/update-connection':('update_connection',{'identity','deployment','account','api_key_index','secret','passphrase'}),

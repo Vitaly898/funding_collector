@@ -3,17 +3,21 @@
 No SDK imports or exchange reads on construction/status. Never resumes authority.
 The application lock is held until all lifecycle work has actually finished.
 """
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import os
 from pathlib import Path
 import stat
 import threading
+import time
 
 from .domain import Reject, number
 from .execution_log import lifecycle, emit_lifecycle
 
 WARNING = 'possible_remaining_exposure: lock does not cancel orders or flatten positions'
+STOPPED_STATES = {'UNKNOWN', 'ATTENTION', 'COMPLETED_CONFIRMED', 'DONE', 'ENTRY_PAUSED', 'ENTRY_FINISHED'}
+OMITTED = object()
+EXIT_TERMS = ('exit_target_bps', 'exit_deadline', 'staged_exit', 'exit_ioc_retry', 'entry_basis')
 
 
 def strategy_analytics(state):
@@ -26,9 +30,7 @@ def strategy_analytics(state):
         quantity=sum((number(r['quantity'],True) for r in rows),Decimal(0))
         notional=sum((number(r['quantity'],True)*number(r['price'],True) for r in rows),Decimal(0))
         from .fill_fees import totals
-        from .stepwise import independent
-        deferred=independent(state['intent'].get('stepwise')) and state.get('status')!='COMPLETED_CONFIRMED'
-        fees=totals(rows) if rows and not deferred else None
+        fees=totals(rows) if rows else None
         sign=1 if state['intent']['side']=='buy' else -1
         if label=='hedge':sign=-sign
         result[label]=dict(quantity=str(quantity),signed_base=str(quantity*sign if quantity else Decimal(0)),
@@ -40,11 +42,13 @@ def strategy_analytics(state):
 
 
 class LiveService:
-    def __init__(self, root, *, session_factory=None, public_reader=None, connection_root=None):
+    def __init__(self, root, *, session_factory=None, public_reader=None, connection_root=None,
+                 book_connector=None, funding_reader=None, settlement_reader=None):
         self._root = Path(os.path.abspath(root))
         self._connection_root = Path(connection_root) if connection_root is not None else self._root
         self._factory = session_factory
         self._reader = public_reader
+        self._book_connector = book_connector
         self._meta = threading.RLock()
         self._operation = threading.Lock()
         self._closed = False
@@ -64,6 +68,12 @@ class LiveService:
         self._lease_timer = None
         self._funding_read_lock = threading.Lock()
         self._funding_cache = None
+        self._funding_monitor = None
+        self._funding_reader = funding_reader
+        self._settlement_reader = settlement_reader
+        # Never combine an injected trading/market transport with real funding reads.
+        self._external_funding = all(x is None for x in
+                                     (session_factory, public_reader, book_connector, funding_reader, settlement_reader))
         from .spread_history import CandleHistory
         self._candle_history = CandleHistory(self._root)
         self._guard_paths()
@@ -87,12 +97,15 @@ class LiveService:
                 from .supervised import load_config
                 self._config=load_config(self._root/'config.json',self._root)
             self._load_observation()
+            if self._state is not None:
+                self._start_funding_monitor()
         except Exception:
             os.close(self._fd);self._fd=None
             raise Reject('invalid_persisted_state') from None
 
     def _load_observation(self):
         import sqlite3,json
+        command = None
         path=self._root/'worker'/'orders.sqlite3'
         if path.exists():
             db=sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)
@@ -107,12 +120,81 @@ class LiveService:
                             opened=json.loads(db.execute('SELECT data FROM tasks WHERE id=?',(farming['opening_id'],)).fetchone()[0])
                             self._state=self._project_farming(opened,farming,loaded=True)
                     else:self._state=self._project(opened,loaded=True)
+                    command = opened.get('exit_command')
+                    if command is not None:
+                        self._state['exit'] = self._pending_exit(command)
+                        if opened.get('exit_adapter_unsupported'):
+                            self._error = 'exit_adapter_unsupported'
             finally:db.close()
         exit_path = self._root/'exit-worker'/'orders.sqlite3'
         if self._state and exit_path.is_file():
-            with sqlite3.connect(exit_path.as_uri()+'?mode=ro',uri=True) as db:
+            with closing(sqlite3.connect(exit_path.as_uri()+'?mode=ro',uri=True)) as db:
+                # The worker may have died between opening SQLite and creating tasks.
+                if command and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+                    return
                 row=db.execute('SELECT data FROM tasks WHERE id=?',(self._state['intent']['id'],)).fetchone()
-                if row:self._state['exit']=self._project(json.loads(row[0]),loaded=True)
+                if row:
+                    exit_state = json.loads(row[0])
+                    if exit_state['scope'] != [dict(leg, allow_close=True) for leg in opened['scope']]:
+                        raise Reject('exit scope mismatch')
+                    unbound = 'min_spread_bps' not in exit_state
+                    if unbound and (exit_state['status'] != 'NEW' or exit_state['phase'] != 'BASELINE'
+                                    or exit_state['children'] or exit_state.get('orders') or any(exit_state['fills'].values())
+                                    or any(number(exit_state[k]) for k in ('primary_filled', 'hedge_filled', 'residual_base'))
+                                    or any(k in exit_state for k in EXIT_TERMS)):
+                        raise Reject('invalid unbound exit task')
+                    if command:
+                        if exit_state['intent'] != command['intent'] or exit_state['scope'] != command['scope']:
+                            raise Reject('exit scope mismatch')
+                        if unbound:
+                            return  # super().add committed, ExitWorker.add had not yet bound the terms
+                        if any(exit_state.get(k) != command.get(k) for k in ('min_spread_bps', *EXIT_TERMS)):
+                            raise Reject('exit command mismatch')
+                    projected = self._project(exit_state, loaded=True)
+                    if unbound:
+                        projected['legacy_exit_unbound'] = True
+                    self._state['exit'] = projected
+
+    @staticmethod
+    def _pending_exit(command):
+        state = dict(intent=command['intent'], status='NEW', phase='INITIALIZING',
+                     primary_filled='0', hedge_filled='0', residual_base='0',
+                     fills={'primary': [], 'hedge': []}, journal=[],
+                     min_spread_bps=command['min_spread_bps'])
+        state.update({k: command[k] for k in EXIT_TERMS if k in command})
+        return LiveService._project(state, loaded=True)
+
+    def _persist_exit_command(self, config, *, unsupported=None):
+        """Bind terms to the completed opening before starting either exit signer."""
+        import json
+        import sqlite3
+        from .stepwise import MODE
+
+        grant = config.specs[0].stepwise
+        command = dict(intent=config.intent, scope=grant['scope'], min_spread_bps=grant['exit_spread'])
+        command.update({k: grant[k] for k in EXIT_TERMS if k in grant})
+        path = self._root/'worker'/'orders.sqlite3'
+        ident = config.intent['id']
+        with closing(sqlite3.connect(path.as_uri()+'?mode=rw', uri=True)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT data FROM tasks WHERE id=?', (ident,)).fetchone()
+            opened = json.loads(row[0]) if row else {}
+            if (opened.get('mode') != MODE or opened.get('version') != 2 or opened.get('status') != 'COMPLETED_CONFIRMED'
+                    or opened['scope'] != self._config.specs[0].stepwise['scope'] or opened['intent'] != self._config.intent
+                    or opened.get('accepted_quantity') != self._state.get('accepted_quantity')):
+                raise Reject('strategy_mismatch')
+            if 'exit_command' in opened and opened['exit_command'] != command:
+                raise Reject('exit command mismatch')
+            if opened.get('exit_command') != command or (
+                    unsupported is not None and bool(opened.get('exit_adapter_unsupported')) != unsupported):
+                opened['exit_command'] = command
+                if unsupported:
+                    opened['exit_adapter_unsupported'] = True
+                elif unsupported is False:
+                    opened.pop('exit_adapter_unsupported', None)
+                db.execute('UPDATE tasks SET data=? WHERE id=?', (json.dumps(opened, allow_nan=False), ident))
+        if 'min_spread_bps' not in self._state.get('exit', {}):
+            self._state = dict(self._state, exit=self._pending_exit(command))
 
     @staticmethod
     def _project(s,*,loaded=False):
@@ -120,37 +202,55 @@ class LiveService:
         from .domain import number
         result={k:s[k] for k in ('status','phase','intent','primary_filled','hedge_filled','residual_base')}
         result['fees_by_currency']={k:str(number(v)) for k,v in s.get('fees_by_currency',{}).items() if k in ('USD','USDC','USDT')}
-        result['fills']={label:[dict({k:r[k] for k in ('id','quantity','price','fee','fee_currency')},executed_at=r.get('executed_at')) for r in s['fills'][label]] for label in ('primary','hedge')}
+        result['fills']={label:[dict({k:r[k] for k in ('id','quantity','price')}, fee=r.get('fee'),
+                                     fee_currency=r.get('fee_currency'), executed_at=r.get('executed_at'))
+                                for r in s['fills'][label]] for label in ('primary','hedge')}
         from .execution_failure import validate_failure
         failure=validate_failure(s.get('failure'))
         if failure is not None:result['failure']=failure
         result['analytics']=strategy_analytics(s)
+        for field in ('entry_attempt', 'entry_deadline', 'accepted_quantity'):
+            if field in s:
+                result[field] = s[field]
         if 'entry_started_at' in s:
             from .stepwise import staged_entry_minimum
-            at=s['journal'][-1]['at'] if loaded or s['status'] in ('COMPLETED_CONFIRMED','ATTENTION','UNKNOWN') else time.time()
+            at=s['journal'][-1]['at'] if loaded or s['status'] in STOPPED_STATES else time.time()
             result['active_entry_min_bps']=str(staged_entry_minimum(s['entry_started_at'],at))
         if 'last_hedge_measurement' in s:result['last_hedge_measurement']=s['last_hedge_measurement']
+        if s.get('children') and 'execution_timing' in s['children'][-1]:
+            result['execution_timing'] = dict(s['children'][-1]['execution_timing'])
         if 'min_spread_bps' in s:
             from .spread_exit import spread_bps
             result['min_spread_bps']=s['min_spread_bps']
+            result['exit_mode'] = ('target_spread' if 'exit_target_bps' in s else
+                                   'round_trip' if 'entry_basis' in s else 'min_spread')
+            if 'exit_target_bps' in s:
+                from .domain import exact_sum
+                result.update(exit_target_bps=s['exit_target_bps'], exit_deadline=s['exit_deadline'])
+                for leg in ('primary', 'hedge'):
+                    filled = number(s[leg+'_filled'])
+                    result['remaining_'+leg] = str(exact_sum((s['intent']['quantity'], filled.copy_negate())))
             if s.get('staged_exit'):
                 import time
                 from .spread_exit import exit_minimum
                 result['staged_exit']=True
-                at=s['journal'][-1]['at'] if s['status'] in ('COMPLETED_CONFIRMED','ATTENTION','UNKNOWN') else time.time()
-                result['active_min_spread_bps']=str(exit_minimum(s,at))
+                if 'exit_started_at' in s:
+                    at=s['journal'][-1]['at'] if s['status'] in ('COMPLETED_CONFIRMED','ATTENTION','UNKNOWN') else time.time()
+                    result['active_min_spread_bps']=str(exit_minimum(s,at))
             if s.get('exit_ioc_retry'):
                 result['exit_ioc_retry']=True
             if 'entry_basis' in s:result['entry_basis']=s['entry_basis']
             if s['status']=='COMPLETED_CONFIRMED':
                 buy,sell=('primary','hedge') if s['intent']['side']=='buy' else ('hedge','primary')
                 prices=result['analytics']
-                result['executed_spread_bps']=str(spread_bps(number(prices[sell]['average_price']),
-                                                              number(prices[buy]['average_price'],True)))
+                purchase = number(prices[buy]['average_price'], True)
+                sale = number(prices[sell]['average_price'], True)
+                # The target is chart S: the short is bought back and the long sold.
+                spread = spread_bps(purchase, sale) if 'exit_target_bps' in s else spread_bps(sale, purchase)
+                result['executed_spread_bps'] = str(spread)
                 if 'entry_basis' in s:
                     from .spread_exit import exit_edge
-                    result['executed_round_trip_bps']=str(exit_edge(number(prices[sell]['average_price']),
-                        number(prices[buy]['average_price'],True),s['entry_basis']))
+                    result['executed_round_trip_bps']=str(exit_edge(sale, purchase, s['entry_basis']))
         result['journal']=[{k:e[k] for k in ('sequence','event','at')} for e in s['journal']]
         if loaded:
             result['observed_at']=s['journal'][-1]['at'] if s['journal'] else None
@@ -294,8 +394,7 @@ class LiveService:
                       and (strategy_id is None or manifest['strategy_id']==strategy_id)]
 
         def detail(record, scoped_config, saved_state):
-            from .settled_funding import confirmed_funding_amount
-            add_settlement(record,confirmed_funding_amount(scoped_config,saved_state) if scoped_config else None)
+            add_settlement(record,self._settled_amount(scoped_config,saved_state) if scoped_config else None)
             return record
 
         rows=[]
@@ -386,14 +485,39 @@ class LiveService:
         self._ensure_open()
         return self._candle_history.spread(**scope)
 
+    def pair_funding_rate(self, primary, hedge, primary_symbol, hedge_symbol, side='buy', *,
+                          primary_asset_id=None, hedge_asset_id=None):
+        self._ensure_open()
+        from .funding_monitor import PublicFundingRates
+        reader = self._funding_reader
+        if reader is None and self._external_funding:
+            reader = PublicFundingRates().pair
+        if reader is not None:
+            return reader(primary=primary, hedge=hedge, primary_symbol=primary_symbol,
+                          hedge_symbol=hedge_symbol, side=side,
+                          primary_asset_id=primary_asset_id, hedge_asset_id=hedge_asset_id)
+        return dict(legs=[], side=side, at=None, bps_hr=None, usd_per_base_hr=None, reference_price=None)
+
     def quote(self, primary, hedge, primary_symbol, hedge_symbol, side, offset_pct, protection_bps,
               preview_quantity=None, preview_notional=None, order_notional=None):
         self._ensure_open()
         from .live_markets import MarketDirectory
-        return MarketDirectory(self._root/'market-directory').quote(primary,hedge,
+        quote = MarketDirectory(self._root/'market-directory').quote(primary,hedge,
             primary_symbol=primary_symbol,hedge_symbol=hedge_symbol,
             side=side,offset_pct=offset_pct,protection_bps=protection_bps,preview_quantity=preview_quantity,
             preview_notional=preview_notional,order_notional=order_notional)
+        quote.update(funding_net_bps_hr=None, funding_observed_at=None)
+        try:
+            p, h = quote['legs']
+            rate = self.pair_funding_rate(primary, hedge, primary_symbol, hedge_symbol, side,
+                                          primary_asset_id=p['asset_id'], hedge_asset_id=h['asset_id'])
+            if rate['usd_per_base_hr'] is not None and rate.get('at') is not None:
+                reference = max(number(leg['reference'], True) for leg in (p, h))
+                quote['funding_net_bps_hr'] = str(number(rate['usd_per_base_hr'])*10000/reference)
+                quote['funding_observed_at'] = rate['at']
+        except Exception:
+            pass  # An optional scenario is not an entry condition.
+        return quote
 
     def _begin(self, *, require_config=True):
         if not self._operation.acquire(blocking=False):raise Reject('operation_busy')
@@ -401,7 +525,8 @@ class LiveService:
             self._ensure_open();self._guard_paths()
             from .strategy_archive import blocked
             if self._archive_incomplete or (require_config and blocked(self._root)):raise Reject('archive_reconciliation_required')
-            if (require_config and self._config is None) or self._running:raise Reject('operation_refused')
+            if (require_config and self._config is None) or self._running or (self._thread and self._thread.is_alive()):
+                raise Reject('operation_refused')
             return self._epoch
         except BaseException:self._operation.release();raise
 
@@ -649,6 +774,9 @@ class LiveService:
                 with self._custody_commit(epoch):
                     self._clear_runtime()
                     self._archive_incomplete=True
+                    if self._funding_monitor:
+                        self._funding_monitor.close()
+                        self._funding_monitor = None
                     archive(self._root,strategy_id,checkpoint=getattr(self,'_archive_checkpoint',lambda stage:None))
                     self._config=None;self._state=None;self._checked=False;self._error=None
                     self._archive_incomplete=False
@@ -673,16 +801,82 @@ class LiveService:
     def inspect_leverage(self, strategy_id, *, authority_id, epoch):
         return self._checked_operation(strategy_id,authority_id,epoch,start=False)
 
-    def launch_exit(self, strategy_id, min_spread_bps, confirmed, *, authority_id, epoch, round_trip=False, staged_exit=False):
-        if (confirmed is not True or not isinstance(min_spread_bps,str)
-                or type(round_trip) is not bool or type(staged_exit) is not bool):
+    def entry_decision(self, strategy_id, decision, attempt, *, authority_id, epoch):
+        import sqlite3
+        from .strategy_archive import writers_stopped
+
+        if decision not in ('continue', 'accept', 'finish') or type(attempt) is not int or attempt < 1:
+            raise ValueError('invalid entry decision')
+        self._fence(epoch)
+        with self._meta:
+            if not self._config or strategy_id != self._config.intent['id']:
+                raise Reject('strategy_mismatch')
+            state = self._state or {}
+            if state.get('status') != 'ENTRY_PAUSED' or state.get('entry_attempt') != attempt:
+                raise Reject('entry_decision_stale')
+            previous = self._thread
+        # A pause can become visible just before the old worker releases its
+        # writer lock and disposes its signers. Never reuse that thread or grant.
+        if previous and previous.is_alive():
+            previous.join(timeout=4)
+            if previous.is_alive():
+                raise Reject('strategy_running')
+        if decision == 'continue':
+            return self._checked_operation(strategy_id, authority_id, epoch, start=True, entry_attempt=attempt)
+
+        self._begin()
+        try:
+            path = self._root/'worker'/'orders.sqlite3'
+            with writers_stopped(self._root), closing(sqlite3.connect(path.as_uri()+'?mode=rw', uri=True)) as db:
+                with self._custody_commit(epoch):
+                    self._commit_entry_decision(db, strategy_id, decision, attempt)
+            return self.status(authority_id=authority_id)
+        finally:
+            self._operation.release()
+
+    def _commit_entry_decision(self, db, strategy_id, decision, attempt):
+        """Caller owns the worker writer lock and the custody/backend fence."""
+        import json
+        import time
+        from .stepwise import MODE, apply_entry_decision
+
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT data FROM tasks WHERE id=?', (strategy_id,)).fetchone()
+            if row is None or self._config.intent['id'] != strategy_id:
+                raise Reject('strategy_mismatch')
+            state = json.loads(row[0])
+            if (state['mode'] != MODE or state['version'] != 2 or state['intent'] != self._config.intent
+                    or state['scope'] != self._config.specs[0].stepwise['scope']):
+                raise Reject('strategy_mismatch')
+            now = time.time()
+            apply_entry_decision(state, decision, attempt, now=now)
+            journal = state['journal']
+            sequence = journal[-1]['sequence'] + 1 if journal else 1
+            journal.append(dict(sequence=sequence, event='entry_decision_'+decision, at=now))
+            state['journal'] = journal[-256:]
+            projected = self._project(state)
+            db.execute('UPDATE tasks SET data=? WHERE id=?', (
+                json.dumps(state, sort_keys=True, separators=(',', ':')), strategy_id))
+        self._state = projected
+        self._error = None
+
+    def launch_exit(self, strategy_id, min_spread_bps=OMITTED, confirmed=False, *, authority_id, epoch,
+                    round_trip=OMITTED, staged_exit=OMITTED, target_spread_bps=OMITTED, _command_started_at=None):
+        started = time.time() if _command_started_at is None else _command_started_at
+        target = target_spread_bps is not OMITTED
+        spread = target_spread_bps if target else min_spread_bps
+        if (confirmed is not True or not isinstance(spread, str)
+                or target and any(v is not OMITTED for v in (min_spread_bps, round_trip, staged_exit))
+                or any(v is not OMITTED and type(v) is not bool for v in (round_trip, staged_exit))):
             with self._meta:
                 if self._runtime_ready(authority_id):self._clear_runtime()
             raise Reject('explicit exit confirmation required')
-        return self._checked_operation(strategy_id,authority_id,epoch,start=True,exit_spread=min_spread_bps,
-                                       round_trip=round_trip,staged_exit=staged_exit)
+        return self._checked_operation(strategy_id,authority_id,epoch,start=True,exit_spread=spread,
+                                       target_deadline=started + 3600 if target else None,
+                                       round_trip=round_trip is True,staged_exit=staged_exit is True)
 
-    def _checked_operation(self,strategy_id,authority_id,epoch,*,start,exit_spread=None,round_trip=False,staged_exit=False):
+    def _checked_operation(self,strategy_id,authority_id,epoch,*,start,exit_spread=None,round_trip=False,staged_exit=False,entry_attempt=None,target_deadline=None):
         from .signer_session import ACK
         passwords=[]
         try:
@@ -690,6 +884,8 @@ class LiveService:
             with self._meta:
                 if self._running:raise Reject('strategy_running')
                 if not isinstance(strategy_id,str) or not self._config or strategy_id!=self._config.intent['id']:raise Reject('strategy_mismatch')
+                if start and exit_spread is None and entry_attempt is None and (self._state or {}).get('status') in ('ENTRY_PAUSED','ENTRY_FINISHED'):
+                    raise Reject('task_locked')
             if not self._runtime_ready(authority_id):
                 self._automatic_runtime(authority_id,epoch)
             with self._meta:
@@ -705,9 +901,13 @@ class LiveService:
             # Confirmation accepts responsibility for any existing exposure.
             # Account registration/API integrity above remain mandatory.
             self._fence(epoch)
-            closing = {} if exit_spread is None else dict(exit_spread=exit_spread,round_trip=round_trip,staged_exit=staged_exit)
+            options = {} if exit_spread is None else dict(exit_spread=exit_spread,round_trip=round_trip,staged_exit=staged_exit)
+            if target_deadline is not None:
+                options['target_deadline'] = target_deadline
+            if entry_attempt is not None:
+                options['entry_attempt'] = entry_attempt
             self.start(passwords,ACK,expected_config_digest=digest,expected_epoch=epoch,
-                       expected_runtime=(authority_id,lease),**closing)
+                       expected_runtime=(authority_id,lease),**options)
             with self._meta:self._clear_runtime(lease)
             return self.status(authority_id=authority_id)
         except Reject:raise
@@ -717,7 +917,7 @@ class LiveService:
             with self._meta:self._clear_runtime()
 
     @lifecycle(refused='start_refused')
-    def start(self,passphrases,confirmation,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None,exit_spread=None,round_trip=False,staged_exit=False):
+    def start(self,passphrases,confirmation,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None,exit_spread=None,round_trip=False,staged_exit=False,entry_attempt=None,target_deadline=None):
         from .signer_session import ACK
         import time
         epoch=self._begin()
@@ -738,15 +938,24 @@ class LiveService:
                 from .spread_exit import exit_config
                 from .stepwise import independent
                 previous=(self._state or {}).get('exit')
+                bound = previous is not None and 'min_spread_bps' in previous
                 if (not independent(self._config.intent.get('stepwise')) or self._state is None
-                        or previous and (previous['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED')
-                                          or ('entry_basis' in previous)!=round_trip or previous.get('min_spread_bps')!=exit_spread
-                                          or bool(previous.get('staged_exit'))!=staged_exit)):
+                        or previous and previous['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED')):
                     raise Reject('task_locked')
+                if target_deadline is not None and previous:
+                    if 'exit_deadline' not in previous:
+                        raise Reject('task_locked')
+                    target_deadline = previous['exit_deadline']
                 closing=exit_config(self._config,self._root,self._state,exit_spread,round_trip=round_trip,
                                     staged_exit=staged_exit,
-                                    exit_ioc_retry=previous is None or bool(previous.get('exit_ioc_retry')))
-            elif self._state is not None and self._state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):raise Reject('task_locked')
+                                    exit_target_bps=exit_spread if target_deadline is not None else None,
+                                    exit_deadline=target_deadline,
+                                    exit_ioc_retry=not bound or bool(previous.get('exit_ioc_retry')))
+            elif entry_attempt is not None:
+                if (expected_runtime is None or not self._state or self._state['status'] != 'ENTRY_PAUSED'
+                        or self._state.get('entry_attempt') != entry_attempt):
+                    raise Reject('entry_decision_stale')
+            elif self._state is not None and self._state['status'] in STOPPED_STATES:raise Reject('task_locked')
             self._fence(epoch)
             import multiprocessing
             self._halt=threading.Event();ready=threading.Event()
@@ -755,16 +964,20 @@ class LiveService:
             if not independent(self._config.intent.get('stepwise')):
                 timer=threading.Timer(self._config.lifetime,lambda:self.stop(_timer=timer))
                 timer.daemon=True
-            with self._meta:
-                self._fence_epoch(epoch)
-                self._timer=timer
-                self._running=True;self._enabled=False;self._error=None
             # Linux PDEATHSIG follows the spawning thread, not just its process.
             # Spawn signers in the durable worker, never the short-lived HTTP handler.
             handoff=[passphrases]
             with self._custody_commit(epoch):
+                self._require_runtime(expected_runtime)
+                if closing:
+                    self._persist_exit_command(closing)
+                self._timer=timer
+                self._running=True;self._enabled=False;self._error=None
+                options = {'closing':closing} if closing else {}
+                if entry_attempt is not None:
+                    options['entry_attempt'] = entry_attempt
                 self._thread=threading.Thread(target=self._run,args=(handoff,self._execution_epoch,ready,timer),
-                    kwargs={'closing':closing} if closing else {},daemon=True,name='live-worker')
+                    kwargs=options,daemon=True,name='live-worker')
                 self._thread.start()
             with self._meta:
                 if timer is not None and self._timer is timer:timer.start()
@@ -778,19 +991,26 @@ class LiveService:
             handoff.clear()
             if self._running:self.stop()
             self._dispose(self._sessions)
-            if isinstance(error,Reject) and str(error) in ('leverage_limit','leverage_unavailable','lighter_nonce_conflict'):raise
+            if isinstance(error,Reject) and str(error) in ('leverage_limit','leverage_unavailable','lighter_nonce_conflict','exit_adapter_unsupported'):raise
             if expected_runtime is not None and isinstance(error,Reject) and error.args in (
                 ('runtime_locked',), ('strategy_mismatch',), ('authority_revoked',)):
                 raise Reject(error.args[0]) from None
             raise Reject('start_refused') from None
         finally:self._operation.release()
 
-    def _run(self,handoff,epoch,ready,timer,runtime=None,closing=None):
+    def _run(self,handoff,epoch,ready,timer,runtime=None,closing=None,entry_attempt=None):
         import asyncio,time
         sessions=[]
         from .live_worker import Worker
         from .signer_session import ACK
         async def run():
+            if closing and 'exit_target_bps' in closing.specs[0].stepwise:
+                supported = len(sessions) == 2 and all(getattr(s, 'supports_target_exit', False) is True for s in sessions)
+                with self._meta:
+                    self._backend_fence(epoch)
+                    self._persist_exit_command(closing, unsupported=not supported)
+                if not supported:
+                    raise Reject('exit_adapter_unsupported')
             for s in sessions:await s.registration()
             target=None if closing else self._config.intent.get('stepwise',{}).get('leverage')
             if target:
@@ -813,23 +1033,29 @@ class LiveService:
                 self._backend_fence(epoch);self._enabled=True
             worker_type=Worker
             worker_options={}
+            books = None
             if self._config.specs[0].stepwise:
                 from .stepwise_worker import StepwiseWorker
                 from .supervised import public_snapshot
                 worker_type=StepwiseWorker
                 worker_options['snapshots']=lambda:tuple((self._reader or public_snapshot)(spec) for spec in self._config.specs)
                 from .stepwise import timed_maker
-                if timed_maker(self._config.intent['stepwise']):
-                    from concurrent.futures import ThreadPoolExecutor
-                    def paired_books():
-                        # Fetch in parallel so the first book does not age by the
-                        # entire request time for the second exchange.
-                        with ThreadPoolExecutor(max_workers=2) as pool:
-                            return tuple(pool.map(self._reader or public_snapshot,self._config.specs))
-                    worker_options['snapshots']=paired_books
-                    worker_options['prefetch_hedge']=True
-                    worker_options['primary_snapshot']=lambda:(self._reader or public_snapshot)(self._config.specs[0])
                 worker_options['hedge_snapshot']=lambda:(self._reader or public_snapshot)(self._config.specs[1])
+                if timed_maker(self._config.intent['stepwise']) and not closing and not self._config.farming:
+                    from .public_book_stream import PairedBookStream, connect_socket
+                    connector = self._book_connector
+                    if connector is None and self._reader is None:
+                        connector = connect_socket
+                    intent = self._config.intent
+                    hedge_depth = ('bids' if intent['side'] == 'buy' else 'asks',
+                                   number(intent['stepwise']['per_order_step'], True))
+                    books = PairedBookStream(self._config.specs, self._reader or public_snapshot,
+                                             self._wake, connector=connector, poll_seconds=self._config.poll_seconds,
+                                             hedge_depth=hedge_depth)
+                    worker_options['snapshots']=books.snapshots
+                    worker_options['prefetch_hedge']=True
+                    worker_options['primary_snapshot']=lambda:books.snapshot(0)
+                    worker_options['hedge_snapshot']=lambda:books.snapshot(1)
             if self._config.farming:
                 from .farming import FarmingWorker
                 worker_type=FarmingWorker
@@ -839,11 +1065,18 @@ class LiveService:
                 worker_type=ExitWorker
                 worker_options={'reader':self._reader or public_snapshot,
                                 'near_taker':self._config.intent['stepwise'].get('maker_placement')=='near_taker'}
-            with worker_type(self._root/('exit-worker' if closing else 'worker'),*sessions,**worker_options) as worker:
+            with (books or nullcontext()), worker_type(
+                    self._root/('exit-worker' if closing else 'worker'),*sessions,**worker_options) as worker:
                 if self._config.farming: worker.add_farming(self._config.intent,self._config.farming)
                 else: worker.add(config.intent)
                 if self._config.specs[0].authority().independent:worker.arm_operation(ACK)
                 else:worker.arm(ACK,lifetime=self._config.lifetime)
+                if not closing and entry_attempt is None and self._state is None:
+                    self._start_funding_monitor(launched_at=time.time())
+                if entry_attempt is not None:
+                    with self._meta:
+                        self._backend_fence(epoch)
+                        self._commit_entry_decision(worker.db, config.intent['id'], 'continue', entry_attempt)
                 emit_lifecycle('worker_started')
                 try:
                     while not self._halt.is_set():
@@ -851,22 +1084,30 @@ class LiveService:
                         self._wake.clear()
                         self._backend_fence(epoch)
                         if not all(s.alive for s in sessions):raise Reject('signer_expired')
+                        tick_started = time.time()
                         if self._config.farming:
                             state=await worker.tick_farming(self._config.intent['id'])
                             projected=self._project_farming(worker.state(state['opening_id']),state)
                         else:
                             state=await worker.tick(self._config.intent['id'])
                             projected=self._project(state)
+                            if books is not None:projected['market_data']=books.projection()
                             entry_check=getattr(worker,'entry_check',None)
                             if entry_check is not None:projected['entry_check']=entry_check
                         with self._meta:
                             if closing:self._state=dict(self._state,exit=projected)
                             else:self._state=projected
                         ready.set()
-                        if state['status'] in ('UNKNOWN','ATTENTION','COMPLETED_CONFIRMED','DONE'):
+                        if state['status'] in STOPPED_STATES:
                             emit_lifecycle('worker_failed' if state['status'] in ('UNKNOWN','ATTENTION') else 'worker_finished')
                             break
-                        await asyncio.to_thread(self._wake.wait,self._config.poll_seconds)
+                        delay = self._config.poll_seconds
+                        deadline = state.get('exit_deadline', state.get('entry_deadline'))
+                        if deadline is not None and tick_started < deadline:
+                            # Wake once at expiry. Outstanding cancels/IOCs still
+                            # reconcile on events and normal polls after that.
+                            delay = min(delay, max(0, deadline - time.time()))
+                        await asyncio.to_thread(self._wake.wait, delay)
                 finally:worker.armed=False
         try:
             sessions=self._open(handoff.pop(),epoch,False,backend=True,**({'exit_config':closing} if closing else {}))
@@ -874,7 +1115,7 @@ class LiveService:
             asyncio.run(run())
         except Exception as error:
             emit_lifecycle('worker_failed')
-            with self._meta:self._error=str(error) if str(error) in ('leverage_limit','leverage_unavailable','lighter_nonce_conflict') else 'execution_refused'
+            with self._meta:self._error=str(error) if str(error) in ('leverage_limit','leverage_unavailable','lighter_nonce_conflict','exit_adapter_unsupported') else 'execution_refused'
         finally:
             self._dispose(sessions)
             if timer is not None:timer.cancel()
@@ -885,12 +1126,15 @@ class LiveService:
             ready.set()
 
     def _strategies(self):
+        from .live_markets import public_symbol
         # Current engine owns one persisted config / exclusive worker root.
         if self._config is None:return []
         state=self._state
         return [dict(id=self._config.intent['id'],intent=dict(self._config.intent),
             status=state['status'] if state else 'CONFIGURED',
-            legs=[dict(deployment=s.identity.deployment,symbol=s.symbol,asset_id=s.asset_id) for s in self._config.specs],
+            legs=[dict(deployment=s.identity.deployment,symbol=s.symbol,
+                       public_symbol=public_symbol(s.identity.deployment,s.symbol),
+                       asset_id=str(s.asset_id) if s.asset_id>2**53-1 else s.asset_id) for s in self._config.specs],
             analytics=state['analytics'] if state else strategy_analytics(dict(intent=self._config.intent)),
             observed_at=state.get('observed_at') if state else None)]
 
@@ -982,34 +1226,114 @@ class LiveService:
             raise Reject('runtime_locked') from None
         finally:self._operation.release()
 
-    def position_funding(self):
+    def _start_funding_monitor(self, *, launched_at=None):
+        from .funding_monitor import FundingMonitor, POLL_SECONDS, strategy_pair
+        from .stepwise import independent
+        config = self._config
+        if not config or config.farming or not independent(config.intent.get('stepwise')):
+            return
+        with self._meta:
+            if self._closed or self._funding_monitor is not None:
+                return
+            try:
+                monitor = FundingMonitor(self._root/'worker', config.intent['id'], config.intent['quantity'],
+                                         launched_at=launched_at)
+                scope = strategy_pair(config)
+            except (OSError, ValueError, KeyError, TypeError):
+                return  # Ancillary observation storage has no trading authority.
+            self._funding_monitor = monitor
+            state = self._state or {}
+            if state.get('status') == 'ENTRY_FINISHED' or (state.get('exit') or {}).get('status') == 'COMPLETED_CONFIRMED':
+                return
+
+        def watch():
+            startup = launched_at is not None
+            # Recovery loads observations locally. It never grants a replacement
+            # startup sample, even for an old journal without monitor data.
+            if not startup and monitor.stopped.wait(POLL_SECONDS):
+                return
+            while not monitor.stopped.is_set():
+                with self._meta:
+                    state = self._state or {}
+                    if (self._closed or config is not self._config or state.get('status') == 'ENTRY_FINISHED' or
+                            (state.get('exit') or {}).get('status') == 'COMPLETED_CONFIRMED'):
+                        return
+                try:
+                    pair = self.pair_funding_rate(**scope)
+                except Exception:
+                    pair = {}
+                try:
+                    monitor.observe(pair, time.time(), startup=startup)
+                except (OSError, ValueError):
+                    pass
+                startup = False
+                if monitor.stopped.wait(POLL_SECONDS):
+                    return
+
+        try:
+            threading.Thread(target=watch, name='position-funding', daemon=True).start()
+        except RuntimeError:
+            monitor.close()
+
+    def _funding_projection(self, state):
+        from .funding_monitor import paid_fees
+        monitor = self._funding_monitor
+        if monitor is None or not state:
+            return None
+        closing = state.get('exit') or {}
+        p, h = (number(state[key]) - number(closing.get(key, 0))
+                for key in ('primary_filled', 'hedge_filled'))
+        row = monitor.project(time.time(), held_quantity=p if p == h and p >= 0 else None,
+                              exiting=bool(closing) or state['status'] in ('UNKNOWN', 'ATTENTION'))
+        return dict(row, **paid_fees(state))
+
+    def position_funding(self, strategy_id=None):
         """One exchange refresh per hour for a given strategy and phase."""
         import time
         with self._meta:
             config,state=self._config,self._state
         if not config:raise Reject('no strategy')
-        opening_confirmed=bool(state and state['status']=='COMPLETED_CONFIRMED')
+        if strategy_id is not None and config.intent['id'] != strategy_id:
+            raise Reject('strategy_mismatch')
+        opening_confirmed=bool(state and (state['status']=='COMPLETED_CONFIRMED' or
+                               all(number(state.get(k, 0)) > 0 for k in ('primary_filled', 'hedge_filled'))))
         closed=bool(state and (state.get('exit') or {}).get('status')=='COMPLETED_CONFIRMED')
-        key=(config.intent['id'],opening_confirmed,closed)
+        fill_scope = tuple((phase or {}).get(k) for phase in (state, (state or {}).get('exit'))
+                           for k in ('primary_filled', 'hedge_filled'))
+        key=(config.intent['id'],opening_confirmed,closed,fill_scope)
         with self._funding_read_lock:
             cached=self._funding_cache
             if cached and cached[0]==key and time.monotonic()<cached[1]:
-                return cached[2]
-            result=self._read_position_funding(config,state,opening_confirmed,closed)
-            self._funding_cache=(key,time.monotonic()+3600,result)
-            return result
+                result=cached[2]
+            else:
+                result=self._read_position_funding(config,state,opening_confirmed,closed)
+                self._funding_cache=(key,time.monotonic()+3600,result)
+        with self._meta:
+            if config is not self._config:
+                raise Reject('strategy_mismatch')
+            projection = self._funding_projection(self._state)
+        if projection and projection['current'] and not closed:
+            current = projection['current']
+            return dict(result, at=current['at'], bps_hr=current['bps_hr'])
+        return result
+
+    def _settled_amount(self, config, state, **window):
+        from .settled_funding import confirmed_funding_amount
+        reader = self._settlement_reader or (confirmed_funding_amount if self._external_funding else None)
+        return reader(config, state, **window) if reader else None
 
     def _read_position_funding(self, config, state, opening_confirmed, closed):
         import json
         import time
         from concurrent.futures import ThreadPoolExecutor
         from urllib.request import Request, urlopen
-        from .settled_funding import confirmed_funding_amount
         result=dict(id=config.intent['id'],funding_usdc=None)
         if closed:
-            return dict(id=config.intent['id'],funding_usdc=confirmed_funding_amount(config,state))
+            return dict(id=config.intent['id'],funding_usdc=self._settled_amount(config,state))
         if opening_confirmed:
-            result['funding_usdc']=confirmed_funding_amount(config,state,as_of=time.time())
+            result['funding_usdc']=self._settled_amount(config,state,as_of=time.time())
+        if self._funding_monitor or not self._external_funding:
+            return result
         from .account_history import HYPERCORE, LIGHTER
         from .live import DEPLOYMENTS
         lighters=[spec for spec in config.specs if spec.identity.deployment in LIGHTER]
@@ -1050,6 +1374,10 @@ class LiveService:
             connections=[asdict(KeyStore(self._vault_path(n)).identity()) if (self._vault_path(n)/'key.json').exists()
                          else asdict(self._config.specs[n].identity) if self._config else None for n in (0,1)]
             runtime_ready=self._runtime_ready(authority_id)
+            state = self._state
+            monitor = self._funding_projection(state)
+            if monitor is not None:
+                state = dict(state, funding_monitor=monitor)
             return dict(mode='LIVE', runtime_unlock=dict(ready=runtime_ready,expires_at=self._runtime_lease['expires_at'] if runtime_ready else None), strategies=self._strategies(), configured=self._config is not None,
                         deletion_warning='archive_reconciliation_required' if self._archive_incomplete or blocked(self._root) else None,
                          connections=connections,connection_catalog=catalog,
@@ -1057,7 +1385,7 @@ class LiveService:
                          vaults=[dict(configured=(root/f'vault-{slot}'/'key.json').is_file(), automatic_ready=ManagedCustody(root).ready(slot)) for root,slot in map(self._location,(0,1))],
                         running=self._running, trading_enabled=self._enabled,
                         entry_cost_policy=projection(self._config),
-                        checked=self._checked, state=self._state, warning=WARNING,
+                         checked=self._checked, state=state, warning=WARNING,
                         last_error=self._error, farming=dict(configured=bool(self._config and self._config.farming),policy=self._config.farming if self._config else None, infinite_supported=False, supported_deployments=['hyperliquid-mainnet-native','lighter-core-mainnet','lighter-rh-mainnet']))
 
     def stop(self,*,_timer=None):
@@ -1088,6 +1416,8 @@ class LiveService:
 
     def close(self):
         self._closed=True
+        if self._funding_monitor:
+            self._funding_monitor.close()
         self._candle_history.close()
         self.stop()
         # Retain application ownership until outstanding KDF/RPC work is fenced.

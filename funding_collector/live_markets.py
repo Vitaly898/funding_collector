@@ -19,6 +19,11 @@ MAX_AGE=60
 PREVIEW_BOOK_AGE=3
 
 
+def public_symbol(deployment, private_symbol):
+    """Public wire name corresponding to the adapter's validated private scope."""
+    return private_symbol + {ASTER:'USDT', EXT:'-USD'}.get(deployment, '')
+
+
 def _preview_amount(value):
     from .domain import number
     if value is None:
@@ -316,7 +321,8 @@ class MarketDirectory:
                     step=max(step,Decimal(10)**(price.adjusted()-4))
                 price=(price/step).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)*step
                 if price<=0:raise Reject('nonpositive rounded price')
-                legs.append(dict(leg,bid=str(bid),ask=str(ask),reference=str(reference),price=str(price)))
+                legs.append(dict(leg,public_symbol=selected[n]['symbol'],bid=str(bid),ask=str(ask),
+                                 reference=str(reference),price=str(price)))
             self._validate(primary,hedge,markets)
             result=dict(base=base,legs=legs,observed_at=min(times),max_age_seconds=MAX_AGE)
             if preview_notional is not None:

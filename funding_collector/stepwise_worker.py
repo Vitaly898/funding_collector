@@ -16,12 +16,22 @@ from decimal import Decimal
 from .domain import Reject, number, exact_sum
 from .execution_log import emit_entry_check
 from .live import Order
-from .live_worker import Worker, submission_response_lost
-from .stepwise import UnsentMakerQuoteMoved, entry_mid_spread_bps, entry_minimum
-from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, HEDGE_BOUND
+from .live_worker import Worker, elapsed_ms, submission_response_lost
+from .stepwise import ENTRY_WINDOW_SECONDS, UnsentMakerQuoteMoved, entry_mid_spread_bps, entry_minimum, set_entry_fees
+from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, target_maker_remains
 
-TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ATTENTION', 'UNKNOWN'}
+TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ENTRY_FINISHED', 'ENTRY_PAUSED', 'ATTENTION', 'UNKNOWN'}
 CHILD_MODE = 'STEP_CHILD_V2'
+EXIT_CANCEL_ATTEMPTS = 3
+EXIT_CANCEL_RECHECK_SECONDS = 60
+
+
+def _entry_expired(state):
+    return 'entry_deadline' in state and time.time() >= state['entry_deadline']
+
+
+def _maker_window_expired(state):
+    return _entry_expired(state) or ('exit_deadline' in state and time.time() >= state['exit_deadline'])
 
 
 def hedge_attempt_role(attempt):
@@ -85,8 +95,12 @@ class StepwiseWorker(Worker):
             hedge_filled='0', residual_base='0', fees_usdc='0',
             fills={'primary': [], 'hedge': []}, journal=[], orders={}, children=[],
         )
-        if intent['stepwise'].get('staged_entry'):
-            state['entry_started_at'] = time.time()
+        grant = getattr(getattr(self.primary, 'spec', None), 'stepwise', None)
+        if timed_maker(intent['stepwise']) and 'exit_spread' not in (grant or {}):
+            start = time.time()
+            state.update(entry_deadline=start + ENTRY_WINDOW_SECONDS, entry_attempt=1)
+            if intent['stepwise'].get('staged_entry'):
+                state['entry_started_at'] = start
         self._save(state, 'created')
 
     def state(self, ident):
@@ -117,16 +131,22 @@ class StepwiseWorker(Worker):
             'PRIMARY_PENDING': self._observe_primary,
             'HEDGE_PENDING': self._observe_hedge,
         }
+        tracks_hedge_attempts = 'min_spread_bps' not in state or 'exit_target_bps' in state
         try:
-            if state['children'] and 'min_spread_bps' not in state:
+            if ('entry_deadline' not in state and 'min_spread_bps' not in state
+                    and timed_maker(state['intent']['stepwise'])):
+                self._recover_entry_deadline(state)
+            if state['children'] and tracks_hedge_attempts:
                 self._restore_attempts(state['children'][-1])
             handler = handlers.get(state['phase'])
             if handler is None:
                 raise Reject('invalid v2 phase')
             await handler(state)
+            if state['phase'] == 'BASELINE' and state['status'] not in TERMINAL_STATUSES:
+                self._pause_if_expired(state)
         except Exception as error:
             from .execution_failure import exception_failure
-            if state['phase'] in ('PRIMARY_PENDING', 'HEDGE_PENDING') and 'min_spread_bps' not in state:
+            if state['phase'] in ('PRIMARY_PENDING', 'HEDGE_PENDING') and tracks_hedge_attempts:
                 # Observation may fail validation or projection after constructing
                 # candidate fills. Record the failure against the last committed evidence.
                 state = self.state(ident)
@@ -151,6 +171,29 @@ class StepwiseWorker(Worker):
                 except Exception:
                     pass
         return state
+
+    def _recover_entry_deadline(self, state):
+        # The bounded journal can have lost "created". Never grant another
+        # hour from a later child, reprice, journal row, or worker restart.
+        starts = [row.get('at') for row in state['journal'] if row.get('event') == 'created']
+        starts.append(state.get('entry_started_at'))
+        now = time.time()
+        known = [at for at in starts if type(at) in (int, float) and 0 <= at <= now]
+        deadline = min(known) + ENTRY_WINDOW_SECONDS if known else 0
+        state.update(entry_deadline=deadline, entry_attempt=1)
+        self._save(state, 'entry_deadline_recovered')
+
+    def _pause_if_expired(self, state):
+        if not _entry_expired(state):
+            return False
+        if (state['phase'] != 'BASELINE' or number(state['primary_filled']) != number(state['hedge_filled'])
+                or number(state['residual_base']) != 0):
+            raise Reject('entry deadline reached with unsettled orders or fills')
+        state.pop('waiting_reason', None)
+        state.pop('reason', None)
+        state['status'] = 'ENTRY_PAUSED'
+        self._save(state, 'entry_deadline_paused')
+        return True
 
     @staticmethod
     def _restore_attempts(child):
@@ -181,18 +224,29 @@ class StepwiseWorker(Worker):
         try:
             return await super()._submit(child,label)
         except UnsentMakerQuoteMoved:
-            if label!='primary':raise
+            if label!='primary' or child.get('market_close'):raise
             state=self._parent
             state['children'].pop()
             state.update(status='WAITING',phase='BASELINE',waiting_reason='Maker price moved before submission')
+            if self._pause_if_expired(state):
+                return
             self._save(state,'maker_requote_before_send')
+        except Exception as error:
+            if (label != 'primary' or not ('entry_deadline' in self._parent or 'exit_deadline' in self._parent)
+                    or child['phase'] != 'PRIMARY_PENDING' or not submission_response_lost(error)):
+                raise
+            child['orders'][label]['status'] = 'UNKNOWN'
+            self._save(child, 'maker_submit_outcome_pending_verification')
 
     async def _start_next_step(self, state):
+        if self._pause_if_expired(state):
+            return
         await self._owned_baseline(state)
         policy = state['intent']['stepwise']
         from .public import PublicReadUnavailable
         try:
             samples = self.snapshots()
+            snapshots_returned_at = time.time()
         except PublicReadUnavailable:
             if not timed_maker(policy):raise
             self._log_entry_check(state, 'books_unavailable', None, time.time())
@@ -213,6 +267,7 @@ class StepwiseWorker(Worker):
             policy, state['intent']['side'], quantity,
             *samples, started_at=state.get('entry_started_at'), now=now,
         )
+        signal_at = time.time()
         if timed_maker(policy):
             spread = entry_mid_spread_bps(state['intent']['side'], samples[0][1], samples[1][1], now=now)
             minimum = entry_minimum(policy, state.get('entry_started_at'), now)
@@ -236,6 +291,18 @@ class StepwiseWorker(Worker):
             return
 
         child = self._new_child(state, index, quantity, quote)
+        # observed_at is sometimes a cache/venue freshness bound, not receipt.
+        metadata = [meta if isinstance(meta, dict) else {} for _, _, meta in samples]
+        receipts = [meta.get('received_at') for meta in metadata]
+        known_receipts = all(type(at) in (float, int) and 0 < at <= snapshots_returned_at for at in receipts)
+        child['signal_at'] = signal_at
+        child['execution_timing'] = dict(
+            step=index, receipt_basis='latest_book_receipt' if known_receipts else 'worker_snapshot_return',
+            book_sources=[meta.get('source') if meta.get('source') in ('ws', 'rest') else None for meta in metadata],
+            receipt_to_signal_ms=elapsed_ms(max(receipts) if known_receipts else snapshots_returned_at, signal_at),
+            signal_to_submit_ms=None, submit_to_ack_ms=None, maker_signer_book_checks_ms=None,
+            first_fill_observed_to_hedge_submit_ms=None, first_fill_observed_to_hedge_fill_observed_ms=None,
+            first_fill_observed_to_full_hedge_observed_ms=None, first_hedge_signer_book_checks_ms=None)
         child['hedge_attempts'] = []
         child['entry_hedge_vwap']=str(quote['hedge_vwap'])
         if timed_maker(policy):
@@ -309,6 +376,14 @@ class StepwiseWorker(Worker):
         return requests
 
     async def _observe_primary(self, state):
+        if _maker_window_expired(state):
+            # Entry pricing is irrelevant now. Only read a book if a confirmed
+            # fill actually needs a hedge; public reads must not delay cancel.
+            return await self._reconcile_primary(state, self.hedge_snapshot)
+        if 'entry_target_bps' in state['intent']['stepwise']:
+            # Use the same synchronized pair source as initial placement. A fill
+            # needs only the independent hedge book, even if the pair is stale.
+            return await self._reconcile_primary(state, self.hedge_snapshot, read_pair=self.snapshots)
         paired = timed_maker(state['intent']['stepwise']) and 'min_spread_bps' not in state
         if self.prefetch_hedge or paired:
             # Start the public read alongside private reconciliation. No signing
@@ -335,25 +410,36 @@ class StepwiseWorker(Worker):
 
     async def _reconcile_primary(self, state, read_book, *, read_pair=None):
         child = state['children'][-1]
-        complete = await self._observe(child, 'primary')
+        order = child['orders']['primary']
+        if (('entry_deadline' in state or 'exit_deadline' in state)
+                and (order.get('closed_verified') or 'fills_verified_at' in order)):
+            # A crash can separate durable final trades from the hedge WAL.
+            # A later missing lookup cannot turn that proven fill into a zero.
+            complete = number(child['primary_filled']) > 0
+        else:
+            complete = await self._observe(child, 'primary')
         if state['status'] in TERMINAL_STATUSES:
             return
-        order = child['orders']['primary']
-        if (not complete and 'hedge_attempts' in child and number(child['primary_filled']) > 0
+        cancel_event = None
+        now = time.time()
+        if (not complete and 'exit_deadline' in state and 'cancel_sent_at' in order
+                and not order.get('closed_verified')):
+            # The WAL is not a cancel receipt. Only the authenticated open
+            # observation in this tick permits asking again for the same ID.
+            if (order.get('last_status') not in MAKER_OPEN or now < state['exit_deadline']
+                    or now < order['cancel_sent_at'] + EXIT_CANCEL_RECHECK_SECONDS):
+                return
+            if order.get('cancel_attempts', 1) >= EXIT_CANCEL_ATTEMPTS:
+                self._exit_cancel_attention(child)
+                return
+            cancel_event = 'exit_maker_cancel_retry'
+        elif (not complete and 'hedge_attempts' in child and number(child['primary_filled']) > 0
                 and order.get('last_status') in MAKER_OPEN):
             if 'cancel_sent_at' not in order:
-                order['cancel_sent_at'] = time.time()
-                self._save(child, 'maker_partial_cancel_requested')
-                try:
-                    await self.primary.cancel_maker(order['client_id'])
-                except Exception as error:
-                    if not submission_response_lost(error):
-                        raise
-                    # The cancel may have succeeded. Observe this maker again.
-            elif time.time() >= order['cancel_sent_at'] + 60:
+                cancel_event = 'maker_partial_cancel_requested'
+            elif time.time() >= order['cancel_sent_at'] + 60 and not _maker_window_expired(state):
                 raise Reject('maker cancellation unconfirmed; no replacement')
-            return
-        if not complete and child.get('maker_timeout_seconds'):
+        elif not complete and child.get('maker_timeout_seconds'):
             if 'lookup_missing_since' in order:
                 return
             if order.get('closed_verified'):
@@ -361,7 +447,7 @@ class StepwiseWorker(Worker):
                 state.update(status='RUNNING', phase='BASELINE')
                 self._save(state, 'maker_zero_confirmed_requote')
             elif ('cancel_sent_at' in order and time.time() >= order['cancel_sent_at'] + 60
-                  and not order.get('maker_recovered_open')):
+                  and not order.get('maker_recovered_open') and not _maker_window_expired(state)):
                 raise Reject('maker cancellation unconfirmed; no replacement')
             elif order.get('last_status') in MAKER_OPEN:
                 now = time.time()
@@ -369,25 +455,46 @@ class StepwiseWorker(Worker):
                     order['accepted_at'] = now
                     self._save(child, 'maker_resting')
                 if 'cancel_sent_at' not in order:
-                    expired=now >= order['accepted_at'] + 60
-                    recheck=timed_maker(state['intent']['stepwise']) or 'maker' in child
-                    recovered=order.get('maker_recovered_open')
                     policy = state['intent']['stepwise']
-                    if expired or recovered or (recheck and not (
-                            self._entry_signal_remains(state, read_pair)
-                            and self._maker_edge_remains(child, policy, read_book))):
-                        order['cancel_sent_at'] = time.time()
-                        self._save(child,'maker_cancel_requested' if expired or recovered else 'maker_hedge_edge_lost')
-                        await self.primary.cancel_maker(order['client_id'])
+                    expired = (_maker_window_expired(state) or
+                               ('entry_target_bps' not in policy and now >= order['accepted_at'] + 60))
+                    recheck = timed_maker(policy) or 'maker' in child
+                    recovered = order.get('maker_recovered_open')
+                    if expired or recovered or (recheck and not self._resting_maker_remains(
+                            state, child, read_pair, read_book)):
+                        cancel_event = 'maker_cancel_requested' if expired or recovered else 'maker_hedge_edge_lost'
+        if cancel_event:
+            if 'exit_deadline' in state:
+                # Older target-exit journals recorded the first WAL timestamp only.
+                prior = order.get('cancel_attempts', int('cancel_sent_at' in order))
+                order['cancel_attempts'] = prior + 1
+            order['cancel_sent_at'] = time.time()
+            self._save(child, cancel_event)
+            try:
+                await self.primary.cancel_maker(order['client_id'])
+            except Exception as error:
+                if ('exit_deadline' in state and isinstance(error, Reject)
+                        and error.args == ('exit_cancel_unconfirmed',)):
+                    self._exit_cancel_attention(child)
+                    return
+                # The cancel may have succeeded. Reconcile the original maker.
+                if 'hedge_attempts' not in child or not submission_response_lost(error):
+                    raise
         if complete and state['status'] not in ('ATTENTION', 'UNKNOWN'):
             await self._owned_baseline(state)
             if not self._refresh_hedge(state, child, read_book):
                 return
             await self._submit(child, 'hedge')
 
-    def _entry_signal_remains(self, state, read_pair):
+    def _exit_cancel_attention(self, child):
+        child.update(status='ATTENTION', reason='Exit maker cancellation unconfirmed; '
+                     'cancel and reconcile this order before closing any remaining position')
+        self._save(child, 'exit_maker_cancel_requires_attention')
+
+    def _resting_maker_remains(self, state, child, read_pair, read_book):
+        policy = state['intent']['stepwise']
         if read_pair is None:
-            return True
+            return self._maker_edge_remains(child, policy, read_book)
         try:
             primary, hedge = read_pair()
             for sample, venue in zip((primary, hedge), (self.primary, self.hedge)):
@@ -401,12 +508,21 @@ class StepwiseWorker(Worker):
         now = time.time()
         intent = state['intent']
         spread = entry_mid_spread_bps(intent['side'], primary[1], hedge[1], now=now)
-        minimum = entry_minimum(intent['stepwise'], state.get('entry_started_at'), now)
+        if 'entry_target_bps' in policy:
+            try:
+                keep = target_maker_remains(policy, intent['side'], number(child['intent']['quantity'], True),
+                                            number(child['intent']['primary_price'], True), primary, hedge, now)
+            except Reject:
+                keep = False
+            self._log_entry_check(state, 'maker_resting' if keep else 'maker_recheck_failed', spread, now,
+                                  min(primary[1].observed_at, hedge[1].observed_at) + 3)
+            return keep
+        minimum = entry_minimum(policy, state.get('entry_started_at'), now)
         meets = spread is not None and spread >= minimum
         reason = 'stale_books' if spread is None else 'maker_resting' if meets else 'below_threshold'
         self._log_entry_check(state, reason, spread, now,
                               min(primary[1].observed_at, hedge[1].observed_at) + 3)
-        return meets
+        return meets and self._maker_edge_remains(child, policy, read_book)
 
     def _maker_edge_remains(self, child, policy, read_book):
         from .stepwise import maker_price_bound
@@ -440,7 +556,7 @@ class StepwiseWorker(Worker):
         side = 'sell' if child['intent']['side'] == 'buy' else 'buy'
         try:
             market, book, _ = read_book()
-            if previous and not 0 <= time.time() - book.observed_at <= 3:
+            if (previous or 'exit_deadline' in state) and not 0 <= time.time() - book.observed_at <= 3:
                 raise Reject('stale hedge book')
             depth = executable_depth(state['intent']['stepwise'], book, side, quantity)
         except (OSError, Reject):
@@ -452,7 +568,8 @@ class StepwiseWorker(Worker):
         if (market.symbol, market.market_id) != (self.hedge.market.symbol, self.hedge.market.market_id):
             raise Reject('fresh hedge scope mismatch')
         price = depth['worst_price']
-        if ((child['orders']['primary'].get('closed_verified') or previous)
+        first = child['orders']['primary']
+        if ((first.get('closed_verified') or first.get('settled') or previous)
                 and (quantity < market.min_size or quantity % market.size_step or quantity * price < market.min_quote)):
             child.update(status='ATTENTION', reason='confirmed residual outside hedge size or notional minimum'
                          if previous else 'confirmed maker quantity outside hedge size or notional minimum')
@@ -477,7 +594,7 @@ class StepwiseWorker(Worker):
 
     @staticmethod
     def _hedge_due(child):
-        if 'hedge_attempts' not in child:  # exit orders retain their separate retry contract
+        if 'hedge_attempts' not in child:  # legacy exits retain their separate retry contract
             return number(child['primary_filled'], True)
         return exact_sum((number(child['primary_filled']), number(child['hedge_filled']).copy_negate()))
 
@@ -519,10 +636,7 @@ class StepwiseWorker(Worker):
             state['last_hedge_measurement']=child['hedge_measurement']
         done = number(state['primary_filled']) == number(state['intent']['quantity'])
         if done and independent(state['intent']['stepwise']):
-            from .fill_fees import totals
-            fees=totals(f for rows in state['fills'].values() for f in rows)
-            state['fees_by_currency']=fees or {}
-            state['fees_usdc']=None if fees is None else fees.get('USDC','0')
+            set_entry_fees(state)
         state.update(
             status='COMPLETED_CONFIRMED' if done else 'RUNNING',
             phase='COMPLETE' if done else 'BASELINE',
@@ -585,6 +699,17 @@ class StepwiseWorker(Worker):
 
     def _save(self, state, event=None):
         """Persist children and parent together, not as independent legacy tasks."""
+        if (event == 'write_ahead_primary' and not self._parent['children'][-1].get('market_close')
+                and _maker_window_expired(self._parent)):
+            # Nothing has been reserved or sent. This is the last check after
+            # pricing, fee reads and authority checks, immediately before WAL.
+            raise UnsentMakerQuoteMoved('deadline reached before maker write-ahead')
+        if (state['mode'] == CHILD_MODE and state['phase'] == 'PRIMARY_PENDING'
+                and state['status'] == 'UNKNOWN' and ('entry_deadline' in self._parent or 'exit_deadline' in self._parent)):
+            # Keep polling the original ID. A missing lookup is neither a
+            # verified cancellation nor proof that this maker never existed.
+            state['status'] = 'RUNNING'
+            state['orders']['primary']['last_status'] = 'UNKNOWN'
         if event:
             sequence = state['journal'][-1]['sequence'] + 1 if state['journal'] else 1
             state['journal'].append(dict(sequence=sequence, event=event, at=time.time()))

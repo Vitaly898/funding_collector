@@ -28,6 +28,15 @@ ACK='ARM EXACT SCOPED ORDERS'
 LIMIT=1024*1024
 
 
+class _ExitProtectionMoved(Reject):
+    """Fresh depth falls outside the prepared IOC protection."""
+
+
+class _ExitCancelUnconfirmed(Reject):
+    def __init__(self):
+        super().__init__('exit_cancel_unconfirmed')
+
+
 def transaction_writer(bridge):
     history = getattr(getattr(bridge, 'ledger', None), 'nonce_history', None)
     return history.transaction_writer() if history is not None else nullcontext()
@@ -60,6 +69,14 @@ class SessionSpec:
                 raise Reject('Extended requires explicit fractional fee rate cap')
         elif self.fee_rate_cap is not None:
             raise Reject('fee rate cap only supported for Extended')
+        grant = self.stepwise
+        if grant and ('exit_target_bps' in grant or 'exit_deadline' in grant):
+            if (self.allow_close is not True or 'exit_spread' not in grant
+                    or not isinstance(grant.get('exit_target_bps'), str)
+                    or not -10000 < number(grant['exit_target_bps']) < 10000
+                    or type(grant.get('exit_deadline')) not in (int, float)
+                    or number(grant['exit_deadline']) <= 0):
+                raise Reject('target exit requires explicit close scope, signed spread and deadline')
 
     def authority(self):
         from .stepwise import independent
@@ -92,8 +109,8 @@ def _receive(conn):
     return json.loads(conn.recv_bytes(LIMIT))
 
 
-def prepared_entry_start(spec, order):
-    """Use the committed start for the same in-flight maker, as with staged exits."""
+def prepared_entry_state(spec, order):
+    """Bind the time window to the worker's committed, in-flight opening maker."""
     from contextlib import closing
     import sqlite3
     from pathlib import Path
@@ -103,15 +120,29 @@ def prepared_entry_start(spec, order):
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
         row = db.execute('SELECT data FROM tasks WHERE id=?',(grant['intent_id'],)).fetchone()
     if not row:
-        raise Reject('staged entry has no committed worker state')
+        raise Reject('timed entry has no committed worker state')
     state = json.loads(row[0])
     intent = state['intent']
     if (intent['id'] != grant['intent_id'] or intent['side'] != grant['side']
             or intent['stepwise'] != grant['policy'] or state['scope'] != grant['scope']
-            or state['phase'] != 'PRIMARY_PENDING' or not state['children']
+            or state['status'] != 'RUNNING' or state['phase'] != 'PRIMARY_PENDING' or not state['children']
             or state['children'][-1]['orders'].get('primary') != dict(client_id=order.client_id,status='PENDING')):
-        raise Reject('staged entry order not prepared on this leg')
-    return number(state.get('entry_started_at'), True)
+        raise Reject('timed entry order not prepared on this leg')
+    return state
+
+
+def _order_unreserved(spec, ledger, ident):
+    if ledger.db.execute('SELECT 1 FROM orders WHERE id=?', (ident,)).fetchone():
+        return False
+    if 'exit_target_bps' in spec.stepwise:
+        # A maker ID is shared by the two possible physical routes. A missing
+        # peer journal (or a route change) cannot release the worker's intent.
+        try:
+            peer = read_stepwise_reservations(paired_stepwise_spec(spec))
+        except Exception:
+            return False
+        return all(client_id != ident for client_id, _, _ in peer)
+    return True
 
 
 def validate_read_result(method, value, *, optional_fees=False):
@@ -168,10 +199,13 @@ def validate_read_result(method, value, *, optional_fees=False):
     return [dict(row) for row in value]
 
 
-def _entry_hedge_ioc(spec, request):
+def _reconcilable_ioc(spec, request):
+    if request['kind'] != 'MARKET':
+        return False
+    if 'exit_target_bps' in spec.stepwise:
+        return 'exit_spread' in spec.stepwise and request['reduce_only'] == 'True'
     return ('exit_spread' not in spec.stepwise and not spec.stepwise.get('exit_ioc_retry')
-            and spec.stepwise.get('role') == 'hedge'
-            and request['kind'] == 'MARKET' and request['reduce_only'] == 'False')
+            and spec.stepwise.get('role') == 'hedge' and request['reduce_only'] == 'False')
 
 
 def _closed_maker(spec, request, status, total):
@@ -211,6 +245,49 @@ class StepwiseFillProof:
                 e.update(confirmed=False, invalid=True)
                 self.save(ident, e)
 
+    async def cancel_target_maker(self, bridge, ident):
+        row = self.db.execute('SELECT request, evidence FROM orders JOIN stepwise_fills USING (id) WHERE id=?',
+                              (ident,)).fetchone()
+        if not row:
+            raise Reject('unobserved exit maker')
+        request, evidence = json.loads(row[0]), json.loads(row[1])
+        if (evidence['request'] != row[0] or evidence['grant'] != self.grant or evidence['invalid']
+                or not evidence.get('order_id') or request['client_id'] != ident
+                or request['kind'] != 'LIMIT' or request['reduce_only'] != 'True'):
+            raise Reject('cancel requires an authenticated scoped exit maker')
+        if evidence['confirmed']:
+            return False  # Read/reconcile terminal trades; no cancel is needed.
+        with transaction_writer(bridge):
+            status = await self.reconcile_acknowledged_maker(bridge, ident, await bridge.order_status(ident))
+            status = validate_read_result('order_status', {k:status[k] for k in
+                ('status','filled_base','order_id','stream_received_at','lookup_result') if k in status})
+            self.status(ident, status)  # Reject a changed exchange ID before any new dispatch.
+            if status['status'].lower() not in MAKER_OPEN:
+                return False
+            evidence = json.loads(self.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?',
+                                                  (ident,)).fetchone()[0])
+            history = getattr(bridge.ledger, 'nonce_history', None)
+            nonce_backed = getattr(bridge, 'reserves_cancel_nonce', False) is True
+            if nonce_backed and history is None:
+                raise _ExitCancelUnconfirmed()
+            if history is not None and history.db.execute('SELECT 1 FROM reserved WHERE scope=? AND id=?',
+                    (history.scope, 'cancel:'+ident)).fetchone():
+                # Reservation precedes signing; even a lost ACK must never cause
+                # that nonce (or the same cancel identity) to be signed again.
+                raise _ExitCancelUnconfirmed()
+            if evidence.get('cancel_requested'):
+                if (evidence.get('cancel_retry_requested') or
+                        not (nonce_backed or getattr(bridge, 'repeatable_exact_cancel', False) is True)):
+                    raise _ExitCancelUnconfirmed()
+                evidence['cancel_retry_requested'] = True
+            evidence['cancel_requested'] = True
+            self.save(ident, evidence)
+            try:
+                await bridge.cancel_maker(ident, evidence['order_id'])
+                return True  # Dispatch only. Terminal status and trades are still required.
+            except Exception:
+                return False
+
     async def rejected_and_absent(self, bridge, ident):
         """Only an explicit venue rejection (never UNKNOWN) can use empty open orders."""
         if not timed_maker(self.spec.stepwise['policy']):
@@ -218,12 +295,14 @@ class StepwiseFillProof:
         row = self.db.execute('SELECT request FROM orders WHERE id=? AND status=?',(ident,'REJECTED')).fetchone()
         if not row or json.loads(row[0])['kind']!='LIMIT':
             return False
-        if self.db.execute('SELECT 1 FROM stepwise_fills WHERE id=?',(ident,)).fetchone():
-            return False
+        evidence = dict(grant=self.grant, request=row[0], trades={}, invalid=False, confirmed=True,
+                        order_id=None, status='absent_after_rejection', filled_base='0')
+        saved = self.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?',(ident,)).fetchone()
+        if saved:
+            return 'exit_target_bps' in self.spec.stepwise and json.loads(saved[0]) == evidence
         if await bridge.open_orders() != []:
             return False
-        self.save(ident,dict(grant=self.grant,request=row[0],trades={},invalid=False,confirmed=True,
-                            order_id=None,status='absent_after_rejection',filled_base='0'))
+        self.save(ident, evidence)
         return True
 
     async def reconcile_acknowledged_maker(self, bridge, ident, status):
@@ -309,7 +388,7 @@ class StepwiseFillProof:
                 if e['status'] in POST_ONLY_REJECTIONS and total != 0:
                     raise Reject('post-only rejection conflicts with trades')
                 complete = reported is not None and total == number(reported)
-            if _entry_hedge_ioc(self.spec, request):
+            if _reconcilable_ioc(self.spec, request):
                 complete = ioc_settled(e['status'], reported, total, target)
             if self.spec.stepwise.get('exit_ioc_retry'):
                 from .spread_exit import zero_exit_ioc
@@ -343,7 +422,7 @@ def require_stepwise_fill_proof(db, spec, ident, request, *, allow_closed=False)
             return number('0')
         raise Reject('child lacks exact authenticated full-fill proof')
     total = exact_sum(number(f['quantity'], True) for f in e['trades'].values())
-    if allow_closed and _entry_hedge_ioc(spec, request):
+    if allow_closed and _reconcilable_ioc(spec, request):
         if not ioc_settled(e['status'], e['filled_base'], total, number(request['quantity'], True)):
             raise Reject('child lacks terminal IOC fill proof')
         return total
@@ -394,10 +473,12 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                 counter_data['identity']=Identity(**counter_data['identity'])
                 counter_spec=SessionSpec(**counter_data)
                 def grant_guard(order):
+                    nonlocal moved_exit_ioc, book_checks_ns
                     if spec.stepwise.get('server_auto'):
                         from .entry_cost_policy import require_fee_bound
                         require_fee_bound(spec,fee_observation)
                     paired_maker = order.kind=='LIMIT' and requotable_maker(spec.stepwise)
+                    books_started = time.monotonic_ns()
                     if paired_maker:
                         from concurrent.futures import ThreadPoolExecutor
                         from .public import PublicReadUnavailable
@@ -418,10 +499,14 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                                          and (independent(spec.stepwise['policy']) or spec.stepwise['policy'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1')))
                     if not paired_maker:
                         counter=None if independent(spec.stepwise['policy']) or directional_hedge else public_snapshot(counter_spec)
+                    # Measure elapsed time once when the two REST reads overlap.
+                    book_checks_ns = (book_checks_ns or 0) + (time.monotonic_ns() - books_started)
                     settled = None
+                    target_exit = 'exit_spread' in spec.stepwise and 'exit_target_bps' in spec.stepwise
                     if 'exit_spread' in spec.stepwise:
                         from .spread_exit import verify_exit_order, exit_edge
-                        settled, minimum = verify_exit_order(spec, bridge.ledger, order)
+                        if not target_exit:
+                            settled, minimum = verify_exit_order(spec, bridge.ledger, order)
                         if order.kind == 'LIMIT':
                             market, book, _ = counter
                             if (market.symbol,market.market_id) != (counter_spec.symbol,counter_spec.asset_id):
@@ -433,36 +518,43 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                             except Reject:
                                 raise Reject('exit spread no longer available') from None
                             sale,purchase = (h,order.price) if buy else (order.price,h)
-                            edge = exit_edge(sale,purchase,spec.stepwise.get('entry_basis'))
-                            if not 0 <= now-own[1].observed_at <= 3 or edge < minimum:
+                            if target_exit:
+                                from .spread_exit import exit_target_met, exit_target_prices_met
+                                samples = (own,counter) if spec.stepwise['role']=='primary' else (counter,own)
+                                target = number(spec.stepwise['exit_target_bps'])
+                                available = (exit_target_met(samples, spec.stepwise['side'], target, now)
+                                             and exit_target_prices_met(sale, purchase, target))
+                            else:
+                                available = (0 <= now-own[1].observed_at <= 3
+                                             and exit_edge(sale,purchase,spec.stepwise.get('entry_basis')) >= minimum)
+                            if not available:
                                 raise Reject('exit spread no longer available')
                     elif timed_maker(spec.stepwise['policy']):
-                        from .stepwise import HEDGE_BOUND, entry_mid_spread_meets, maker_price_bound
-                        policy = spec.stepwise['policy']
                         if spec.stepwise['role'] == 'primary':
-                            market, book, _ = counter
-                            if (market.symbol, market.market_id) != (counter_spec.symbol, counter_spec.asset_id):
-                                raise Reject('countervenue metadata identity changed')
-                            buy = order.side == 'buy'
-                            now = time.time()
-                            started_at = prepared_entry_start(spec,order) if policy.get('staged_entry') else None
-                            if not entry_mid_spread_meets(
-                                    policy, order.side, own[1], book, started_at=started_at, now=now):
-                                raise Reject('maker quote no longer meets fresh hedge bound')
-                            if policy.get('pricing_rule') == HEDGE_BOUND:
-                                try:
-                                    depth = book.walk('sell' if buy else 'buy', order.quantity, now, 3)
-                                except Reject:
-                                    raise Reject('maker quote no longer meets fresh hedge bound') from None
-                                bound = maker_price_bound(policy, order.side, depth['vwap'],
-                                                          started_at=started_at, now=now)
-                                if order.price > bound if buy else order.price < bound:
-                                    raise Reject('maker quote no longer meets fresh hedge bound')
+                            validate_entry_maker_quote(spec, own, counter, order)
                         settled = validate_timed_reservation(spec,bridge.ledger,order)
                     else:
                         validate_stepwise_reservation(spec, bridge.ledger, own, counter, order)
-                    validate_snapshot(bridge,own,order,stepwise_spec=spec)
+                    try:
+                        validate_snapshot(bridge,own,order,stepwise_spec=spec)
+                    except _ExitProtectionMoved:
+                        # Only the exact prepared residual/first leg may reprice.
+                        # This guard runs before the ledger or shared nonce reserves.
+                        verify_exit_order(spec, bridge.ledger, order, now=time.time)
+                        moved_exit_ioc = order.client_id
+                        raise ExecutionRefusal('reservation', 'maker_quote_moved') from None
                     bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
+                    if target_exit:
+                        settled, _ = verify_exit_order(spec, bridge.ledger, order, now=time.time)
+                    if paired_maker and 'exit_spread' not in spec.stepwise:
+                        state = prepared_entry_state(spec, order)
+                        if type(state.get('entry_attempt')) is not int or state['entry_attempt'] < 1:
+                            raise Reject('invalid timed entry attempt')
+                        deadline = number(state.get('entry_deadline'), True)
+                        if number(time.time()) >= deadline:
+                            # The RPC reports an unsent maker only after independently
+                            # checking that this client ID has no durable reservation.
+                            raise ExecutionRefusal('reservation', 'maker_quote_moved')
                     return settled
                 bridge.ledger.bind_budget(stepwise_budget(spec),guard=grant_guard)
                 if (spec.stepwise['role'] == 'primary' and not independent(spec.stepwise['policy'])
@@ -476,16 +568,24 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
             if not read_only and wake_event is not None and stream_start is not None:
                 stream_start(wake_event)
             fee_currency = FEE_CURRENCY[spec.identity.deployment]
-            _send(conn,dict(ok=True,market=dict(symbol=m.symbol,market_id=m.market_id,size_step=str(m.size_step))))
+            supports_target_exit = (getattr(bridge, 'supports_target_exit', False) is True
+                                    and all(callable(getattr(bridge, method, None)) for method in
+                                            ('submit', 'cancel_maker', 'order_status', 'fills', 'positions')))
+            _send(conn,dict(ok=True,market=dict(symbol=m.symbol,market_id=m.market_id,size_step=str(m.size_step)),
+                            supports_target_exit=supports_target_exit))
             while until is None or time.monotonic()<until:
                 request=_receive(conn)
                 method, arg = None, None
+                moved_exit_ioc = None
+                book_checks_ns = None
                 try:
                     if not isinstance(request,dict) or set(request)!={'method','arg'}:raise Reject('typed RPC required')
                     method,arg=request['method'],request['arg']
                     if read_only and method not in ('positions','open_orders','registration','account_fees','leverage_state'):
                         raise Reject('read-only signer forbids execution')
                     if method=='submit':
+                        if spec.stepwise and 'exit_target_bps' in spec.stepwise and not supports_target_exit:
+                            raise Reject('exit_adapter_unsupported')
                         if not leverage_ready:raise Reject('market leverage not verified')
                         if not isinstance(arg,dict) or set(arg)!=set(Order.__dataclass_fields__):raise Reject('typed order required')
                         order=Order(**arg)
@@ -496,8 +596,12 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                             # Timed independent hedges re-read and validate this
                             # market inside the mandatory reservation guard before signing.
                             guarded_maker = order.kind=='LIMIT' and requotable_maker(spec.stepwise)
-                            if not guarded_maker and not (spec.stepwise and timed_maker(spec.stepwise['policy']) and spec.stepwise['role']=='hedge'):
-                                validate_snapshot(bridge,snapshot(),order,stepwise_spec=spec)
+                            guarded_ioc = (order.kind == 'MARKET' and spec.stepwise and 'exit_target_bps' in spec.stepwise)
+                            if not guarded_maker and not guarded_ioc and not (spec.stepwise and timed_maker(spec.stepwise['policy']) and spec.stepwise['role']=='hedge'):
+                                books_started = time.monotonic_ns()
+                                initial = snapshot()
+                                book_checks_ns = time.monotonic_ns() - books_started
+                                validate_snapshot(bridge,initial,order,stepwise_spec=spec)
                         if spec.stepwise and spec.stepwise.get('server_auto'):
                             from .entry_cost_policy import read_fees, require_fee_bound
                             with refusal_stage('account_fees'):
@@ -518,6 +622,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                             with transaction_writer(bridge):
                                 result=await apply_leverage(bridge,target)
                             leverage_ready=True
+                    elif method=='cancel_maker' and proof and 'exit_target_bps' in spec.stepwise:
+                        result=await proof.cancel_target_maker(bridge, arg)
                     elif method=='cancel_maker':
                         if not proof or (spec.stepwise['role']!='primary' and 'exit_spread' not in spec.stepwise):
                             raise Reject('maker cancellation outside grant')
@@ -584,7 +690,10 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         with refusal_stage('fill_proof_validation'):
                             if proof: proof.fills(arg, result)
                     else:raise Reject('operation not allowlisted')
-                    _send(conn,dict(ok=True,result=result))
+                    reply = dict(ok=True, result=result)
+                    if method == 'submit' and book_checks_ns is not None:
+                        reply['signer_book_checks_ms'] = round(book_checks_ns / 1_000_000)
+                    _send(conn, reply)
                 except Exception as error:
                     try:
                         with refusal_stage('fill_proof_validation'):
@@ -595,15 +704,20 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                     if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                         _send(conn,dict(ok=False,code='lighter_nonce_conflict'))
                         continue
+                    if method=='cancel_maker' and isinstance(error, _ExitCancelUnconfirmed):
+                        _send(conn,dict(ok=False,code='exit_cancel_unconfirmed'))
+                        continue
                     if (method=='submit' and requotable_maker(spec.stepwise)
-                            and failure and failure['code']=='maker_quote_moved' and order.kind=='LIMIT'
-                            and not bridge.ledger.db.execute('SELECT 1 FROM orders WHERE id=?',(order.client_id,)).fetchone()):
+                            and failure and failure['code']=='maker_quote_moved'
+                            and (order.kind=='LIMIT' or moved_exit_ioc == order.client_id)
+                            and _order_unreserved(spec, bridge.ledger, order.client_id)):
                         # Every adapter reserves durably before sending. Only this
                         # pre-reservation refusal can release the worker's intent.
                         _send(conn,dict(ok=True,unreserved=order.client_id))
                         continue
                     if (method=='submit' and spec.stepwise and timed_maker(spec.stepwise['policy'])
-                            and isinstance(arg,dict) and arg.get('kind')=='LIMIT' and set(arg)==set(Order.__dataclass_fields__)
+                            and isinstance(arg,dict) and (arg.get('kind')=='LIMIT' or 'exit_target_bps' in spec.stepwise)
+                            and set(arg)==set(Order.__dataclass_fields__)
                             and bridge.ledger.db.execute('SELECT 1 FROM orders WHERE id=? AND request=?',
                                 (arg['client_id'],json.dumps({k:str(v) for k,v in arg.items()},sort_keys=True))).fetchone()):
                         _send(conn,dict(ok=True,result=dict(status='UNKNOWN',filled_base=None)))
@@ -643,6 +757,36 @@ def _stepwise_plan(spec, own, counter):
     counter_spec=g['counter'];cm=counter[0]
     if (cm.symbol,cm.market_id)!=(counter_spec['symbol'],counter_spec['asset_id']):raise Reject('countervenue metadata identity changed')
     return quantities(g['policy'],(own[0],cm))
+
+
+def validate_entry_maker_quote(spec, own, counter, order):
+    """Recheck the authorized entry rule under the signer's reservation lock."""
+    from .stepwise import HEDGE_BOUND, entry_mid_spread_meets, maker_price_bound, price_step
+
+    grant = spec.stepwise
+    policy = grant['policy']
+    market, book, _ = counter
+    if (market.symbol, market.market_id) != (grant['counter']['symbol'], grant['counter']['asset_id']):
+        raise Reject('countervenue metadata identity changed')
+    now = time.time()
+    if 'entry_target_bps' in policy:
+        quote = price_step(policy, grant['side'], order.quantity, own, counter, now=now)
+        if order.side != grant['side'] or quote is None or order.price != quote['primary_price']:
+            raise Reject('maker quote no longer meets fresh hedge bound')
+        return
+    started_at = (number(prepared_entry_state(spec, order).get('entry_started_at'), True)
+                  if policy.get('staged_entry') else None)
+    if not entry_mid_spread_meets(policy, order.side, own[1], book, started_at=started_at, now=now):
+        raise Reject('maker quote no longer meets fresh hedge bound')
+    if policy.get('pricing_rule') == HEDGE_BOUND:
+        buy = order.side == 'buy'
+        try:
+            depth = book.walk('sell' if buy else 'buy', order.quantity, now, 3)
+        except Reject:
+            raise Reject('maker quote no longer meets fresh hedge bound') from None
+        bound = maker_price_bound(policy, order.side, depth['vwap'], started_at=started_at, now=now)
+        if (buy and order.price > bound) or (not buy and order.price < bound):
+            raise Reject('maker quote no longer meets fresh hedge bound')
 
 
 def validate_stepwise_order(spec, bridge, own, counter, order):
@@ -829,8 +973,17 @@ def validate_snapshot(bridge, snapshot, order, *, stepwise_spec=None):
     from .stepwise import independent, executable_depth
     grant = stepwise_spec.stepwise if stepwise_spec is not None else None
     if grant is not None and independent(grant['policy']):
-        executable_depth(grant['policy'], book, order.side, order.quantity)
+        depth = executable_depth(grant['policy'], book, order.side, order.quantity)
         bid, ask = book.sides['bids'][0][0], book.sides['asks'][0][0]
+        if 'exit_target_bps' in grant and order.kind == 'MARKET':
+            from .spread_exit import EXIT_HEDGE_ALLOWANCE
+            if not 0 <= time.time() - book.observed_at <= 3:
+                raise Reject('stale exit IOC depth')
+            executable = depth['worst_price']
+            buy = order.side == 'buy'
+            limit = executable * (1+EXIT_HEDGE_ALLOWANCE if buy else 1-EXIT_HEDGE_ALLOWANCE)
+            if not (executable <= order.price <= limit if buy else limit <= order.price <= executable):
+                raise _ExitProtectionMoved('exit IOC outside fresh protected depth')
         if order.kind == 'LIMIT' and ((order.side == 'buy' and order.price >= ask)
                                      or (order.side == 'sell' and order.price <= bid)):
             raise Reject('post-only limit crosses book')
@@ -874,6 +1027,7 @@ class SignerSession:
         self.vault,self.spec=vault,spec
         self.identity=spec.identity;self.authority=spec.authority()
         self.factory=factory;self._process=None;self._conn=None;self._timer=None
+        self.supports_target_exit=False
         self._rpc_lock=threading.Lock()
         self.wake_event=None
     def __repr__(self):return '<SignerSession credentials=REDACTED>'
@@ -918,6 +1072,7 @@ class SignerSession:
             response=_receive(parent)
             if response.get('ok') is not True:raise Reject('signer startup refused')
             self.market=SimpleNamespace(**response['market']);self.market.size_step=number(self.market.size_step,True)
+            self.supports_target_exit=response.get('supports_target_exit') is True
             if not read_only:
                 if operation:self.authority.arm_operation(confirmation)
                 else:self.authority.arm(confirmation,lifetime=max(1,int(until-time.monotonic())))
@@ -926,6 +1081,7 @@ class SignerSession:
             self.close();self.vault.lock();raise Reject('local signer unlock refused') from None
     def close(self):
         self.authority.lock()
+        self.supports_target_exit=False
         if self._timer:self._timer.cancel();self._timer=None
         p=self._process
         if p is not None:
@@ -935,6 +1091,8 @@ class SignerSession:
             self._conn.close();self._conn=None
     def _rpc(self,method,arg=None):
         with self._rpc_lock:
+            if method == 'submit':
+                self.last_signer_book_check = None
             try:
                 try:
                     if not self.alive or self._conn is None:raise Reject('inactive signer')
@@ -945,6 +1103,8 @@ class SignerSession:
                     if method=='submit':raise ExecutionRefusal('rpc_transport') from None
                     raise
                 if response.get('ok') is not True:
+                    if method=='cancel_maker' and response==dict(ok=False,code='exit_cancel_unconfirmed'):
+                        raise _ExitCancelUnconfirmed()
                     if method=='apply_leverage' and response==dict(ok=False,code='lighter_nonce_conflict'):
                         raise Reject('lighter_nonce_conflict')
                     if method in ('submit','order_status','fills','registration') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
@@ -952,12 +1112,22 @@ class SignerSession:
                         if failure is not None:raise ExecutionRefusal(**failure)
                     raise Reject('signer refused')
                 if method=='submit':
-                    if ('unreserved' in response and requotable_maker(self.spec.stepwise) and arg['kind']=='LIMIT'
+                    if ('unreserved' in response and requotable_maker(self.spec.stepwise)
+                            and (arg['kind']=='LIMIT' or 'exit_target_bps' in self.spec.stepwise)
                             and response==dict(ok=True,unreserved=arg['client_id'])):
                         raise UnsentMakerQuoteMoved()
+                    if 'signer_book_checks_ms' in response:
+                        duration = response.pop('signer_book_checks_ms')
+                        if type(duration) is not int or not 0 <= duration <= 2**31 - 1:
+                            raise ExecutionRefusal('rpc_transport', 'rpc_unavailable')
+                    else:
+                        duration = None
                     if type(response) is not dict or set(response)!={'ok','result'} or response['ok'] is not True:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable')
-                    return validate_submit_ack(response['result'])
+                    ack = validate_submit_ack(response['result'])
+                    if duration is not None:
+                        self.last_signer_book_check = (arg['client_id'], duration)
+                    return ack
                 if method in ('order_status','fills'):
                     if type(response) is not dict or set(response)!={'ok','result'}:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable')
@@ -967,7 +1137,7 @@ class SignerSession:
                         raise ExecutionRefusal('rpc_transport','rpc_unavailable') from None
                 return response['result']
             except Exception as error:
-                if isinstance(error, UnsentMakerQuoteMoved):raise
+                if isinstance(error, (UnsentMakerQuoteMoved, _ExitCancelUnconfirmed)):raise
                 self.close()
                 if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                     raise

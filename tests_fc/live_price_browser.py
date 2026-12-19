@@ -10,6 +10,7 @@ from funding_collector.live_web import make_server
 from funding_collector.web_auth import initialize_owner
 from playwright.sync_api import sync_playwright, expect
 from tests_fc.all_venues_probe import public, HL, ENT, ASTER, EXT
+from tests_fc.browser_market_picker import choose_market, read_only_catalog
 
 
 def main():
@@ -44,6 +45,7 @@ def main():
                 page=browser.new_page(viewport={'width':1440,'height':1100})
                 page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())
                 page.route_web_socket('**/*',route_ws)
+                read_only_catalog(page,server.origin,[HL,'lighter-core-mainnet','lighter-rh-mainnet',ENT,ASTER,EXT])
                 page.on('request',lambda r:requests.append((r.method,r.url)))
                 page.on('pageerror',lambda e:errors.append(str(e)))
                 page.set_default_timeout(15000);expect.set_options(timeout=15000)
@@ -52,39 +54,39 @@ def main():
                 page.locator('#new-strategy').click()
                 for dep,symbol in [(HL,'XRP'),(ENT,'io:OAI'),(ASTER,'DOGEUSDT'),(EXT,'XRP-USD'),('lighter-core-mainnet','DOGE'),('lighter-rh-mainnet','DOGE')]:
                     page.locator('#primary-deployment').select_option(dep)
-                    expect(page.locator(f'#pair-select-0 option[value="{symbol}"]')).to_be_enabled()
-                    page.locator('#pair-select-0').select_option(symbol)
+                    choose_market(page,0,symbol)
                     expect(page.locator('#price-preview-0')).to_have_text('Price: 10 · Spread: 0,01%')
                     current=sockets[-1];send(current,20)
                     expect(page.locator('#price-preview-0')).to_have_text('Price: 20 · Spread: 0,005%')
                 assert 'api.rh.lighter.xyz' in sockets[-1]['url']
                 page.locator('#hedge-deployment').select_option(HL)
-                expect(page.locator('#pair-select-1 option[value="XRP"]')).to_be_enabled();page.locator('#pair-select-1').select_option('XRP')
+                choose_market(page,1,'XRP')
                 expect(page.locator('#price-preview-1')).to_have_text('Price: 10 · Spread: 0,01%')
-                page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled();frozen=page.locator('#quote-status').inner_text()
+                page.locator('.strategy-extra summary').first.click()
+                page.locator('#quote').click();expect(page.locator('#quote')).to_be_enabled();frozen=page.locator('#quote-status').inner_text()
                 send(sockets[-1],30);expect(page.locator('#price-preview-1')).to_have_text('Price: 30 · Spread: 0,003333%')
                 assert page.locator('#quote-status').inner_text()==frozen
                 send(sockets[-1],30,stale=True);expect(page.locator('#price-preview-1')).to_have_text('Price: — · Spread: —')
                 expect(page.locator('#price-preview-1')).to_have_class('price-preview price-error')
                 # Restore fresh synthetic previews for credential-empty screenshots.
-                page.locator('#pair-select-1').select_option('');page.locator('#pair-select-1').select_option('XRP');expect(page.locator('#price-preview-1')).to_contain_text('Price: 10')
+                choose_market(page,1,'XRP');expect(page.locator('#price-preview-1')).to_contain_text('Price: 10')
                 for n in range(2):
                     expect(page.locator(f'#market-search-status-{n}')).to_have_text('')
                 direction=page.locator('#config [name=side]').bounding_box()
                 quantity=page.locator('#config [name=notional_usd]').bounding_box()
                 order=page.locator('#config [name=order_notional_usd]').bounding_box()
-                assert direction['y']<quantity['y'] and abs(quantity['y']-order['y'])<=1,(direction,quantity,order)
+                assert abs(direction['y']-quantity['y'])<=1 and abs(quantity['y']-order['y'])<=1,(direction,quantity,order)
                 page.locator('#strategy-title').evaluate("e=>e.textContent='Новая стратегия · синтетический WS'")
                 for width,height,name in [(1440,1100,'desktop'),(390,844,'mobile')]:
-                    page.set_viewport_size({'width':width,'height':height});page.locator('#strategy-modal').evaluate('e=>e.scrollTop=0')
+                    page.set_viewport_size({'width':width,'height':height});page.locator('#configuration').evaluate('e=>e.scrollTop=0')
                     assert page.locator('#strategy-modal').evaluate('e=>e.scrollWidth<=e.clientWidth')
                     assert all(not v for v in page.locator('input[type=password]').evaluate_all('es=>es.map(e=>e.value)'))
                     page.screenshot(path=str(out/f'{name}.png'))
                 page.set_viewport_size({'width':1440,'height':1100});page.locator('#close-strategy').click()
                 page.wait_for_timeout(200);assert all(s['closed'] for s in sockets)
                 before=len(sockets);page.wait_for_timeout(1100);assert len(sockets)==before
-                page.locator('#new-strategy').click();expect(page.locator('#pair-select-0')).to_be_enabled();expect(page.locator('#price-preview-0')).to_have_text('')
-                page.locator('#pair-select-0').select_option('DOGE');expect(page.locator('#price-preview-0')).to_contain_text('Price: 10')
+                page.locator('#new-strategy').click();expect(page.locator('#market-search-0')).to_be_enabled();expect(page.locator('#price-preview-0')).to_have_text('')
+                choose_market(page,0,'DOGE');expect(page.locator('#price-preview-0')).to_contain_text('Price: 10')
                 page.locator('#close-strategy').click();page.locator('#logout').click();expect(page.locator('#workspace')).to_be_hidden()
                 page.wait_for_timeout(100);assert all(s['closed'] for s in sockets)
                 assert not any('/api/live/price?' in u for _,u in requests)

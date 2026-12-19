@@ -10,6 +10,8 @@ from .live import DEPLOYMENTS, OrderLedger
 
 
 class HyperliquidPrivate:
+    supports_target_exit = True
+    reserves_cancel_nonce = True
     deployment='hyperliquid-mainnet-native'
     dex=''
     instrument_type=HyperliquidInstrument

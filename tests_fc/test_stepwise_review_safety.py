@@ -206,7 +206,8 @@ def test_cli_v2_unlock_refuses_before_custody_or_signers(tmp_path, monkeypatch, 
     assert not (tmp_path/'private').exists()
 
 
-@pytest.mark.parametrize('status,phase', [('WAITING','BASELINE'),('RUNNING','PRIMARY_READY')])
+@pytest.mark.parametrize('status,phase', [('WAITING','BASELINE'),('RUNNING','PRIMARY_READY'),
+                                         ('ENTRY_PAUSED','BASELINE'),('ENTRY_FINISHED','COMPLETE')])
 def test_cli_status_accepts_exact_v2_observations(tmp_path, status, phase):
     from funding_collector.stepwise_worker import StepwiseWorker
     from funding_collector.supervised import status as durable_status
@@ -223,7 +224,9 @@ def test_cli_status_accepts_exact_v2_observations(tmp_path, status, phase):
 
 @pytest.mark.parametrize('change', [dict(status='ARBITRARY'), dict(phase='ARBITRARY'),
                                    dict(version=1,status='WAITING'), dict(mode='ARBITRARY',status='WAITING'),
-                                   dict(status='WAITING',phase='PRIMARY_READY')])
+                                   dict(status='WAITING',phase='PRIMARY_READY'),
+                                   dict(status='ENTRY_PAUSED',phase='HEDGE_PENDING'),
+                                   dict(status='ENTRY_FINISHED',phase='BASELINE')])
 def test_cli_status_does_not_expand_unknown_state_allowlist(tmp_path, change):
     from funding_collector.stepwise_worker import StepwiseWorker
     from funding_collector.supervised import status as durable_status

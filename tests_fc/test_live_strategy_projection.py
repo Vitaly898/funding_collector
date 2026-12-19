@@ -2,6 +2,20 @@
 from decimal import Decimal
 import pytest
 
+def test_card_exposes_exact_public_symbols_for_both_price_subscriptions(tmp_path):
+    from contextlib import closing
+    from tests_fc.stepwise_sdk_probe import ASTER, EXT, configuration
+    from funding_collector.live_strategies import StrategyService
+    from tests_fc.test_live_strategies import strategy
+    config, _ = configuration(tmp_path, ASTER, EXT)
+    with closing(StrategyService(tmp_path/'private')) as service:
+        service.configure(strategy('first', 'ETH'))
+        status = service.configure(config)
+        legs = next(s['legs'] for s in status['strategies'] if s['id']==config['intent']['id'])
+        assert status['strategy_runs'][config['intent']['id']]['fee_rate_caps'] == [None, '0.0005']
+    assert [leg['public_symbol'] for leg in legs] == [legs[0]['symbol']+'USDT', legs[1]['symbol']+'-USD']
+    assert [str(leg['asset_id']) for leg in legs] == [str(leg['asset_id']) for leg in config['legs']]
+
 def test_weighted_averages_leg_fees_unknown_pnl_and_sell_exposure():
     from funding_collector.live_web_service import strategy_analytics
     state=dict(intent=dict(side='sell'),fills={

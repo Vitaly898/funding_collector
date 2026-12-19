@@ -2,12 +2,13 @@
 const test=require('node:test');const assert=require('node:assert/strict');
 const ui=require('../funding_collector/live_ui/app.js');
 const fs=require('node:fs');
-test('new policy copy distinguishes directional prices, commissions and unguaranteed future funding',()=>{
+test('new form distinguishes a signed SDK cap from a paid fee and exposes no legacy pricing modes',()=>{
  const html=fs.readFileSync('funding_collector/live_ui/index.html','utf8');
- for(const copy of ['Комиссии — не фильтр входа','BUY — дешевле','SELL — дороже','будущим funding не гарантировано','без порога преимущества после комиссий'])assert.ok(html.includes(copy),copy);
+ assert.match(html,/подписываемый SDK лимит — не выше 0,05%/);
+ assert.match(html,/не оценка или сумма уплаченной комиссии/);
+ assert.doesNotMatch(html,/name="(?:entry_pricing|entry_threshold_mode)"/);
  const css=fs.readFileSync('funding_collector/live_ui/style.css','utf8');
  assert.match(css,/\.entry-table-scroll\{[^}]*overflow-x:auto/);
- assert.match(css,/select\[size\]:not\(\[size="0"\]\)/);
 });
 test('search does not pin an unrelated selected instrument and preserves literal identity',()=>{
  const rows=[{symbol:'ETH',label:'Ethereum'},{symbol:'io:NVDA',label:'Nvidia',base:'NVDA'},{symbol:'XRP',label:'Ripple'}];

@@ -108,6 +108,8 @@ def _for_leg(spec, opening, closing, direction, as_of):
 def settled_funding(config, state, *, as_of=None):
     direction = 1 if state['intent']['side']=='buy' else -1
     opening,closing=state['fills'],(state.get('exit') or {}).get('fills',{})
+    if any(spec.identity.deployment not in ACCOUNT_FUNDING_READERS for spec in config.specs):
+        raise Reject('pair account funding history unavailable')
     with ThreadPoolExecutor(max_workers=2) as pool:
         calls=[pool.submit(_for_leg,spec,opening[label],closing.get(label,[]),side,as_of)
                for spec,label,side in zip(config.specs,('primary','hedge'),(direction,-direction))]

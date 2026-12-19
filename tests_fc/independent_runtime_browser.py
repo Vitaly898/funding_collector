@@ -31,6 +31,8 @@ class SyntheticSession(Venue):
     unlock_operation=unlock
     def close(self):self.alive=False;self.authority.lock()
     async def registration(self):return True
+    async def leverage_state(self):return dict(current='1',maximum='5',target='1')
+    async def apply_leverage(self):return await self.leverage_state()
     async def account_fees(self):raise AssertionError('fee reader forbidden')
     async def positions(self):return [dict(symbol=self.market.symbol,quantity='42'),dict(symbol='FOREIGN',quantity='5')]
     async def open_orders(self):return [dict(foreign=True)]
@@ -45,7 +47,7 @@ class SyntheticSession(Venue):
 
 def main():
     from playwright.sync_api import sync_playwright,expect
-    out=Path(os.environ['MARKET_BROWSER_OUT']);out.mkdir(parents=True,exist_ok=True)
+    out=Path(os.environ['MARKET_BROWSER_OUT']).resolve();out.mkdir(parents=True,exist_ok=True)
     checks=[];errors=[]
     with tempfile.TemporaryDirectory(dir=out) as temp,patch('funding_collector.live_markets.public_adapter',lambda root,dep:public(root,dep)):
         root=Path(temp)/'private';initialize_owner(root,OWNER)
@@ -66,6 +68,7 @@ def main():
                 try:
                     page=browser.new_page(viewport=dict(width=1440,height=1000));page.set_default_timeout(15000)
                     page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())
+                    page.route('**/api/live/spread-history?*',lambda r:r.fulfill(status=409,json={}))
                     page.route_web_socket('**/*',lambda ws:ws.close())
                     page.on('pageerror',lambda e:errors.append(str(e)))
                     def login():
@@ -85,19 +88,23 @@ def main():
                     checks.append('UNKNOWN old operation deleted through actual HTTP; immutable archive retained')
                     page.locator('#new-strategy').click()
                     for n,symbol in enumerate(('XRP','DOGE')):
-                        expect(page.locator(f'#pair-select-{n} option[value={symbol}]')).to_be_enabled()
-                        page.locator(f'#pair-select-{n}').select_option(symbol)
+                        picker=page.locator(f'#market-search-{n}')
+                        picker.fill(symbol)
+                        picker.press('ArrowDown')
+                        picker.press('Enter')
+                        expect(page.locator(f'#pair-select-{n}')).to_have_value(symbol)
                     page.locator('#config [name=notional_usd]').fill('120.44');page.locator('#config [name=order_notional_usd]').fill('60.22')
+                    page.locator('.strategy-extra > summary').click()
                     page.locator('#config [name=label]').fill('new-independent')
-                    page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
-                    with page.expect_response('**/api/live/configure') as response:page.locator('#save-config').click()
+                    page.locator('[name=history_entry_pct]').fill('-0.20')
+                    expect(page.locator('#save-config')).to_be_disabled()
+                    page.locator('#create-flat-confirmed').check()
+                    with page.expect_response('**/api/live/launch',timeout=60000) as launch:
+                        with page.expect_response('**/api/live/configure') as response:
+                            page.locator('#save-config').click()
                     assert response.value.status==200
-                    assert server.service._config.intent['stepwise']['mode']=='DN_PRIVATE_INDEPENDENT_V1'
-                    card.get_by_role('button',name='Запустить',exact=True).click()
-                    expect(page.locator('#confirm-launch')).to_be_disabled()
-                    page.locator('#positions-flat').check()
-                    with page.expect_response('**/api/live/launch',timeout=60000) as response:page.locator('#confirm-launch').click()
-                    assert response.value.status==200
+                    assert launch.value.status==200,launch.value.json()
+                    assert server.service._config.intent['stepwise']['entry_target_bps']=='-20'
                     expect(card.get_by_role('button',name='Остановить',exact=True)).to_be_visible()
                     p,h=SyntheticSession.instances[-2:];ticks=p.ticks
                     shot('independent-running.png')

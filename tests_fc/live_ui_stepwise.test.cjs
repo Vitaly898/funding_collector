@@ -30,7 +30,9 @@ test('closed result adds settled funding to combined signed trade PnL and subtra
   exit:{analytics:{primary:leg(102),hedge:leg(104)}}};
  assert.deepEqual(closedDollarResult(state,'0.5'),{gross:1,funding:0.5,fees:1,total:0.5});
  assert.deepEqual(closedDollarResult(state,'0'),{gross:1,funding:0,fees:1,total:0});
- assert.deepEqual(closedDollarResult(state,null),{gross:1,funding:null,fees:1,total:0});
+ assert.deepEqual(closedDollarResult(state,null),{gross:1,funding:null,fees:1,total:null});
+ state.exit.analytics.hedge.fees_by_currency=null;
+ assert.deepEqual(closedDollarResult(state,'0.5'),{gross:1,funding:0.5,fees:null,total:null});
 });
 test('percent fields convert exactly to and from the saved basis-point units',()=>{
  assert.equal(shiftDecimal('0,0688',2),'6.88');
@@ -49,6 +51,22 @@ test('unhedged quantity and action stay visible for a refused hedge',()=>{
  assert.match(hedgeNotice({...state,journal:[{event:'hedge_residual_below_minimum'}]},false),/минимум/);
  assert.match(hedgeNotice({...state,status:'RUNNING',journal:[{event:'hedge_reconciliation_pending'}]},true),/прежн.*IOC.*не отправ/);
  assert.equal(hedgeNotice({...state,residual_base:'0.00'},false),null);
+});
+test('exit progress distinguishes expiry from confirmed closure and keeps exact physical balances',()=>{
+ const {targetExitProgress}=require('../funding_collector/live_ui/app.js');
+ const exit={exit_target_bps:'-5',exit_deadline:4600,status:'WAITING',phase:'BASELINE',
+  remaining_primary:'0.03',remaining_hedge:'0.030000000000000001'};
+ assert.match(targetExitProgress(exit,true,4510),/−?[-0-9,]+%.*1 мин 30 с/);
+ assert.match(targetExitProgress({...exit,exit_target_bps:'0.000001'},true,4510),/S ≤ 0,00000001%/);
+ assert.match(targetExitProgress({...exit,status:'RUNNING',phase:'PRIMARY_PENDING'},true,4601),/Срок истёк.*свер/i);
+ const failed=targetExitProgress({...exit,status:'ATTENTION',failure:{code:'position_refused'}},false,4610);
+ assert.match(failed,/0\.03 \/ 0\.030000000000000001/);assert.match(failed,/остановлен.*position_refused/i);
+ const dust={...exit,status:'ATTENTION',residual_base:'-0.005',journal:[{event:'partial_hedge_below_minimum'}]};
+ assert.match(targetExitProgress(dust,false,4610),/минимум.*0\.005/);
+ assert.match(targetExitProgress({...exit,status:'ATTENTION',journal:[{event:'exit_maker_cancel_requires_attention'}]},false,4610),/отмен.*лимитк/i);
+ const unknown={...exit,status:'RUNNING',journal:[{event:'primary_reconciliation_pending'}]};
+ assert.match(targetExitProgress(unknown,true,4610),/прежн.*IOC.*не отправ/i);
+ assert.equal(targetExitProgress({status:'WAITING'},true,5000),null);
 });
 test('new strategy always serializes v2 without a mode flag, exact quantity and server-owned costs',()=>{
  const common={id:'ui-v2',quantity:'0.2',side:'buy',per_order_step:'0.1',maker_fee_bps:'0',taker_fee_bps:'4',reserve_bps:'3',min_entry_edge_bps:'5',max_notional:'1000',max_slippage_bps:'100',lifetime:'60',poll_seconds:'0.1'};

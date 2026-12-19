@@ -10,13 +10,13 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 
 from .aster import BASE_URL as ASTER_URL
-from .domain import Reject
+from .domain import Reject, number
 from .entropy import INFO_URL
 from .extended import BASE_URL as EXTENDED_URL
 from .live_markets import ASTER, ENT, EXT, HL, LIGHTER, SUPPORTED, MarketDirectory
 from .public import DEPLOYMENTS, NoRedirect
+from .spread_analysis import INTERVAL_SECONDS, analysis_parameters, analyze_spread
 
-INTERVAL_SECONDS = 900
 LOOKBACK_SECONDS = 28 * 86400
 MAX_POINTS = 10_000
 MAX_BYTES = 1_000_000
@@ -123,9 +123,9 @@ def _closed_prices(rows, start, end):
             raise ValueError('invalid candle timestamp')
         if not start * 1000 <= opened < end * 1000:
             continue
-        price = float(close)
+        price = number(close, positive=True)
         timestamp = opened // 1000 + INTERVAL_SECONDS
-        if not math.isfinite(price) or price <= 0 or timestamp in prices:
+        if not math.isfinite(float(price)) or float(price) == 0 or timestamp in prices:
             raise ValueError('invalid or duplicate candle')
         prices[timestamp] = price
     return prices
@@ -160,11 +160,24 @@ class CandleHistory:
             self.cache.move_to_end(key)
             return key, future
 
-    def spread(self, primary, hedge, primary_symbol, hedge_symbol, side):
+    def spread(self, primary, hedge, primary_symbol, hedge_symbol, side, *,
+               period_days=None, history_entry_pct=None, history_exit_pct=None):
         scope = (primary, hedge, primary_symbol, hedge_symbol, side)
         validate_scope(*scope)
+        params = (period_days, history_entry_pct, history_exit_pct)
+        analyze = any(p is not None for p in params)
+        if analyze:
+            params = analysis_parameters(*params)
         # Allow a few seconds for the just-closed bar to reach both public APIs.
         end = int((time.time() - 30) // INTERVAL_SECONDS) * INTERVAL_SECONDS
+        payload = self._aligned(scope, end)
+        if analyze:
+            payload.update(analyze_spread(payload['points'], *params,
+                                          end=end if payload['source'] == 'exchanges' else None))
+        return payload
+
+    def _aligned(self, scope, end):
+        primary, hedge, primary_symbol, hedge_symbol, side = scope
         reads = []
         try:
             reads.append(self._submit(primary, primary_symbol, end))
@@ -184,7 +197,10 @@ class CandleHistory:
                 return dict(saved, source='saved')
             raise Reject('public candles unavailable') from None
         long, short = (first, second) if side == 'buy' else (second, first)
-        points = [[stamp, (short[stamp] / long[stamp] - 1) * 100] for stamp in sorted(long.keys() & short.keys())]
+        # Compare decimal closing prices before converting to the chart's JSON
+        # number. Binary division can otherwise turn an exact +0.30% into a miss.
+        points = [[stamp, float((short[stamp] - long[stamp]) * 100 / long[stamp])]
+                  for stamp in sorted(long.keys() & short.keys())]
         return dict(points=points, source='exchanges')
 
     def close(self):

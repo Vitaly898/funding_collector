@@ -1,9 +1,10 @@
 """Own a set of isolated strategy runtimes in one live web service."""
 import re
 import threading
+import time
 
 from .domain import Reject
-from .live_web_service import LiveService
+from .live_web_service import LiveService, OMITTED
 from .operation_history import STRATEGY_DIRECTORY
 
 
@@ -33,7 +34,8 @@ class StrategyService(LiveService):
 
     def _new_runtime(self, path):
         return LiveService(path, session_factory=self._factory, public_reader=self._reader,
-                           connection_root=self.root)
+                           book_connector=self._book_connector, funding_reader=self._funding_reader,
+                           settlement_reader=self._settlement_reader, connection_root=self.root)
 
     def _runtimes(self):
         with self._strategies_lock:
@@ -104,7 +106,8 @@ class StrategyService(LiveService):
                 if config is None:
                     continue
                 other_keys = self._market_keys(config)
-                occupied = running or (state and (state.get('exit') or {}).get('status') != 'COMPLETED_CONFIRMED')
+                occupied = running or (state and state['status'] != 'ENTRY_FINISHED'
+                                       and (state.get('exit') or {}).get('status') != 'COMPLETED_CONFIRMED')
                 if occupied and keys.intersection(other_keys):
                     raise Reject('strategy_market_in_use')
                 other_accounts = {(deployment, account) for deployment, account, _ in other_keys}
@@ -116,7 +119,7 @@ class StrategyService(LiveService):
         with self._strategy_writes:
             self._fence(epoch)
             runtime = self._runtime(strategy_id)
-            if operation in ('launch', 'launch_exit'):
+            if operation in ('launch', 'launch_exit') or (operation == 'entry_decision' and kwargs['decision'] == 'continue'):
                 self._check_market_ownership(runtime)
             method = getattr(LiveService, operation)
             result = method(runtime, strategy_id, epoch=self._authority_for(runtime, epoch),
@@ -127,14 +130,20 @@ class StrategyService(LiveService):
         return self._run_scoped('launch', strategy_id, authority_id=authority_id, epoch=epoch,
                                 positions_flat_confirmed=positions_flat_confirmed)
 
+    def entry_decision(self, strategy_id, decision, attempt, *, authority_id, epoch):
+        return self._run_scoped('entry_decision', strategy_id, authority_id=authority_id, epoch=epoch,
+                                decision=decision, attempt=attempt)
+
     def start(self, *args, **kwargs):
         with self._strategy_writes:
             self._check_market_ownership(self)
             return super().start(*args, **kwargs)
 
-    def launch_exit(self, strategy_id, min_spread_bps, confirmed, *, authority_id, epoch, round_trip=False, staged_exit=False):
+    def launch_exit(self, strategy_id, min_spread_bps=OMITTED, confirmed=False, *, authority_id, epoch,
+                    target_spread_bps=OMITTED, round_trip=OMITTED, staged_exit=OMITTED):
         return self._run_scoped('launch_exit', strategy_id, authority_id=authority_id, epoch=epoch,
                                 min_spread_bps=min_spread_bps, confirmed=confirmed,
+                                target_spread_bps=target_spread_bps, _command_started_at=time.time(),
                                 round_trip=round_trip, staged_exit=staged_exit)
 
     def inspect_leverage(self, strategy_id, *, authority_id, epoch):
@@ -165,6 +174,10 @@ class StrategyService(LiveService):
         return dict(strategies=sorted(rows, key=lambda row: row['closed_at'] or 0, reverse=True),
                     skipped=skipped)
 
+    def position_funding(self, strategy_id=None):
+        runtime = self if strategy_id is None else self._runtime(strategy_id)
+        return LiveService.position_funding(runtime, strategy_id)
+
     def delete_trade_history(self, strategy_id, confirmed):
         with self._strategies_lock:
             runtime = self._additional.get(strategy_id, self)
@@ -186,7 +199,7 @@ class StrategyService(LiveService):
             scope = result if runtime is self else runtime.status(authority_id=authority_id)
             for strategy in list(scope['strategies']):
                 runs[strategy['id']] = {field: scope[field] for field in
-                                        ('state', 'running', 'vaults', 'last_error', 'connections')}
+                                        ('state', 'running', 'vaults', 'last_error', 'connections', 'fee_rate_caps')}
                 if runtime is not self:
                     result['strategies'].append(strategy)
         result['strategy_runs'] = runs

@@ -10,8 +10,7 @@ test('new v2 form never serializes farming; persisted legacy lifecycle still ren
  for(const change of [{max_cycles:'Infinity'},{max_cycles:'11'},{hold_seconds:'59'},{max_fees:'NaN'},{min_delay_seconds:'6'}]) assert.throws(()=>app.buildFarmingPolicy({...data,...change},venues));
  assert.throws(()=>app.buildFarmingPolicy(data,['entropy-mainnet-io',venues[1]]));
  const html=fs.readFileSync('funding_collector/live_ui/index.html','utf8');
- assert.match(html,/name="farming_enabled"/);
- assert.match(html,/Бесконечный режим не поддерживается/);
+ assert.doesNotMatch(html,/name="farming_enabled"/);
 });
 test('bounded farming observations have explicit Russian lifecycle labels',()=>{
  assert.equal(app.statusText('DONE'),'Циклы завершены · обе ноги закрыты');

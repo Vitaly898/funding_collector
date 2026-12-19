@@ -5,8 +5,11 @@ No signer, credentials, order submission or execution authority lives here.
 Entry advantage is a starting basis estimate, NOT realized P&L. Independent
 books can change after the resting maker order has been posted.
 """
+import re
 import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from fractions import Fraction
+from math import ceil, floor
 
 from .domain import Reject, number, exact_sum, quantity_parts
 
@@ -21,6 +24,7 @@ FIELDS = {
 COST_FIELDS = ('maker_fee_bps', 'taker_fee_bps', 'reserve_bps', 'min_entry_edge_bps')
 BPS_PER_UNIT = Decimal(10000)
 MAX_STEPS = 100
+ENTRY_WINDOW_SECONDS = 3600
 INDEPENDENT = 'DN_PRIVATE_INDEPENDENT_V1'
 HEDGE_BOUND = 'HEDGE_BOUND_V1'
 INDEPENDENT_FIELDS = {'mode', 'total_target', 'per_order_step'}
@@ -41,6 +45,37 @@ def independent(policy):
 
 def timed_maker(policy):
     return independent(policy) and policy.get('maker_timeout_seconds') == 60
+
+
+def set_entry_fees(state):
+    from .fill_fees import totals
+    fees = totals(fill for rows in state['fills'].values() for fill in rows)
+    state.update(fees_by_currency=fees or {}, fees_usdc=None if fees is None else fees.get('USDC', '0'))
+
+
+def apply_entry_decision(state, decision, attempt, *, now):
+    """Mutate a paused attempt inside the caller's transaction; the caller journals it."""
+    if (state['status'] != 'ENTRY_PAUSED' or state['phase'] != 'BASELINE'
+            or 'min_spread_bps' in state or not timed_maker(state['intent']['stepwise'])
+            or type(attempt) is not int or attempt < 1 or attempt != state.get('entry_attempt')):
+        raise Reject('decision requires the current paused entry attempt')
+    filled = number(state['primary_filled'])
+    if (not 0 <= filled < number(state['intent']['quantity'], True)
+            or filled != number(state['hedge_filled']) or number(state['residual_base']) != 0):
+        raise Reject('entry decision requires a reconciled position below target')
+    if decision == 'continue':
+        start = float(number(now, True))
+        state.update(entry_attempt=attempt + 1, entry_deadline=start + ENTRY_WINDOW_SECONDS,
+                     status='WAITING')
+        if state['intent']['stepwise'].get('staged_entry'):
+            state['entry_started_at'] = start
+    elif decision == 'accept' and filled > 0:
+        set_entry_fees(state)
+        state.update(accepted_quantity=str(filled), status='COMPLETED_CONFIRMED', phase='COMPLETE')
+    elif decision == 'finish' and filled == 0:
+        state.update(status='ENTRY_FINISHED', phase='COMPLETE')
+    else:
+        raise Reject('invalid decision for this entry quantity')
 
 
 def remaining_step(policy, filled):
@@ -142,7 +177,19 @@ def validate_policy(p):
     policy = p
     if independent(policy):
         fields = INDEPENDENT_FIELDS | ({'maker_timeout_seconds'} if timed_maker(policy) else set())
-        if policy.get('pricing_rule')==HEDGE_BOUND:
+        if 'entry_target_bps' in policy:
+            if not timed_maker(policy):
+                raise Reject('signed target requires timed maker reconciliation')
+            for key in ('entry_target_bps', 'exit_target_bps'):
+                if key not in policy:
+                    continue
+                value = policy[key]
+                if (not isinstance(value, str) or not re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)', value)
+                        or not -10000 < number(value) < 10000):
+                    raise Reject('signed plain decimal spread in (-10000, 10000) bps required')
+                quantity_parts((value,))
+                fields.add(key)
+        elif policy.get('pricing_rule')==HEDGE_BOUND:
             if not timed_maker(policy) or not isinstance(policy.get('buffer_bps'),str) or not 0<=number(policy['buffer_bps'])<10000:
                 raise Reject('hedge-bound maker requires a nonnegative entry buffer and cancel policy')
             fields = fields | {'pricing_rule','buffer_bps'}
@@ -161,7 +208,6 @@ def validate_policy(p):
             fields = fields | {'leverage'}
         if set(policy) != fields or any(not isinstance(policy[k], str) for k in INDEPENDENT_FIELDS):
             raise Reject('exact independent quantity policy required')
-        import re
         for key in ('total_target','per_order_step'):
             if len(policy[key])>48 or not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]{1,18})?|\.[0-9]{1,18})',policy[key]):
                 raise Reject('bounded plain decimal quantity required')
@@ -239,26 +285,31 @@ def staged_entry_minimum(started_at, now):
 
 
 def entry_minimum(policy, started_at, now):
+    if 'entry_target_bps' in policy:
+        return number(policy['entry_target_bps'])
     if policy.get('staged_entry') and started_at is not None:
         return staged_entry_minimum(started_at, now)
     return number(policy.get('buffer_bps', '0'))
 
 
-def entry_mid_spread_bps(side, primary_book, hedge_book, *, now):
+def entry_mid_spread_bps(side, primary_book, hedge_book, *, now, exact=False):
     if not all(0 <= now - book.observed_at <= 3 for book in (primary_book, hedge_book)):
         return None
     long, short = (primary_book, hedge_book) if side == 'buy' else (hedge_book, primary_book)
-    long_sum = long.sides['bids'][0][0] + long.sides['asks'][0][0]
-    short_sum = short.sides['bids'][0][0] + short.sides['asks'][0][0]
-    return (short_sum - long_sum) * BPS_PER_UNIT / long_sum
+    def twice_mid(book):
+        bid, ask = (book.sides[key][0][0] for key in ('bids', 'asks'))
+        return Fraction(bid) + Fraction(ask) if exact else bid + ask
+    long_sum, short_sum = twice_mid(long), twice_mid(short)
+    return (short_sum - long_sum) * 10000 / long_sum
 
 
 def entry_mid_spread_meets(policy, side, primary_book, hedge_book, *, started_at=None, now):
-    spread = entry_mid_spread_bps(side, primary_book, hedge_book, now=now)
+    spread = entry_mid_spread_bps(side, primary_book, hedge_book, now=now, exact='entry_target_bps' in policy)
     return spread is not None and spread >= entry_minimum(policy, started_at, now)
 
 
 def maker_price_bound(policy, side, hedge_vwap, *, started_at=None, now=None):
+    """Original hedge-buffer grants use the hedge VWAP as the denominator."""
     reserve = entry_minimum(policy, started_at, now) / BPS_PER_UNIT
     return hedge_vwap * (1 - reserve if side == 'buy' else 1 + reserve)
 
@@ -268,6 +319,52 @@ def near_taker_price(market, side, bid, ask, bound):
     if side == 'buy':
         return rounded(min(bound, ask - market.price_step), market, 'buy')
     return rounded(max(bound, bid + market.price_step), market, 'sell')
+
+
+def _target_entry_prices(policy, side, quantity, primary, hedge, now):
+    """Full-step hedge and nearest valid passive tick, in graph short/long units."""
+    own, book, _ = primary
+    counter, other, _ = hedge
+    if not 0 <= now - book.observed_at <= 3:
+        raise Reject('stale book or clock moved backwards')
+    buy = side == 'buy'
+    depth = other.walk('sell' if buy else 'buy', quantity, now, 3)
+    bid, ask = (book.sides[key][0][0] for key in ('bids', 'asks'))
+    target = Fraction(number(policy['entry_target_bps']))
+    factor = 1 + target / 10000
+    hedge_vwap = Fraction(depth['notional']) / Fraction(quantity)
+    bound = hedge_vwap / factor if buy else hedge_vwap * factor
+    # Compare exact tick counts before converting back to a venue price. A
+    # displayed VWAP or a rounded ratio can otherwise admit one tick too far.
+    ticks = bound / Fraction(own.price_step)
+    grid_bound = (floor(ticks) if buy else ceil(ticks)) * own.price_step
+    price = near_taker_price(own, side, bid, ask, grid_bound)
+    own.validate(quantity, price)
+    counter.validate(quantity, depth['worst_price'])
+    return price, depth, hedge_vwap
+
+
+def target_maker_remains(policy, side, quantity, resting_price, primary, hedge, now):
+    """Hysteresis applies to the actual limit vs the executable hedge, not two mids."""
+    price, _, hedge_vwap = _target_entry_prices(policy, side, quantity, primary, hedge, now)
+    buy = side == 'buy'
+    bid, ask = (primary[1].sides[key][0][0] for key in ('bids', 'asks'))
+    if (buy and resting_price >= ask) or (not buy and resting_price <= bid):
+        return False
+    resting = Fraction(resting_price)
+    short, long = (hedge_vwap, resting) if buy else (resting, hedge_vwap)
+    actual = (short - long) * 10000 / long
+    target = Fraction(number(policy['entry_target_bps']))
+    tolerance = abs(target) / 2
+    if actual < target - tolerance:
+        return False
+    if actual <= target + tolerance:
+        return True
+    # Above band, abandon queue priority only if a replacement would be eligible
+    # and better placed, or the pair no longer qualifies for entry.
+    if not entry_mid_spread_meets(policy, side, primary[1], hedge[1], now=now):
+        return False
+    return price <= resting_price if buy else price >= resting_price
 
 
 def executable_depth(policy, book, side, quantity, now=None):
@@ -331,6 +428,16 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, 
         if timed_maker(policy) and not entry_mid_spread_meets(
                 policy, side, primary_book, hedge_book, started_at=started_at, now=now):
             return None
+        if 'entry_target_bps' in policy:
+            price, depth, _ = _target_entry_prices(policy, side, quantity, primary, hedge, now)
+            own_depth = executable_depth(policy, primary_book, side, quantity, now)
+            advantage = depth['vwap'] - price if side == 'buy' else price - depth['vwap']
+            long_price = price if side == 'buy' else depth['vwap']
+            return dict(primary_price=price, primary_reference=own_depth['vwap'],
+                        hedge_price=depth['worst_price'], hedge_vwap=depth['vwap'],
+                        hedge_reference=(hedge_book.sides['bids'][0][0] + hedge_book.sides['asks'][0][0]) / 2,
+                        entry_advantage=quantity * advantage,
+                        minimum_edge=quantity * long_price * number(policy['entry_target_bps']) / BPS_PER_UNIT)
         hedge_depth = hedge_book.walk(opposite,quantity,now,3) if hedge_bound else executable_depth(policy, hedge_book, opposite, quantity, now)
         if hedge_bound and not 0<=now-primary_book.observed_at<=3:return None
         primary_depth = executable_depth(policy, primary_book, side, quantity, now)

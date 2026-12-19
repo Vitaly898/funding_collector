@@ -40,6 +40,9 @@ class HTTPTransport:
 
 
 class AsterPrivate:
+    supports_target_exit = True
+    reserves_cancel_nonce = True
+
     def __init__(self, identity, secret, market, authority, journal, *, transport=None):
         from .keystore import _binding
         try:

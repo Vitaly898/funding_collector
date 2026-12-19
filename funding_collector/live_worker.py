@@ -23,6 +23,11 @@ PRIMARY_TRADE_HISTORY_RECHECKS = 3
 ACK_LOOKUP_GRACE_SECONDS = 20
 
 
+def elapsed_ms(start, end):
+    """Local wall-clock observations can survive a restart, or move backwards."""
+    return round((end - start) * 1000) if start is not None and end >= start else None
+
+
 def submission_response_lost(error):
     from .execution_failure import exception_failure
     diagnostic = exception_failure(error) or {}
@@ -133,6 +138,15 @@ class Worker:
         s['phase']=label.upper()+'_PENDING';s['status']='RUNNING'
         self._save(s,'write_ahead_'+label)
         self.checkpoint(s['phase'])
+        timing = s.get('execution_timing')
+        first_submit = timing is not None and (label == 'primary' or len(s['hedge_attempts']) == 1)
+        if first_submit:
+            if label == 'primary':
+                timing['signal_to_submit_ms'] = elapsed_ms(s['signal_at'], time.time())
+            else:
+                timing['first_fill_observed_to_hedge_submit_ms'] = elapsed_ms(
+                    s['orders']['primary'].get('first_fill_observed_at'), time.time())
+            started_ns = time.monotonic_ns()
         try:
             ack = await venue.submit(order)
         except Exception as error:
@@ -140,6 +154,14 @@ class Worker:
                 raise
             # The exchange may already have the write-ahead order.
             ack = dict(status='UNKNOWN')
+        else:
+            if first_submit:
+                if label == 'primary' and ack['status'] == 'ACK_ONLY':
+                    timing['submit_to_ack_ms'] = round((time.monotonic_ns() - started_ns) / 1_000_000)
+                check = getattr(venue, 'last_signer_book_check', None)
+                if check and check[0] == order.client_id:
+                    leg = 'maker' if label == 'primary' else 'first_hedge'
+                    timing[leg+'_signer_book_checks_ms'] = check[1]
         # Injected crash probe only: exchange acceptance precedes durable ACK.
         self.checkpoint(label.upper()+'_SENT')
         s['orders'][label].update(ack)
@@ -150,9 +172,9 @@ class Worker:
             self._save(s,'maker_rejection_pending_verification' if ack['status']=='REJECTED'
                        else 'maker_submit_outcome_pending_verification')
             return
-        if entry_ioc and ack['status'] in ('UNKNOWN', 'REJECTED'):
-            s['reason'] = 'hedge submission outcome unverified; reconciling same order'
-            self._save(s, 'hedge_reconciliation_pending')
+        if (entry_ioc or s.get('market_close')) and ack['status'] in ('UNKNOWN', 'REJECTED'):
+            s['reason'] = label+' submission outcome unverified; reconciling same order'
+            self._save(s, label+'_reconciliation_pending')
             return
         if ack['status']=='REJECTED':
             s.update(status='ATTENTION',reason=label+' rejected; no automatic flatten')
@@ -168,6 +190,7 @@ class Worker:
         venue=self.primary if label=='primary' else self.hedge
         o=s['orders'][label]
         entry_ioc = label == 'hedge' and 'hedge_attempts' in s
+        first_ioc = label == 'primary' and s.get('market_close')
         from .execution_failure import refusal_stage
         with refusal_stage('order_status_request'):
             started = time.monotonic()
@@ -175,11 +198,17 @@ class Worker:
             status_received = time.time()
         with refusal_stage('order_status_validation'):
             if status['status']=='absent_after_rejection':
-                if (label!='primary' or not s.get('maker_timeout_seconds') or o['status']!='REJECTED'
+                # A crash can lose the submit ACK while the signer retains its
+                # exact reservation, rejection and authenticated absence proof.
+                target_exit = 'maker' in s and 'hedge_attempts' in s
+                rejected = (o['status'] == 'REJECTED' or
+                            (target_exit and o['status'] in ('PENDING','UNKNOWN')
+                             and status == dict(status='absent_after_rejection', filled_base='0')))
+                if (label!='primary' or not s.get('maker_timeout_seconds') or not rejected
                         or o.get('order_id') is not None or s['fills'][label]):
                     raise Reject('changed primary order identity')
                 o.pop('lookup_missing_since',None)
-                o.update(last_status='absent_after_rejection',closed_verified=True)
+                o.update(status='REJECTED', last_status='absent_after_rejection',closed_verified=True)
                 self._save(s,'maker_absent_after_rejection')
                 return False
             if status.get('lookup_result')=='found_by_oid':
@@ -190,12 +219,12 @@ class Worker:
                     s['reason'] = 'maker cancellation outcome unknown; reconciling same order'
                     self._save(s, 'maker_ack_reconciliation_pending')
                     return False
-                if entry_ioc:
+                if entry_ioc or first_ioc:
                     if o.get('last_status') == 'UNKNOWN':
                         return False
                     o['last_status'] = 'UNKNOWN'
-                    s.update(status='RUNNING', reason='hedge order unknown; reconciling same order')
-                    self._save(s, 'hedge_reconciliation_pending')
+                    s.update(status='RUNNING', reason=label+' order unknown; reconciling same order')
+                    self._save(s, label+'_reconciliation_pending')
                     return False
                 missing_ack = (status.get('lookup_result')=='both_unknown' and o.get('status')=='ACK_ONLY'
                                and o.get('order_id') is not None and o['order_id']==status.get('order_id'))
@@ -243,6 +272,7 @@ class Worker:
                 self._save(s,label+'_canceled_slippage')
         with refusal_stage('fills_request'):
             fills=await venue.fills(oid)
+            fills_received_at = time.time()
         with refusal_stage('fills_validation'):
             seen=set();total=Decimal(0)
             optional_fees=getattr(getattr(venue,'authority',None),'independent',False)
@@ -274,6 +304,7 @@ class Worker:
             if entry_ioc:
                 target = number(o['quantity'], True)
             if total>target:raise Reject('confirmed order overfill; no automatic flatten')
+            first_fill = fills and not s['fills'][label]
             if entry_ioc:
                 prior = [row for attempt in s['hedge_attempts'][:-1] for row in attempt['fills']]
                 if any(row['id'] in seen for row in prior):
@@ -288,26 +319,37 @@ class Worker:
             else:
                 s['fills'][label]=fills;s[label+'_filled']=str(total)
             residual=exact_sum((number(s['primary_filled']),number(s['hedge_filled']).copy_negate()))
+            if 'execution_timing' in s and len(current) > len(previous):
+                if label == 'primary' and first_fill:
+                    o['first_fill_observed_at'] = fills_received_at
+                elif label == 'hedge':
+                    delay = elapsed_ms(s['orders']['primary'].get('first_fill_observed_at'), fills_received_at)
+                    if first_fill:
+                        s['execution_timing']['first_fill_observed_to_hedge_fill_observed_ms'] = delay
+                    if not residual:
+                        s['execution_timing']['first_fill_observed_to_full_hedge_observed_ms'] = delay
             s['residual_base']=str(residual if s['intent']['side']=='buy' else residual.copy_negate())
             from .fill_fees import totals
             currencies=None if optional_fees else totals(f for rows in s['fills'].values() for f in rows)
             s['fees_by_currency']=currencies or {}
             s['fees_usdc']=None if currencies is None else currencies.get('USDC','0')
             state=status['status'].lower()
-            if entry_ioc:
+            if entry_ioc or first_ioc:
                 from .stepwise import IOC_CANCELLATIONS, ioc_settled, maker_terminal
+                if first_ioc:
+                    o.update(order_id=oid, last_status=state, filled_base=status.get('filled_base'))
                 o['settled'] = ioc_settled(state, status.get('filled_base'), total, target)
                 if o['settled']:
                     s.pop('reason', None)
-                    event = 'hedge_attempt_settled'
+                    event = label+'_attempt_settled'
                 elif maker_terminal(state) and state not in IOC_CANCELLATIONS:
-                    s.update(status='ATTENTION', reason='hedge terminal outcome does not permit a residual order')
-                    event = 'hedge_terminal_unverified'
+                    s.update(status='ATTENTION', reason=label+' terminal outcome does not permit a residual order')
+                    event = label+'_terminal_unverified'
                 else:
-                    s['reason'] = 'hedge outcome unverified; reconciling same order'
-                    event = 'hedge_reconciliation_pending'
+                    s['reason'] = label+' outcome unverified; reconciling same order'
+                    event = label+'_reconciliation_pending'
                 self._save(s, event)
-                self.checkpoint('HEDGE_FILLS_SAVED')
+                self.checkpoint(label.upper()+'_FILLS_SAVED')
                 return o['settled']
             if label=='hedge' and s.get('exit_ioc_retry'):
                 from .spread_exit import zero_fill_ioc_cancellation

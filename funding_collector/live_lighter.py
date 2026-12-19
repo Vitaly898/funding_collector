@@ -14,6 +14,9 @@ from .live import DEPLOYMENTS,OrderLedger
 
 
 class LighterPrivate:
+    supports_target_exit = True
+    reserves_cancel_nonce = True
+
     def __init__(self, signer, account_api, identity, market, authority, journal):
         authority.require_read(identity)
         if (identity.deployment not in ('lighter-core-mainnet','lighter-rh-mainnet') or signer.url!=DEPLOYMENTS[identity.deployment][0]

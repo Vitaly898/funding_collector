@@ -66,7 +66,8 @@ def test_delete_refuses_running_and_live_database_writer(tmp_path):
     finally:service._running=False;service.close()
 
 
-def test_trade_history_projects_active_and_archived_round_trip_without_assuming_funding(tmp_path,monkeypatch):
+@pytest.mark.parametrize('accepted_partial', [False, True])
+def test_trade_history_projects_active_and_archived_round_trip_without_assuming_funding(tmp_path,monkeypatch,accepted_partial):
     root=tmp_path/'private'
     service=LiveService(root)
     cfg=config()
@@ -83,12 +84,19 @@ def test_trade_history_projects_active_and_archived_round_trip_without_assuming_
         )
 
     entry=snapshot(side,100,('100','105'))
+    if accepted_partial:
+        entry['intent']['quantity']='2'
+        entry['accepted_quantity']='1'
     exit_=snapshot('sell' if side=='buy' else 'buy',200,('103','104'))
     try:
         service._state=entry
         assert service.trade_history()==dict(strategies=[],skipped=0)
         service._state=dict(entry,exit=exit_)
         active=service.trade_history()['strategies'][0]
+        if accepted_partial:
+            assert active['quantity']=='1' and active['original_target']=='2'
+        else:
+            assert 'original_target' not in active
         assert active['opened_at']==100 and active['closed_at']==201
         assert active['trade_pnl']==('4' if side=='buy' else '-4')
         assert active['fees']=={'USDC':'0.4'}

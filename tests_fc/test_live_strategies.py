@@ -1,6 +1,7 @@
 from contextlib import closing
 from copy import deepcopy
 from threading import Event, Thread
+import time
 
 import pytest
 
@@ -62,6 +63,26 @@ class WaitingSigner:
 
     async def submit(self, order):
         raise AssertionError('no entry order below threshold')
+
+
+class FillingSigner(WaitingSigner):
+    """ACK and trade confirmation are separate calls, as at the venue boundary."""
+    def __init__(self, vault, spec):
+        super().__init__(vault, spec)
+        self.orders = {}
+
+    async def submit(self, order):
+        assert order.client_id not in self.orders
+        self.orders[order.client_id] = order
+        return dict(status='ACK_ONLY', order_id=order.client_id)
+
+    async def order_status(self, cid):
+        return dict(status='filled', order_id=cid, filled_base=str(self.orders[cid].quantity))
+
+    async def fills(self, oid):
+        order = self.orders[oid]
+        return [dict(id=oid, quantity=str(order.quantity), price=str(order.price),
+                     fee='.01', fee_currency='USDC', executed_at=time.time())]
 
 
 def test_shared_accounts_different_markets_run_and_stop_independently(tmp_path):
@@ -147,3 +168,98 @@ def test_shared_nonce_history_and_writer_lock(tmp_path):
             assert not entered.wait(.05)
         thread.join(1)
         assert entered.is_set()
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_scoped_entry_decision_after_restart_respects_writer_and_market_ownership(tmp_path, monkeypatch, partial):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from threading import Barrier, RLock
+    from funding_collector import stepwise_worker
+    from funding_collector.strategy_archive import writers_stopped
+    from tests_fc.test_live_web_service import wait_for
+    from tests_fc.test_supervised import KEYS
+
+    offset = [0]
+    monkeypatch.setattr(stepwise_worker, 'time', SimpleNamespace(
+        time=lambda: time.time() + offset[0], monotonic=time.monotonic))
+    orders = []
+
+    def books(spec):
+        market, book, meta = snapshot(spec)
+        if partial and not orders and spec.stepwise['role'] == 'hedge':
+            book = sample('102', '102.02')[1]
+        return market, book, meta
+
+    class Signer(FillingSigner):
+        async def submit(self, order):
+            orders.append(order)
+            return await super().submit(order)
+
+    root = tmp_path/'live'
+    grant = dict(authority_id='a'*64, epoch=0)
+    with closing(StrategyService(root, public_reader=books, session_factory=Signer)) as app:
+        app.configure(strategy('competing', 'ETH'))
+        for n, key in enumerate(KEYS):
+            app.setup(n, key, PASSWORD)
+        raw = strategy('pair', 'ETH')
+        raw['intent']['stepwise']['per_order_step'] = '.1'
+        app.configure(raw)
+        app.launch('pair', True, **grant)
+        pair = app._runtime('pair')
+        wait_for(lambda: pair.status()['state']['status'] == 'WAITING')
+        assert len(orders) == (2 if partial else 0)
+        offset[0] = 3601
+        pair._wake.set()
+        wait_for(lambda: not pair.status()['running'])
+        assert pair.status()['state']['status'] == 'ENTRY_PAUSED'
+
+    # Neither a signer nor an exchange connection is available in this process.
+    with closing(StrategyService(root)) as app:
+        pair = app._runtime('pair')
+        with pytest.raises(Reject, match='strategy_market_in_use'):
+            app.launch('competing', True, **grant)
+        decision = 'accept' if partial else 'finish'
+        with writers_stopped(pair.root), pytest.raises(Reject):
+            app.entry_decision('pair', decision, 1, **grant)
+        app._authorization_lock = RLock()
+        app._authorization = lambda: False
+        with pytest.raises(Reject):
+            app.entry_decision('pair', decision, 1, **grant)
+        app._authorization = lambda: True
+        with pytest.raises(Reject):
+            app.entry_decision('pair', 'finish' if partial else 'accept', 1, **grant)
+        with pytest.raises((Reject, ValueError)):
+            app.entry_decision('pair', decision, True, **grant)
+        barrier = Barrier(2)
+
+        def decide():
+            barrier.wait(timeout=3)
+            try:
+                app.entry_decision('pair', decision, 1, **grant)
+            except Reject:
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(decide) for _ in range(2)]
+            assert sorted(result.result() for result in results) == [False, True]
+
+    with closing(StrategyService(root)) as app:
+        row = app.status()['strategy_runs']['pair']['state']
+        assert row['phase'] == 'COMPLETE' and row['intent']['quantity'] == '.5'
+        if partial:
+            from decimal import Decimal
+            assert row['status'] == 'COMPLETED_CONFIRMED' and Decimal(row['accepted_quantity']) == Decimal('.1')
+            assert row['analytics']['primary']['quantity'] == row['primary_filled']
+            def read_funding(config, state, opened, closed):
+                assert opened and not closed
+                assert state['accepted_quantity'] == state['hedge_filled']
+                return {'id': config.intent['id'], 'funding_usdc': '1.23'}
+            monkeypatch.setattr(app._runtime('pair'), '_read_position_funding', read_funding)
+            assert app.position_funding('pair') == {'id': 'pair', 'funding_usdc': '1.23'}
+            with pytest.raises(Reject, match='strategy_market_in_use'):
+                app._check_market_ownership(app)
+        else:
+            assert row['status'] == 'ENTRY_FINISHED'
+            app._check_market_ownership(app)

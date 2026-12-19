@@ -6,7 +6,7 @@ test('new form has no mode selector or manual costs; exposes total and step dire
   assert.match(html,/name="order_notional_usd"/);
  for(const name of ['maker_fee_bps','taker_fee_bps','reserve_bps','min_entry_edge_bps','offset_pct','protection_bps'])assert.ok(!html.includes('name="'+name+'"'));
  assert.doesNotMatch(html,/stepwise.enabled|По умолчанию весь объём|Отступ цены/);
-  assert.match(html,/Общий объём, \$/);assert.match(html,/Размер заявки, \$/);
+  assert.match(html,/Объём на ногу, \$/);assert.match(html,/Шаг, \$/);
  assert.doesNotMatch(html,/id="advanced-execution"/);
  const js=fs.readFileSync('funding_collector/live_ui/app.js','utf8');
  assert.doesNotMatch(js,/stepwise_enabled|stepwise-enabled|version:1/);

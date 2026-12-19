@@ -77,12 +77,14 @@ def test_trade_history_reads_are_private_and_balance_snapshots_require_csrf(serv
     s=server
     s.sessions.ttl=30
     monkeypatch.setattr(s.service,'trade_history',lambda ident:{'id':ident},raising=False)
+    monkeypatch.setattr(s.service,'position_funding',lambda ident:{'id':ident},raising=False)
     monkeypatch.setattr(s.service,'history_stats',lambda start,end,dep:{'range':[start,end,dep]},raising=False)
     monkeypatch.setattr(s.service,'capture_history_balances',lambda deployment=None:{'deployment':deployment},raising=False)
     monkeypatch.setattr(s.service,'delete_trade_history',lambda **body:body,raising=False)
     assert request(s,'/api/live/history')[0]==401
     cookie,csrf=login(s)
     assert request(s,'/api/live/history?strategy_id=trade-1',cookie=cookie)[2]=={'id':'trade-1'}
+    assert request(s,'/api/live/position-funding?strategy_id=pair',cookie=cookie)[2]=={'id':'pair'}
     assert request(s,'/api/live/history?strategy_id=trade-1&strategy_id=trade-2',cookie=cookie)[0]==400
     assert request(s,'/api/live/history/stats?start=100&end=200',cookie=cookie)[2]=={'range':[100,200,None]}
     body={'deployment':'lighter-core-mainnet'}
@@ -109,6 +111,54 @@ def test_old_logout_cannot_revoke_new_login(server,monkeypatch):
     release.set();thread.join(3)
     assert result[0][0]==401
     assert request(server,'/api/live/status',cookie=new_cookie)[0]==200
+
+
+def test_entry_decision_requires_session_csrf_and_exact_payload(server, monkeypatch):
+    server.sessions.ttl = 30
+    calls = []
+
+    def decide(strategy_id, decision, attempt, *, authority_id, epoch):
+        assert server.service._authorization()
+        calls.append((strategy_id, decision, attempt, authority_id, epoch))
+        return {'applied': True}
+
+    monkeypatch.setattr(server.service, 'entry_decision', decide, raising=False)
+    path = '/api/live/entry-decision'
+    body = dict(strategy_id='pair', decision='continue', attempt=1)
+    assert request(server, path, 'POST', body)[0] == 401
+    cookie, csrf = login(server)
+    assert request(server, path, 'POST', body, cookie)[0] == 403
+    assert request(server, path, 'POST', dict(body, extra=1), cookie, csrf)[0] == 400
+    assert request(server, path, 'POST', body, cookie, csrf)[2] == {'applied': True}
+    strategy, decision, attempt, authority, epoch = calls.pop()
+    assert (strategy, decision, attempt) == ('pair', 'continue', 1)
+    assert len(authority) == 64 and epoch == server.service._epoch
+
+
+def test_exit_command_accepts_exactly_one_contract(server, monkeypatch):
+    server.sessions.ttl = 30
+    cookie, csrf = login(server)
+    path = '/api/live/launch-exit'
+    base = dict(strategy_id='pair', confirmed=True)
+    calls = []
+
+    def launch(*, epoch, authority_id, **command):
+        assert server.service._authorization() and epoch == server.service._epoch
+        calls.append(command)
+        return command
+
+    monkeypatch.setattr(server.service, 'launch_exit', launch, raising=False)
+    target = dict(base, target_spread_bps='-1.5')
+    assert request(server, path, 'POST', target)[0] == 401
+    assert request(server, path, 'POST', target, cookie)[0] == 403
+    for fields in ({}, {'round_trip': False}, dict(target, min_spread_bps='0'),
+                   dict(target, round_trip=False), dict(target, staged_exit=False),
+                   dict(target, exit_deadline=123), dict(target, target_spread_bps=0)):
+        assert request(server, path, 'POST', dict(base, **fields), cookie, csrf)[0] == 400
+    legacy = dict(base, min_spread_bps='0', round_trip=True, staged_exit=True)
+    for command in (target, legacy):
+        assert request(server, path, 'POST', command, cookie, csrf)[2] == command
+    assert calls == [target, legacy]
 
 
 def test_success_response_is_sent_after_kdf_slot_is_released(server,monkeypatch):

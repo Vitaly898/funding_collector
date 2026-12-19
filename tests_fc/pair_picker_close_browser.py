@@ -1,201 +1,131 @@
-"""Deferred loopback HTTP + real Chromium pointer/keyboard regression.
-
-Synthetic public metadata only; no configure, credentials setup or orders.
-Run from the worktree with PAIR_PICKER_BROWSER_OUT and offline-guard PYTHONPATH.
-This module is explicit acceptance, not auto-discovered by pytest.
-"""
-import json
+"""Exercise the actual strategy form in Chromium with fully intercepted HTTP/WS."""
 import os
-import tempfile
-import threading
 from pathlib import Path
-from unittest.mock import patch
+from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright
-from funding_collector.live_web import make_server
-from funding_collector.web_auth import initialize_owner
-from tests_fc.test_dynamic_native import dynamic_adapters
+
+
+UI = Path(__file__).resolve().parents[1] / 'funding_collector/live_ui'
+ORIGIN = 'http://127.0.0.1:9417'
+LONG = 'entropy-mainnet-io'
+SHORT = 'extended-mainnet-starknet'
 
 
 def main():
-    out = Path(os.environ['PAIR_PICKER_BROWSER_OUT'])
-    out.mkdir(parents=True, exist_ok=True)
-    checks, errors, requests, blocked = [], [], [], []
-    passed = False
-    with tempfile.TemporaryDirectory(dir=out) as temp, patch(
-        'funding_collector.live_markets.public_adapter', dynamic_adapters
-    ):
-        root = Path(temp) / 'private'
-        initialize_owner(root, 'synthetic-owner-password')
-        server = make_server(root, port=0)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+    accounts = [
+        dict(deployment=LONG, account='long A', signer='synthetic-A'),
+        dict(deployment=SHORT, account='short B', signer='synthetic-B'),
+        dict(deployment=LONG, account='long C', signer='synthetic-C'),
+    ]
+    markets = {
+        LONG: [dict(symbol='io:OLD', label='Nvidia retired', supported=False, asset_id=0),
+               dict(symbol='io:NVDA', label='Nvidia', supported=True, asset_id=7)],
+        SHORT: [dict(symbol='kPEPE', label='Pepe', supported=True, asset_id=15)],
+    }
+    state = dict(connections=accounts[:2], connection_catalog=accounts,
+                 vaults=[dict(configured=True)] * 2, strategies=[], strategy_runs={})
+    errors, unexpected, requests = [], [], []
+
+    def handle(route):
+        req = route.request
+        path = urlparse(req.url).path
+        requests.append((req.method, path))
+        if req.url.startswith(ORIGIN + '/') and req.method == 'GET':
+            if path in ['/', '/app.js', '/ws-prices.js', '/style.css', '/caret.svg']:
+                return route.fulfill(path=UI / ('index.html' if path == '/' else path[1:]))
+            if path == '/api/auth/status':
+                return route.fulfill(json={'authenticated': True, 'csrf_token': 'fixture'})
+            if path == '/api/live/status':
+                return route.fulfill(json=state)
+            if path.startswith('/api/live/markets/'):
+                return route.fulfill(json={'markets': markets[path.split('/')[-1]]})
+            if path == '/api/live/spread-history':
+                return route.fulfill(json={'points': []})
+            if path == '/api/live/price':
+                return route.fulfill(status=503, json={'error': 'offline'})
+        unexpected.append((req.method, path))
+        route.abort()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'))
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(
-                    executable_path=os.environ.get(
-                        'CHROMIUM_PATH', '/opt/hermes/tools/chromium-1208/chrome-linux64/chrome'
-                    ),
-                    headless=True,
-                    args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
-                          '--no-zygote', '--single-process', '--js-flags=--max-old-space-size=64'],
-                )
-                try:
-                    context = browser.new_context(viewport={'width': 1440, 'height': 1000},
-                                                  service_workers='block')
-                    page = context.new_page()
-                    page.set_default_timeout(7000)
+            page = browser.new_page(viewport={'width': 1440, 'height': 850}, service_workers='block')
+            page.route('**/*', handle)
+            page.route_web_socket('**/*', lambda ws: ws.close())
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.goto(ORIGIN)
+            page.locator('#new-strategy').click()
+            modal = page.locator('#strategy-modal')
+            first, second = [page.locator(f'#market-search-{n}') for n in (0, 1)]
+            normal_order = [page.locator(f'#pair-select-{n}') for n in (0, 1)]
+            expect(first).to_be_enabled()
+            expect(second).to_be_enabled()
+            assert all(method == 'GET' for method, _ in requests), requests
+            expect(page.locator('#primary-deployment option')).to_have_count(3)
+            page.locator('#primary-deployment').select_option(index=2)
+            page.locator('#market-search-button-1').click()
+            page.locator('#market-list-1 [role=option]').click()
+            expect(second).to_have_value('kPEPE')
+            expect(second).to_be_focused()
+            expect(second).to_have_attribute('aria-expanded', 'false')
+            first.fill('nViD')
+            expect(page.locator('#market-list-0 [aria-disabled=true]')).to_have_count(1)
+            first.press('Enter')
+            expect(normal_order[0]).to_have_value('')
+            first.press('ArrowDown')
+            expect(first).to_have_attribute('aria-activedescendant', 'market-list-0-1')
+            first.press('Enter')
+            expect(first).to_have_value('io:NVDA')
+            expect(normal_order[0]).to_have_value('io:NVDA')
+            expect(second).to_have_value('kPEPE')
+            expect(page.locator('#extended-cap-note')).to_be_visible()
+            page.locator('#config [name=side]').select_option('sell')
+            expect(page.locator('.strategy-venue h2')).to_have_text(['Лонг', 'Шорт'])
+            expect(normal_order[0]).to_have_value('kPEPE')
+            expect(normal_order[1]).to_have_value('io:NVDA')
+            expect(page.locator('#primary-deployment')).to_have_value(SHORT)
+            assert page.locator('#hedge-deployment').evaluate('(e)=>e.selectedOptions[0].identity.account') == 'long C'
+            expect(page.locator('.strategy-venue').first.get_by_role('combobox', name='Инструмент')).to_have_value('io:NVDA')
+            page.locator('#config [name=side]').select_option('buy')
+            expect(normal_order[0]).to_have_value('io:NVDA')
+            expect(normal_order[1]).to_have_value('kPEPE')
+            first.fill('absent')
+            expect(normal_order[0]).to_have_value('')
+            expect(page.locator('#market-search-status-0')).to_contain_text('Ничего не найдено')
+            first.press('Escape')
+            expect(modal).to_be_visible()
+            expect(first).to_have_value('')
+            expect(first).to_have_attribute('aria-expanded', 'false')
+            first.fill('nvidia')
+            first.press('Tab')
+            expect(first).to_have_attribute('aria-expanded', 'false')
+            expect(normal_order[1]).to_have_value('kPEPE')
 
-                    def guard(route):
-                        req = route.request
-                        local = req.url.startswith(server.origin + '/')
-                        path = req.url.removeprefix(server.origin).split('?', 1)[0]
-                        safe_get = path in ('/', '/app.js', '/style.css', '/ws-prices.js',
-                                            '/api/auth/status', '/api/live/status', '/favicon.ico', '/caret.svg') or path.startswith('/api/live/markets/')
-                        if not local or not (req.method == 'GET' and safe_get or
-                                             req.method == 'POST' and path == '/api/auth/login'):
-                            blocked.append({'method': req.method, 'path': path})
-                            route.abort()
-                        else:
-                            route.continue_()
-
-                    context.route('**/*', guard)
-                    context.route_web_socket('**/*', lambda ws: ws.close())
-                    page.on('request', lambda r: requests.append({
-                        'method': r.method,
-                        'path': r.url.removeprefix(server.origin).split('?', 1)[0],
-                    }))
-                    page.on('pageerror', lambda e: errors.append(str(e)))
-
-                    def capture(name):
-                        assert page.url.startswith(server.origin + '/')
-                        assert page.locator('input[type=password]').evaluate_all(
-                            '(es)=>es.every(e=>e.value === "")'
-                        )
-                        page.evaluate('''() => {
-                            let label = document.getElementById('qa-label');
-                            if (!label) {
-                                label = document.createElement('div'); label.id = 'qa-label';
-                                label.style = 'position:fixed;top:0;left:0;z-index:2147483647;background:#f4d284;color:#101010;padding:4px 8px;font:12px monospace;pointer-events:none';
-                                document.body.append(label);
-                            }
-                            label.textContent = 'LOCAL QA · SYNTHETIC PUBLIC DATA · NO ORDERS';
-                        }''')
-                        page.screenshot(path=str(out / name))
-
-                    def pointer_option(select, value):
-                        # No select_option or synthetic dispatch: hit-test a visible listbox row.
-                        assert select.evaluate('(e)=>e.size > 1')
-                        option = select.locator(f'option[value="{value}"]')
-                        expect(option).to_be_enabled()
-                        option.scroll_into_view_if_needed()
-                        box = option.bounding_box()
-                        assert box and box['width'] > 0 and box['height'] > 0
-                        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
-                        assert select.evaluate('''(e, p) => {
-                            const hit = document.elementFromPoint(p.x, p.y);
-                            return hit === e || e.contains(hit);
-                        }''', {'x': x, 'y': y})
-                        page.mouse.click(x, y)
-
-                    def assert_open():
-                        expect(page.locator('#strategy-modal')).to_be_visible()
-                        assert page.locator('#strategy-modal').evaluate('(e)=>e.open')
-                        expect(page.locator('#config')).to_be_visible()
-                        expect(page.locator('#save-config')).to_be_disabled()
-
-                    def collapsed(select, value, search, query):
-                        expect(select).to_have_value(value)
-                        expect(select).to_have_js_property('size', 0)
-                        expect(search).to_have_value(query)
-                        assert_open()
-
-                    page.goto(server.origin)
-                    page.locator('#login [name=password]').fill('synthetic-owner-password')
-                    page.locator('#login button').click()
-                    expect(page.locator('#workspace')).to_be_visible()
-                    page.locator('#new-strategy').click()
-                    first, other = (page.locator(f'#pair-select-{n}') for n in range(2))
-                    search, second_search = (page.locator(f'#market-search-{n}') for n in range(2))
-                    expect(first.locator('option[value=ETH]')).to_be_enabled()
-                    expect(other.locator('option[value=DOGE]')).to_be_enabled()
-                    page.evaluate('''() => {
-                        window.qaPairChanges = [0, 0];
-                        for (let n=0; n<2; n++) document.getElementById('pair-select-'+n)
-                            .addEventListener('change', ()=>window.qaPairChanges[n]++);
-                    }''')
-                    second_search.fill('dOgE')
-                    pointer_option(other, 'DOGE')
-                    collapsed(other, 'DOGE', second_search, 'dOgE')
-                    checks.append('other leg pointer selection collapses and preserves mixed-case query')
-
-                    search.fill('xRp')
-                    expect(first).to_have_value('')
-                    expect(first).to_have_js_property('size', 2)
-                    capture('synthetic-pointer-before.png')
-                    pointer_option(first, 'XRP')
-                    collapsed(first, 'XRP', search, 'xRp')
-                    expect(other).to_have_value('DOGE')
-                    assert page.evaluate('window.qaPairChanges') == [1, 1]
-                    capture('synthetic-pointer-after.png')
-                    checks.append('real pointer selects XRP; native list collapses, query and open form retained')
-
-                    # Explicit Search reopens while retaining exactly the current selection.
-                    page.locator('#market-search-button-0').click()
-                    expect(first).to_have_js_property('size', 2)
-                    expect(first).to_have_value('XRP')
-                    pointer_option(first, 'XRP')
-                    collapsed(first, 'XRP', search, 'xRp')
-                    assert page.evaluate('window.qaPairChanges') == [1, 1]
-                    checks.append('same-current-option pointer click collapses after reopen without another change')
-
-                    search.fill('eTh')
-                    expect(first).to_have_value('')
-                    expect(first).to_have_js_property('size', 2)
-                    first.focus()
-                    first.press('ArrowDown')
-                    collapsed(first, 'ETH', search, 'eTh')
-                    expect(other).to_have_value('DOGE')
-                    expect(other).to_have_js_property('size', 0)
-                    expect(second_search).to_have_value('dOgE')
-                    assert page.evaluate('window.qaPairChanges') == [2, 1]
-                    checks.append('keyboard change collapses independently; other leg and form remain intact')
-
-                    search.fill('no-such-pair')
-                    expect(first).to_have_value('')
-                    expect(first).to_have_js_property('size', 2)
-                    pointer_option(first, '')
-                    expect(first).to_have_js_property('size', 2)
-                    assert_open()
-                    checks.append('empty placeholder click does not collapse or select an instrument')
-                    search.fill('eTh')
-                    first.focus()
-                    first.press('ArrowDown')
-                    collapsed(first, 'ETH', search, 'eTh')
-                    capture('synthetic-keyboard-after.png')
-                    assert not errors, errors
-                    assert not blocked, blocked
-                    assert all(r['method'] == 'GET' or r['path'] == '/api/auth/login' for r in requests)
-                    assert not any(r['path'] in (
-                        '/api/live/configure', '/api/live/prepare', '/api/live/setup',
-                        '/api/live/check', '/api/live/start', '/api/live/launch',
-                    ) for r in requests)
-                    checks.append('no configure/setup/check/start/order requests or browser page errors')
-                finally:
-                    browser.close()
-            passed = True
+            body = page.locator('#configuration')
+            footer = page.locator('.strategy-footer')
+            for width, height in ((1440, 850), (768, 640), (390, 844), (320, 568), (568, 320)):
+                page.set_viewport_size(dict(width=width, height=height))
+                box = modal.bounding_box()
+                assert box == dict(x=0, y=0, width=width, height=height), box
+                assert body.evaluate('(e)=>e.scrollWidth<=e.clientWidth')
+                before = footer.bounding_box()
+                body.evaluate('(e)=>e.scrollTop=e.scrollHeight')
+                assert before == footer.bounding_box()
+                assert before['y'] + before['height'] == height
+                assert before['y'] > 0
+                if width <= 390:
+                    assert body.evaluate('(e)=>e.scrollTop>0')
+                if out := os.environ.get('PAIR_PICKER_BROWSER_OUT'):
+                    Path(out).mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=str(Path(out) / f'form-{width}.png'))
+            page.locator('#cancel-strategy').click()
+            expect(modal).to_be_hidden()
+            expect(page.locator('#new-strategy')).to_be_focused()
+            assert not errors, errors
+            assert not unexpected, unexpected
         finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(3)
-            (out / 'results.json').write_text(json.dumps({
-                'passed': passed, 'checks': checks, 'page_errors': errors,
-                'requests': requests, 'blocked': blocked,
-                'server_thread_stopped': not thread.is_alive(),
-                'mode': 'SYNTHETIC_LOCAL_READ_ONLY_NO_ORDERS',
-            }, ensure_ascii=False, indent=2))
-            assert not thread.is_alive(), 'loopback server failed to stop'
-    print(json.dumps({'passed': len(checks), 'checks': checks}, ensure_ascii=False))
+            browser.close()
 
 
 if __name__ == '__main__':

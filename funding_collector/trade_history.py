@@ -97,6 +97,10 @@ def trade_summary(legs, state, *, detail=False):
                   legs=[dict(deployment=leg['identity']['deployment'], symbol=leg['symbol']) for leg in legs],
                   opened_at=time_or_journal('entry', state, min), closed_at=time_or_journal('exit', close, max),
                   trade_pnl=str(exact_sum(trade_pnl)), fees=totals, fees_complete=fee_complete)
+    if 'accepted_quantity' in state:
+        if number(state['accepted_quantity'], True) != next(iter(quantities)):
+            raise Reject('accepted position differs from round-trip fills')
+        result['original_target'] = intent['quantity']
     if detail:
         result['fills'] = sorted(fills,key=lambda row:(row['stage']!='entry', float(row['executed_at'] or 0)))
     return result

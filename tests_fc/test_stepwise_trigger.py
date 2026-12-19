@@ -9,6 +9,7 @@ from funding_collector.domain import Book, Reject
 from funding_collector.stepwise import price_step
 from funding_collector.stepwise_worker import StepwiseWorker, client_id
 from tests_fc.test_stepwise_entry import policy, sample, venues
+from tests_fc.test_mvp_hedge_completion import Entry, TIMED
 
 
 def test_favorable_window_sends_same_tick_once_and_records_local_latency(tmp_path):
@@ -87,7 +88,7 @@ def test_lost_window_rejected_at_durable_reservation_before_send(tmp_path,failur
 
 
 def test_hidden_between_poll_opportunity_is_not_claimed_captured(tmp_path):
-    """Explicit sampling limitation: no event wakeup exists for execution yet."""
+    """A window absent from the samples read by the worker cannot be traded."""
     p,h=venues();counter={'sample':sample('99','100',asset=2)}
     async def run():
         with StepwiseWorker(tmp_path,p,h,snapshots=lambda:(sample(),counter['sample'])) as w:
@@ -100,3 +101,187 @@ def test_hidden_between_poll_opportunity_is_not_claimed_captured(tmp_path):
             await w.tick('between')
             assert w.state('between')['status']=='WAITING' and not p.calls
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('target', ['-20', '0', '20'])
+def test_signed_entry_uses_graph_direction_and_inclusive_target(side, target):
+    p = dict(TIMED, entry_target_bps=target)
+    long = sample('99.99', '100.01')
+    threshold = D('100') + D(target) / 100
+    for delta, allowed in [(D('-.01'), False), (D(0), True)]:
+        short = sample(threshold + delta - D('.01'), threshold + delta + D('.01'))
+        pair = (long, short) if side == 'buy' else (short, long)
+        assert (price_step(p, side, '.1', *pair) is not None) == allowed
+
+
+@pytest.mark.parametrize(('side', 'hedge_bid', 'hedge_ask', 'expected'), [
+    ('buy', '100.12', '100.20', '99.99'),
+    ('buy', '100.02', '100.20', '99.92'),
+    ('sell', '99.60', '99.86', '99.96'),
+])
+def test_signed_target_nearest_passive_tick(side, hedge_bid, hedge_ask, expected):
+    quote = price_step(dict(TIMED, entry_target_bps='10'), side, '.1',
+                       sample('99.90', '100.00'), sample(hedge_bid, hedge_ask))
+    assert quote['primary_price'] == D(expected)
+
+
+def test_signed_target_prices_full_step_and_requires_fresh_complete_counter_book():
+    p = dict(TIMED, entry_target_bps='10')
+    own = sample('99.90', '100.00')
+    hedge = sample('100.12', '100.20', depth='.05')
+    assert price_step(p, 'buy', '.1', own, hedge) is None
+    hedge[1].sides['bids'].append((D('99.92'), D('.05')))
+    quote = price_step(p, 'buy', '.1', own, hedge)
+    assert (quote['primary_price'], quote['hedge_vwap']) == (D('99.92'), D('100.02'))
+    own[1].observed_at -= 4
+    assert price_step(p, 'buy', '.1', own, hedge) is None
+
+
+def test_target_graph_comparison_does_not_round_a_missed_threshold_into_a_signal():
+    # S = 20000/3 bps; Decimal's default displayed value rounds upwards.
+    p = dict(TIMED, entry_target_bps='6666.666666666666666666666667')
+    assert price_step(p, 'buy', '.1', sample('29.99', '30.01'), sample('49.99', '50.01')) is None
+
+
+def test_new_policy_bound_separately_and_optional_exit_default_is_only_data(tmp_path):
+    from funding_collector.signer_session import stepwise_budget
+    from funding_collector.stepwise import validate_policy
+    from funding_collector.supervised import load_config
+    from tests_fc.test_supervised import config
+
+    def spec(p):
+        raw = config()
+        raw.update(version=2, intent=dict(id='target', quantity='.2', side='buy', stepwise=p))
+        path = tmp_path / 'config.json'
+        path.write_text(json.dumps(raw))
+        return load_config(path, tmp_path / 'root').specs[0]
+
+    target = dict(TIMED, entry_target_bps='-20', exit_target_bps='0')
+    opening = spec(target)
+    assert opening.stepwise['policy'] == target
+    assert not opening.allow_close and 'exit_target_bps' not in opening.stepwise
+    assert stepwise_budget(opening)['grant_id'] != stepwise_budget(spec(TIMED))['grant_id']
+    for change in (dict(staged_entry=True), dict(buffer_bps='0'), dict(exit_target_bps='NaN'),
+                   dict(entry_target_bps='-10000'), dict(entry_target_bps=True), dict(entry_target_bps='1e1')):
+        with pytest.raises(Reject):
+            validate_policy(dict(target, **change))
+    with pytest.raises(Reject):
+        validate_policy(dict(TIMED, exit_target_bps='0'))
+
+
+@pytest.mark.parametrize('target', [D(20), D(-20), D(0)])
+def test_resting_maker_band_and_unchanged_best_price_keep_queue(tmp_path, monkeypatch, target):
+    clock = [10_000.]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps=str(target)))
+
+    def books(spread):
+        entry.p.sample = sample('99.99', '100.01')
+        entry.h.sample = sample(100 + spread / 100, '101', asset=2)
+
+    books(target)
+    with entry.worker() as worker:
+        asyncio.run(worker.tick('entry'))
+        maker, = entry.p.calls
+        assert maker.price == D(100)
+        entry.maker.record(maker, 'open')
+        asyncio.run(worker.tick('entry'))
+        for spread in [target - abs(target)/2, target + abs(target)/2, target + abs(target)/2 + 1]:
+            clock[0] += 61
+            books(spread)
+            assert asyncio.run(worker.tick('entry'))['phase'] == 'PRIMARY_PENDING'
+            assert not entry.maker.cancels
+        assert entry.p.calls == [maker]
+
+
+@pytest.mark.parametrize(('hedge_bid', 'new_ask', 'expected'), [
+    ('100.09', '100.01', '99.89'),  # below lower bound, less aggressive
+    ('100.31', '100.11', '100.10'),  # above upper bound, closer passive tick
+])
+def test_outside_band_waits_for_confirmed_cancel_then_reprices_once(tmp_path, hedge_bid, new_ask, expected):
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20'))
+    entry.p.sample = sample('99.99', '100.01')
+    entry.h.sample = sample('100.20', '100.30', asset=2)
+    with entry.worker() as worker:
+        asyncio.run(worker.tick('entry'))
+        maker, = entry.p.calls
+        entry.maker.record(maker, 'open')
+        entry.p.sample = sample('99.99', new_ask)
+        entry.h.sample = sample(hedge_bid, '101', asset=2)
+        asyncio.run(worker.tick('entry'))
+        assert entry.maker.cancels == [maker.client_id]
+        entry.maker.statuses[maker.client_id] = dict(status='UNKNOWN')
+    with entry.worker() as worker:
+        asyncio.run(worker.tick('entry'))
+        assert entry.p.calls == [maker] and entry.maker.cancels == [maker.client_id]
+        entry.maker.record(maker, 'canceled')
+        assert asyncio.run(worker.tick('entry'))['phase'] == 'BASELINE'
+        asyncio.run(worker.tick('entry'))
+        assert len(entry.p.calls) == 2 and entry.p.calls[1].price == D(expected)
+        assert entry.p.calls[1].client_id != maker.client_id
+
+
+def test_resting_target_loses_full_depth_and_hedges_fill_during_cancel(tmp_path):
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20'))
+    with entry.worker() as worker:
+        asyncio.run(worker.tick('entry'))
+        maker, = entry.p.calls
+        entry.maker.record(maker, 'open')
+        entry.h.sample = sample('102', '103', asset=2, depth='.01')
+        asyncio.run(worker.tick('entry'))
+        assert entry.maker.cancels == [maker.client_id]
+        entry.maker.record(maker, 'canceled', '.02')
+        entry.h.sample = sample('90', '91', asset=2)
+        assert asyncio.run(worker.tick('entry'))['phase'] == 'HEDGE_PENDING'
+        assert [o.quantity for o in entry.h.calls] == [D('.02')]
+        entry.hedges.record(entry.h.calls[0], 'filled', '.02')
+        asyncio.run(worker.tick('entry'))
+        assert asyncio.run(worker.tick('entry'))['status'] == 'WAITING'
+        assert entry.p.calls == [maker]
+
+
+def test_sell_maker_band_uses_executable_hedge_purchase_as_denominator(tmp_path):
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20'))
+    entry.intent['side'] = 'sell'
+    entry.p.sample = sample('100.19', '100.50')
+    entry.h.sample = sample('99.99', '100', asset=2)
+    with entry.worker() as worker:
+        asyncio.run(worker.tick('entry'))
+        maker, = entry.p.calls
+        assert maker.price == D('100.20')
+        entry.maker.record(maker, 'open')
+        entry.h.sample = sample('99.99', '100.09', asset=2)
+        asyncio.run(worker.tick('entry'))
+        assert not entry.maker.cancels
+        entry.h.sample = sample('99.99', '100.10', asset=2)
+        asyncio.run(worker.tick('entry'))
+        assert entry.maker.cancels == [maker.client_id]  # 9.990... bps is below 10
+        entry.maker.record(maker, 'canceled')
+        asyncio.run(worker.tick('entry'))
+        asyncio.run(worker.tick('entry'))
+        assert entry.p.calls[1].price == D('100.31')
+
+
+@pytest.mark.parametrize(('side', 'hedge_bid', 'hedge_ask', 'price'), [
+    ('buy', '100.02', '100.20', '99.92'),
+    ('sell', '99.60', '99.86', '99.96'),
+])
+def test_fresh_signer_recheck_matches_target_quote_and_refuses_moved_book(side, hedge_bid, hedge_ask, price):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from funding_collector.live import Order
+    from funding_collector.signer_session import validate_entry_maker_quote
+
+    p = dict(TIMED, entry_target_bps='10')
+    spec = SimpleNamespace(stepwise=dict(policy=p, side=side, counter=dict(symbol='ETH', asset_id=2)))
+    primary = sample('99.90', '100.00')
+    hedge = sample(hedge_bid, hedge_ask, asset=2)
+    quote = price_step(p, side, '.1', primary, hedge)
+    order = Order('0x' + '1' * 32, side, D('.1'), D(price), quote['primary_reference'], 'LIMIT')
+    validate_entry_maker_quote(spec, primary, hedge, order)
+    with pytest.raises(Reject, match='fresh hedge bound'):
+        validate_entry_maker_quote(spec, primary, hedge, replace(order, price=D(price) + D('.01')))
+    hedge[1].observed_at -= 4
+    with pytest.raises(Reject, match='fresh hedge bound'):
+        validate_entry_maker_quote(spec, primary, hedge, order)

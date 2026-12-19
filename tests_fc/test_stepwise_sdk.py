@@ -138,6 +138,69 @@ def test_service_completes_partial_ioc_through_signer_and_adapter(tmp_path):
         service.close()
 
 
+@pytest.mark.parametrize('exit_request', [
+    dict(min_spread_bps='-100'), dict(target_spread_bps='100')
+])
+def test_accept_after_deadline_then_close_only_confirmed_inventory(tmp_path, monkeypatch, exit_request):
+    from funding_collector.signer_session import ACK
+    from funding_collector.stepwise_worker import StepwiseWorker
+    from tests_fc.test_spread_exit import exit_factory
+
+    raw, keys = configuration(tmp_path, ENT, 'lighter-rh-mainnet')
+    raw['intent'].update(quantity='.08', stepwise=dict(mode='DN_PRIVATE_INDEPENDENT_V1',
+                         total_target='.08', per_order_step='.04', maker_timeout_seconds=60))
+    for leg in raw['legs']:
+        leg['max_quantity'] = '.08'
+
+    submit = StepwiseWorker._submit
+    async def cross_deadline(worker, child, label):
+        await submit(worker, child, label)
+        if label == 'primary' and 'min_spread_bps' not in worker._parent:
+            worker._parent['entry_deadline'] = time.time() - 1
+            worker._save(worker._parent)
+    monkeypatch.setattr(StepwiseWorker, '_submit', cross_deadline)
+
+    def service():
+        return LiveService(tmp_path/'private', public_reader=reader,
+                           session_factory=lambda v, s: SignerSession(v, s, factory=exit_factory))
+
+    def stopped(runtime):
+        deadline = time.monotonic() + 30
+        while runtime.status()['running'] and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert not runtime.status()['running']
+        return runtime.status()['state']
+
+    runtime = service()
+    try:
+        runtime.configure(raw)
+        for n, key in enumerate(keys):
+            runtime.setup(n, key, PASSWORD)
+        runtime.start([PASSWORD]*2, ACK)
+        pause = stopped(runtime)
+        assert pause['status'] == 'ENTRY_PAUSED'
+        assert D(pause['primary_filled']) == D(pause['hedge_filled']) == D('.04')
+    finally:
+        runtime.close()
+
+    runtime = service()
+    try:
+        ident = raw['intent']['id']
+        session = dict(authority_id='a'*64, epoch=runtime._epoch)
+        runtime.entry_decision(ident, 'accept', pause['entry_attempt'], **session)
+        runtime.launch_exit(ident, confirmed=True, **exit_request, **session)
+        state = stopped(runtime)
+        assert D(state['intent']['quantity']) == D('.08')
+        assert D(state['accepted_quantity']) == D('.04')
+        assert state['exit']['status'] == 'COMPLETED_CONFIRMED', state['exit']
+        for leg in range(2):
+            with sqlite3.connect(runtime.root/f'exit-signer-{leg}'/'orders.sqlite3') as db:
+                orders = [json.loads(row[0]) for row in db.execute('SELECT request FROM orders')]
+            assert [(D(o['quantity']), o['reduce_only']) for o in orders] == [(D('.04'), 'True')]
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize('pair,independent',[
     ((HL,'lighter-core-mainnet'),False), ((HL,'lighter-rh-mainnet'),False),
     ((ENT,ASTER),False), ((HL,EXT),False),

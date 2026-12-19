@@ -12,6 +12,209 @@ from tests_fc.stepwise_sdk_probe import ENT, ASTER, EXT, configuration, factory,
 from tests_fc.test_stepwise_sdk import PASSWORD
 
 
+@pytest.fixture
+def settled_entry(tmp_path):
+    from contextlib import closing
+    from funding_collector.live import Order, OrderLedger
+    from funding_collector.signer_session import StepwiseFillProof, stepwise_budget
+    from funding_collector.stepwise_worker import client_id
+    from funding_collector.supervised import load_config
+    raw, _ = configuration(tmp_path, ENT, 'lighter-rh-mainnet')
+    raw['intent']['stepwise'] = dict(mode='DN_PRIVATE_INDEPENDENT_V1', total_target='.04',
+                                     per_order_step='.02', maker_timeout_seconds=60)
+    path = tmp_path/'config.json'
+    path.write_text(json.dumps(raw))
+    config = load_config(path, tmp_path)
+
+    def settle(quantities):
+        state = dict(intent=config.intent, status='COMPLETED_CONFIRMED', fills={}, residual_base='0')
+        for leg, (spec, quantity) in enumerate(zip(config.specs, quantities)):
+            role = spec.stepwise['role']
+            q = Decimal(quantity)
+            state['fills'][role] = []
+            state[role+'_filled'] = quantity
+            with closing(OrderLedger(spec.journal, spec.identity)) as ledger:
+                ledger.bind_budget(stepwise_budget(spec), guard=lambda _: Decimal(0))
+                proof = StepwiseFillProof(spec, ledger)
+                step = 0
+                while q:
+                    size = min(q, Decimal('.02'))
+                    ident = client_id(spec.stepwise['scope'], config.intent['id'], step, role)
+                    order = Order(ident, ('buy','sell')[leg], size if leg else Decimal('.02'),
+                                  Decimal('100'), Decimal('100'), ('LIMIT','MARKET')[leg])
+                    ledger.reserve(order, step+1)
+                    fill = dict(id=ident, quantity=str(size), price=('100','101')[leg], fee='0', fee_currency='USDC')
+                    proof.status(ident, dict(order_id=ident, filled_base=str(size),
+                                             status='filled' if order.quantity==size else 'canceled'))
+                    proof.fills(ident, [fill])
+                    state['fills'][role].append(fill)
+                    q -= size
+                    step += 1
+        return state
+    return config, settle
+
+
+@pytest.mark.parametrize('accepted,step', [('.01','.01'), ('.03','.02'), ('1E-8','.00000001')])
+def test_exit_uses_proven_accepted_quantity_and_step(tmp_path, settled_entry, accepted, step):
+    from funding_collector.spread_exit import exit_config
+    from funding_collector.stepwise import validate_policy
+    config, settle = settled_entry
+    opening = dict(settle([accepted]*2), accepted_quantity=accepted)
+    closing = exit_config(config, tmp_path, opening, '0', round_trip=True, staged_exit=True)
+    assert opening['intent']['quantity'] == opening['intent']['stepwise']['total_target'] == '.04'
+    assert Decimal(closing.intent['quantity']) == Decimal(accepted)
+    for spec in closing.specs:
+        policy = spec.stepwise['policy']
+        validate_policy(policy)
+        assert spec.allow_close and closing.intent['stepwise'] == policy
+        assert Decimal(policy['total_target']) == Decimal(accepted)
+        assert Decimal(policy['per_order_step']) == Decimal(step)
+        assert spec.stepwise['entry_basis'] == dict(buy='100', difference='1')
+
+
+@pytest.mark.parametrize('amounts,accepted,overrides', [
+    (['.01','.02'], '.01', {'hedge_filled':'.01'}), (['.02','.01'], '.01', {'primary_filled':'.01'}),
+    (['.01','.01'], '.01', {'primary_filled':'.02'}),
+    (['.01','.01'], '.01', {'hedge_filled':'.02'}),
+    (['.01','.01'], '.01', {'residual_base':'.01'}),
+    (['0','0'], '0', {}), (['.04','.04'], '.05', {}),
+    (['.04','.04'], '0', {}), (['.04','.04'], '.01', {}),
+])
+def test_accepted_exit_rejects_inconsistent_evidence(tmp_path, settled_entry, amounts, accepted, overrides):
+    from funding_collector.domain import Reject
+    from funding_collector.spread_exit import exit_config
+    config, settle = settled_entry
+    opening = dict(settle(amounts), accepted_quantity=accepted, **overrides)
+    with pytest.raises(Reject):
+        exit_config(config, tmp_path, opening, '0')
+
+
+def test_resume_preserves_legacy_full_exit_intent_and_grant_decimal_spellings(tmp_path, settled_entry):
+    from funding_collector.domain import Reject
+    from funding_collector.spread_exit import exit_config
+    config, settle = settled_entry
+    opening = settle(['.04','.04'])
+    legacy_policy = dict(mode='DN_PRIVATE_INDEPENDENT_V1', total_target='0.04',
+                         per_order_step='.02', maker_timeout_seconds=60)
+    legacy_intent = dict(id=config.intent['id'], side='sell', quantity='.04', stepwise=legacy_policy)
+    opening['exit'] = dict(intent=legacy_intent)
+    closing = exit_config(config, tmp_path, opening, '0', exit_ioc_retry=False)
+    assert closing.intent == legacy_intent
+    assert all(s.stepwise['policy'] == legacy_policy for s in closing.specs)
+    opening['exit']['intent'] = dict(legacy_intent, quantity='.01')
+    with pytest.raises(Reject):
+        exit_config(config, tmp_path, opening, '0', exit_ioc_retry=False)
+
+
+@pytest.mark.parametrize('retry', [True, False])
+def test_legacy_exit_signer_bound_before_worker_recovers_only_identical_grant(tmp_path, settled_entry, retry):
+    from contextlib import closing
+    from funding_collector.domain import Reject
+    from funding_collector.live import OrderLedger
+    from funding_collector.signer_session import stepwise_budget
+    from funding_collector.spread_exit import exit_config
+
+    config, settle = settled_entry
+    opening = settle(['.04', '.04'])
+    old = exit_config(config, tmp_path, opening, '0', exit_ioc_retry=retry)
+    spec = old.specs[0]
+    with closing(OrderLedger(spec.journal, spec.identity)) as ledger:
+        ledger.bind_budget(stepwise_budget(spec), guard=lambda _: Decimal(0))
+    for spread, options in [('0', dict(exit_target_bps='0', exit_deadline=15000)), ('1', {}), ('0', dict(round_trip=True))]:
+        with pytest.raises(Reject):
+            exit_config(config, tmp_path, opening, spread, **options)
+    recovered = exit_config(config, tmp_path, opening, '0')
+    assert recovered.specs == old.specs
+
+
+@pytest.mark.parametrize('artifact,pristine', [
+    ('empty_file', True), ('scope_table', True), ('before_scope_insert', True),
+    ('order_without_scope', False), ('foreign_scope', False), ('nonce_consumed', False),
+    ('fill_without_budget', False), ('unknown_table', False),
+])
+def test_target_resume_after_interrupted_signer_database_init(tmp_path, settled_entry, artifact, pristine):
+    from funding_collector.domain import Reject
+    from funding_collector.spread_exit import exit_config
+
+    config, settle = settled_entry
+    opening = settle(['.04', '.04'])
+    options = dict(exit_target_bps='1', exit_deadline=15000)
+    original = exit_config(config, tmp_path, opening, '1', **options)
+    opening['exit'] = dict(intent=original.intent, min_spread_bps='1', exit_ioc_retry=True, **options)
+    folder = Path(original.specs[0].journal)
+    folder.mkdir(mode=0o700)
+    with sqlite3.connect(folder/'orders.sqlite3') as db:
+        if artifact != 'empty_file':
+            db.execute('CREATE TABLE scope (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT, nonce INTEGER)')
+        if artifact not in ('scope_table', 'empty_file'):
+            db.execute('CREATE TABLE orders (id TEXT PRIMARY KEY, request TEXT NOT NULL, nonce INTEGER NOT NULL, status TEXT NOT NULL)')
+        if artifact == 'order_without_scope':
+            db.execute("INSERT INTO orders VALUES ('id','{}',1,'PENDING')")
+        if artifact in ('nonce_consumed', 'foreign_scope', 'fill_without_budget'):
+            scope = [] if artifact == 'foreign_scope' else original.specs[0].identity.nonce_scope
+            db.execute('INSERT INTO scope VALUES (1, ?, ?)', (json.dumps(scope), 1 if artifact == 'nonce_consumed' else -1))
+        if artifact == 'fill_without_budget':
+            db.execute('CREATE TABLE stepwise_fills (id TEXT PRIMARY KEY, evidence TEXT NOT NULL)')
+            db.execute("INSERT INTO stepwise_fills VALUES ('id', '{}')")
+        if artifact == 'unknown_table':
+            db.execute('CREATE TABLE foreign_ledger (id TEXT PRIMARY KEY)')
+    if pristine:
+        assert exit_config(config, tmp_path, opening, '1', **options).specs == original.specs
+    else:
+        with pytest.raises(Reject):
+            exit_config(config, tmp_path, opening, '1', **options)
+
+
+def test_unbound_legacy_worker_requires_both_exact_signer_budgets(tmp_path, settled_entry, monkeypatch):
+    from contextlib import closing
+    from funding_collector.domain import Reject
+    from funding_collector.live import OrderLedger
+    from funding_collector.signer_session import stepwise_budget
+    from funding_collector.spread_exit import exit_config
+    from funding_collector.stepwise import MODE
+
+    config, settle = settled_entry
+    opening = dict(settle(['.04']*2), version=2, mode=MODE, phase='COMPLETE', journal=[],
+                   scope=config.specs[0].stepwise['scope'])
+    expected = exit_config(config, tmp_path, opening, '-5', round_trip=True, staged_exit=True)
+    initial = dict(version=2, mode=MODE, intent=expected.intent, scope=expected.specs[0].stepwise['scope'],
+                   status='NEW', phase='BASELINE', primary_filled='0', hedge_filled='0', residual_base='0',
+                   children=[], fills={'primary': [], 'hedge': []}, journal=[])
+    ident = config.intent['id']
+    for folder, state in [('worker', opening), ('exit-worker', initial)]:
+        path = tmp_path/folder
+        path.mkdir(mode=0o700)
+        with sqlite3.connect(path/'orders.sqlite3') as db:
+            db.execute('CREATE TABLE tasks(id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            db.execute('INSERT INTO tasks VALUES (?, ?)', (ident, json.dumps(state)))
+    with closing(LiveService(tmp_path)) as service:
+        projected = service.status()['state']['exit']
+        assert projected['legacy_exit_unbound'] is True
+        assert 'exit_target_bps' not in projected and 'min_spread_bps' not in projected
+        opened = []
+        def capture(*args, exit_config, **kwargs):
+            opened.append(exit_config)
+            raise Reject('synthetic stop before worker initialization')
+        monkeypatch.setattr(service, '_open', capture)
+        options = dict(exit_spread='-5', round_trip=True, staged_exit=True)
+        for spec in expected.specs:
+            with pytest.raises(Reject):
+                service.start([PASSWORD]*2, ACK, **options)
+            assert not opened
+            with closing(OrderLedger(spec.journal, spec.identity)) as ledger:
+                ledger.bind_budget(stepwise_budget(spec), guard=lambda _: Decimal(0))
+        for changed in [dict(exit_spread='-5', target_deadline=15000), dict(options, staged_exit=False),
+                        dict(options, exit_spread='0'), dict(exit_spread='-5')]:
+            with pytest.raises(Reject):
+                service.start([PASSWORD]*2, ACK, **changed)
+        assert not opened
+        with pytest.raises(Reject):
+            service.start([PASSWORD]*2, ACK, **options)
+        assert opened == [expected]
+        restored = service.status()['state']['exit']
+        assert restored['min_spread_bps'] == '-5' and restored['staged_exit'] and restored['entry_basis']
+
+
 @pytest.mark.parametrize('side,bid,ask,other_bid,other_ask,minimum,expected',[
     ('buy','100','101','102','103','0','100.99'),
     ('sell','99','100','98','98.5','0','99.01'),
