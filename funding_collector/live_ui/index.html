@@ -6,12 +6,14 @@
 <div id="workspace" hidden>
 <nav role="tablist" aria-label="Рабочее пространство"><button id="tab-trade" role="tab" aria-controls="trade" aria-selected="true" type="button">Торговля</button><button id="tab-history" role="tab" aria-controls="history" aria-selected="false" tabindex="-1" type="button">История</button><button id="tab-connections" role="tab" aria-controls="connections" aria-selected="false" tabindex="-1" type="button">Подключения</button><button id="tab-diagnostics" role="tab" aria-controls="diagnostics" aria-selected="false" tabindex="-1" type="button">Диагностика</button></nav>
 <div id="trade" role="tabpanel" aria-labelledby="tab-trade">
+<section id="points-series-status" hidden><h2>Серия фарма поинтов</h2><p id="points-progress"></p><button id="points-stop" type="button" class="secondary">Остановить серию</button></section>
 <section id="strategies"><div class="actions"><h1>Стратегии</h1><button id="prepare-connections" type="button" class="secondary">1. Подготовить аккаунты</button><button id="new-strategy" type="button">2. Собрать стратегию</button></div><p class="muted">Сохраните ключи в «Подключениях», затем создайте стратегию. «Запустить» запросит ответственность за существующие позиции и ордера; сервер проверит подключение и идентичность аккаунтов.</p><div id="strategy-list">Стратегий пока нет.</div></section>
 <section aria-label="Обзор публичных источников"><details id="entry-sources"><summary>Данные для входа</summary><p class="muted">Только чтение публичных снимков. Оценки издержек не подтверждают комиссии аккаунта и не разрешают исполнение.</p><button id="refresh-entry-sources" type="button" class="secondary">Обновить источники</button><p id="entry-sources-status" role="status" aria-live="polite">Источники ещё не загружены.</p><div id="entry-sources-host"></div></details></section>
 <dialog id="strategy-modal" aria-labelledby="strategy-title">
 <form id="config" novalidate>
  <div class="strategy-heading"><strong>Funding Collector</strong><h1 id="strategy-title">Новая стратегия</h1><button id="close-strategy" class="secondary" type="button" aria-label="Закрыть форму">Закрыть ×</button></div>
- <div id="configuration" class="strategy-body">
+  <div id="configuration" class="strategy-body">
+  <label>Режим стратегии<select name="farm_mode"><option value="funding">Фарм фандинга</option><option value="points">Фарм поинтов</option></select></label>
   <div class="strategy-venues">
    <div class="strategy-venue" id="strategy-leg-0" role="group" aria-labelledby="leg-title-0">
     <h2 id="leg-title-0">Лонг</h2>
@@ -43,9 +45,21 @@
    <label>Шаг, $<input name="order_notional_usd" required inputmode="decimal" placeholder="100"></label>
    <label>Первая лимитка<select name="side"><option value="buy">Лонг · post-only</option><option value="sell">Шорт · post-only</option></select></label>
    <label>Плечо, ×<input name="leverage" type="number" min="1" step="1" value="1" required></label>
-   <label>Режим выхода<select name="exit_mode"><option value="manual">По моей команде</option></select></label>
+   <label>Режим выхода<select name="exit_mode"><option value="manual">По моей команде</option><option id="points-auto" value="cycles" hidden disabled>По таймеру · серия циклов</option></select></label>
   </div>
-<div class="pair fields">
+<fieldset id="points-schedule" hidden disabled><legend>Серия циклов · одна монета за раз</legend>
+ <div class="grid">
+  <label>Всего циклов<input name="cycles" type="number" min="1" max="1000" value="1" required></label>
+  <label>Удержание от, мин<input name="hold_min" type="number" min="1" max="1440" required></label>
+  <label>Удержание до, мин<input name="hold_max" type="number" min="1" max="1440" required></label>
+  <label>Пауза от, мин<input name="pause_min" type="number" min="0" max="1440" required></label>
+  <label>Пауза до, мин<input name="pause_max" type="number" min="0" max="1440" required></label>
+ </div>
+  <p>Один цикл — вход и выход по одной монете. Добавьте до пяти пар в порядке обхода. После последней бот вернётся к первой, если остались циклы. Пустая очередь означает только текущую пару. Объём и шаг в долларах общие; количество для каждой монеты рассчитывается перед запуском серии.</p>
+ <button id="points-add-pair" type="button" class="secondary">Добавить выбранную пару</button>
+ <ol id="points-pairs"></ol>
+</fieldset>
+<div class="pair fields" id="spread-targets">
  <label>Цель входа, %<input type="number" step="any" min="-100" max="100" name="history_entry_pct" value="0.20" required></label>
  <label>Цель выхода, %<input type="number" step="any" min="-100" max="100" name="history_exit_pct" value="0" required></label>
 </div>
@@ -93,7 +107,7 @@
 </div>
 <div class="strategy-footer">
  <div class="strategy-feedback"><p id="config-message" role="alert" tabindex="-1"></p><button id="config-connections" type="button" class="secondary" hidden>Перейти к подключению</button></div>
- <span class="strategy-timing">Вход и выход — до 1 часа. После запуска бот ждёт выбранный спред.</span>
+  <span class="strategy-timing" id="strategy-timing">Вход и выход — до 1 часа. После запуска бот ждёт выбранный спред.</span>
  <label class="consent"><input id="create-flat-confirmed" type="checkbox" required>Беру ответственность за существующие позиции и ордера</label>
  <div class="strategy-buttons"><button id="save-config" type="submit" disabled>Создать и запустить</button><button id="cancel-strategy" class="secondary" type="button">Отмена</button></div>
 </div>
@@ -116,7 +130,7 @@
    <label>Расчёт порога<select id="exit-legacy-scope"><option value="">Выберите прежний режим</option><option value="exit">Только выход</option><option value="round">За весь круг · постоянный порог</option><option value="staged">За весь круг · порог по времени</option></select></label>
   </fieldset>
   <p id="exit-estimate"></p>
-  <p class="muted">Бот закрывает позицию по шагам: сначала лимитка, затем встречная заявка. Порог проверяется при выставлении лимитки; цена исполнения может измениться.</p>
+  <p class="muted">Бот закрывает позицию по шагам: сначала лимитка, затем встречная заявка. Цена исполнения может измениться.</p>
   <p id="exit-message" role="status" aria-live="polite"></p>
   <div class="actions"><button id="cancel-exit" type="button" class="secondary" autofocus>Отмена</button><button id="confirm-exit" type="submit">Подтвердить выход</button></div>
  </form>

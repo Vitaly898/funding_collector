@@ -102,8 +102,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 acquired=True
                 if name == 'launch_exit':
-                    data = self.body(fields, ('target_spread_bps', 'min_spread_bps', 'round_trip', 'staged_exit'))
-                    if 'target_spread_bps' in data:
+                    data = self.body(fields, ('exit_mode', 'target_spread_bps', 'min_spread_bps', 'round_trip', 'staged_exit'))
+                    if 'exit_mode' in data:
+                        if set(data) != fields | {'exit_mode'} or data['exit_mode'] != 'points':
+                            raise ValueError('invalid points exit')
+                    elif 'target_spread_bps' in data:
                         if set(data) != fields | {'target_spread_bps'} or not isinstance(data['target_spread_bps'], str):
                             raise ValueError('invalid target exit')
                     elif 'min_spread_bps' not in data:
@@ -118,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
             safe={'runtime_locked','positions_not_flat','open_orders_present','strategy_mismatch',
                     'strategy_running','archive_reconciliation_required','entropy_agent_name_mismatch','leverage_limit','leverage_unavailable','lighter_nonce_conflict',
                      'connection_in_use','connection_not_found','connection_exists','strategy_market_in_use',
-                      'strategy_account_in_use','entry_decision_stale','exit_adapter_unsupported'}
+                       'strategy_account_in_use','entry_decision_stale','exit_adapter_unsupported','invalid_points_schedule'}
             code=str(error)
             status,result=409,{'error':code if code in safe else 'operation_refused'}
         except (ValueError,TypeError,KeyError,UnicodeError):status,result=400,{'error':'invalid_request'}
@@ -275,6 +278,7 @@ class Handler(BaseHTTPRequestHandler):
         runtime_operations={
             '/api/live/unlock-runtime':('unlock_runtime',{'passphrases'}),
             '/api/live/launch':('launch',{'strategy_id','positions_flat_confirmed'}),
+            '/api/live/launch-points':('launch_points',{'strategy_id','configs','schedule','positions_flat_confirmed'}),
             '/api/live/entry-decision':('entry_decision',{'strategy_id','decision','attempt'}),
             '/api/live/launch-exit':('launch_exit',{'strategy_id','confirmed'}),
             '/api/live/inspect-leverage':('inspect_leverage',{'strategy_id'}),

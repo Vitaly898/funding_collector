@@ -91,6 +91,38 @@ def stopped(service):
     return service.status()['state']
 
 
+def test_points_round_trip_with_scoped_signers(tmp_path, monkeypatch):
+    from funding_collector.live_strategies import StrategyService
+    raw, keys = configuration(tmp_path, HL, 'lighter-core-mainnet')
+    raw['intent']['stepwise'] = dict(mode='DN_PRIVATE_INDEPENDENT_V1', pricing_rule='POINTS_V1',
+                                    total_target='.04', per_order_step='.02', maker_timeout_seconds=60)
+    root = tmp_path/'private'
+    service = StrategyService(root, public_reader=reader,
+                          session_factory=lambda v, s: SignerSession(v, s, factory=exit_factory))
+    try:
+        service.configure(raw)
+        for n, key in enumerate(keys):
+            service.setup(n, key, PASSWORD)
+        monkeypatch.setattr(service.points_series, '_wait', lambda phase, lo, hi: None)
+        service.launch_points('test-series', [raw], dict(cycles=1, hold_min=1, hold_max=2, pause_min=0, pause_max=0),
+                              positions_flat_confirmed=True, authority_id='1'*64, epoch=service._epoch)
+        service.points_series.thread.join(45)
+        result = service.status()
+        series = result['points_series']
+        assert series['phase'] == 'DONE', result['strategy_runs']
+        exit_state = result['strategy_runs'][series['strategy_id']]['state']['exit']
+        assert exit_state['status'] == 'COMPLETED_CONFIRMED'
+        assert exit_state['exit_mode'] == 'points' and 'exit_deadline' not in exit_state
+        for i, kind in enumerate(('LIMIT', 'MARKET')):
+            path = root/'live-strategies'/series['strategy_id']/f'exit-signer-{i}'/'orders.sqlite3'
+            with closing(sqlite3.connect(path)) as db:
+                orders = [json.loads(row[0]) for row in db.execute('SELECT request FROM orders')]
+            assert len(orders) == 2
+            assert all(o['kind'] == kind and o['reduce_only'] == 'True' for o in orders)
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize('pair,after_hour', [
     ((HL, 'lighter-core-mainnet'), True), ((ENT, 'lighter-rh-mainnet'), False),
     ((ASTER, EXT), True),
