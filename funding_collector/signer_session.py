@@ -19,6 +19,7 @@ import time
 from types import SimpleNamespace
 from .domain import Reject, number, exact_sum
 from .execution_failure import refusal_stage, exception_failure, validate_failure, validate_submit_ack, ExecutionRefusal
+from .execution_failure import retryable_order_read
 from .live import Authority, FEE_CURRENCY, Order, check_reservation_budget
 from .stepwise import timed_maker, remaining_step, independent, maker_terminal, POST_ONLY_REJECTIONS, MAKER_OPEN
 from .stepwise import UnsentMakerQuoteMoved, requotable_maker, ioc_settled
@@ -243,11 +244,17 @@ class StepwiseFillProof:
                         (ident, json.dumps(evidence, sort_keys=True)))
         self.db.commit()
 
-    def invalidate(self, *, client=None, order_id=None):
+    def invalidate(self, *, client=None, order_id=None, missing_read=False):
         for ident, raw in self.db.execute('SELECT id, evidence FROM stepwise_fills').fetchall():
             e = json.loads(raw)
             if ident == client or (order_id is not None and e.get('order_id') == str(order_id)):
-                e.update(confirmed=False, invalid=True)
+                if missing_read and e.get('confirmed'):
+                    e['terminal_proven'] = True
+                if missing_read and client is not None:
+                    e['status_read_pending'] = True
+                e['confirmed'] = False
+                if not missing_read:
+                    e['invalid'] = True
                 self.save(ident, e)
 
     async def cancel_target_maker(self, bridge, ident):
@@ -356,8 +363,11 @@ class StepwiseFillProof:
                 or (filled is not None and (number(filled) < exact_sum(number(f['quantity']) for f in e['trades'].values())
                                             or number(filled) > number(json.loads(row[0])['quantity'])))):
             e['invalid'] = True
-        if e.get('confirmed') and (str(status['status']).lower() != e['status'] or filled != e.get('filled_base')): e['invalid'] = True
+        if e.get('confirmed'):
+            e['terminal_proven'] = True
+        if e.get('terminal_proven') and (str(status['status']).lower() != e['status'] or filled != e.get('filled_base')): e['invalid'] = True
         e.update(status=str(status['status']).lower(), order_id=oid, filled_base=filled, confirmed=False)
+        e.pop('status_read_pending', None)
         self.save(ident, e)
         if e['invalid']: raise Reject('changed authoritative order identity/history')
 
@@ -368,7 +378,7 @@ class StepwiseFillProof:
         if len(matches) != 1: raise Reject('fills require one authenticated reserved order status')
         ident, e = matches[0]
         try:
-            if e['invalid']: raise Reject('invalidated fill history')
+            if e['invalid'] or e.get('status_read_pending'): raise Reject('invalidated fill history')
             current = {r['id']: dict(r) for r in rows}
             if len(current) != len(rows) or any(not k for k in current): raise Reject('duplicate/missing trade ID')
             for key, old in e['trades'].items():
@@ -661,7 +671,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         from .entry_cost_policy import read_fees
                         result=await read_fees(bridge,spec)
                     elif method in ('positions','open_orders') and arg is None:
-                        result=await getattr(bridge,method)()
+                        with refusal_stage('positions_request') if method=='positions' else nullcontext():
+                            result=await getattr(bridge,method)()
                         if method=='positions':result=[dict(symbol=r['symbol'],quantity=str(number(r['quantity']))) for r in result]
                         else:result=[{} for _ in result]  # worker needs only emptiness
                     elif method=='order_status' and isinstance(arg,str) and len(arg)<=80:
@@ -679,9 +690,10 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                                     result=dict(status='absent_after_rejection',filled_base='0')
                                 elif proof:
                                     proof.status(arg, result)
-                        except Exception:
+                        except Exception as error:
                             with refusal_stage('status_proof_validation'):
-                                if proof: proof.invalidate(client=arg)
+                                if proof:
+                                    proof.invalidate(client=arg, missing_read=retryable_order_read(method, exception_failure(error)))
                             raise
                     elif method=='fills' and type(arg) in (int,str):
                         with refusal_stage('fills_request'):
@@ -704,10 +716,11 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                 except Exception as error:
                     try:
                         with refusal_stage('fill_proof_validation'):
-                            if proof and method == 'fills': proof.invalidate(order_id=arg)
+                            if proof and method == 'fills':
+                                proof.invalidate(order_id=arg, missing_read=retryable_order_read(method, exception_failure(error)))
                     except Exception as invalidation_error:
                         error=invalidation_error
-                    failure=exception_failure(error) if method in ('submit','order_status','fills','registration') else None
+                    failure=exception_failure(error) if method in ('submit','order_status','fills','registration','positions') else None
                     if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                         _send(conn,dict(ok=False,code='lighter_nonce_conflict'))
                         continue
@@ -1114,7 +1127,7 @@ class SignerSession:
                         raise _ExitCancelUnconfirmed()
                     if method=='apply_leverage' and response==dict(ok=False,code='lighter_nonce_conflict'):
                         raise Reject('lighter_nonce_conflict')
-                    if method in ('submit','order_status','fills','registration') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
+                    if method in ('submit','order_status','fills','registration','positions') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
                         failure=validate_failure(response['failure'])
                         if failure is not None:raise ExecutionRefusal(**failure)
                     raise Reject('signer refused')
@@ -1145,10 +1158,11 @@ class SignerSession:
                 return response['result']
             except Exception as error:
                 if isinstance(error, (UnsentMakerQuoteMoved, _ExitCancelUnconfirmed)):raise
-                self.close()
+                if not retryable_order_read(method, exception_failure(error)):
+                    self.close()
                 if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                     raise
-                failure=exception_failure(error) if method in ('submit','order_status','fills','registration') else None
+                failure=exception_failure(error) if method in ('submit','order_status','fills','registration','positions') else None
                 if method in ('submit','order_status','fills'):
                     failure=failure or dict(stage='rpc_transport',code='rpc_unavailable')
                     # The whole metadata/logging path is best effort.

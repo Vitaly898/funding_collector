@@ -568,9 +568,13 @@ const hedgeStops={
 };
 function hedgeNotice(s,running){
  if(!s?.intent?.stepwise||s.residual_base==null)return null;
+ const last=s.journal?.at(-1)?.event;
+ if(running&&['primary_read_retry','hedge_read_retry'].includes(last))return 'Нет ответа по заявке. Бот повторит чтение того же ордера через 5–10 с.';
+ if(running&&last==='position_read_retry')return 'Нет ответа по позициям. Бот повторит чтение через 5–10 с.';
+ if(running&&last==='hedge_positions_rechecking')return 'Позиции расходятся с подтверждёнными сделками. Бот повторяет сверку без новой заявки.';
+ if(last==='hedge_positions_require_reconciliation')return 'Не удалось подтвердить объём по обеим позициям. Сверьте позиции и ручные сделки; новая заявка не отправлена.';
  const residual=String(s.residual_base).replace(/^-/,'');
  if(!/[1-9]/.test(residual.split(/[Ee]/)[0]))return null;
- const last=s.journal?.at(-1)?.event;
  let action;
  if(Object.hasOwn(hedgeStops,last)){
   action=`${hedgeStops[last]} Хедж остановлен.`;

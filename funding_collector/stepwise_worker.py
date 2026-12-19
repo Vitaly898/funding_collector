@@ -25,6 +25,12 @@ TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ENTRY_FINISHED', 'ENTRY_PAUSED', 'A
 CHILD_MODE = 'STEP_CHILD_V2'
 EXIT_CANCEL_ATTEMPTS = 3
 EXIT_CANCEL_RECHECK_SECONDS = 60
+READ_RETRY_DELAYS = (5, 10)
+POSITION_MISMATCH_RECHECKS = 3
+
+
+def _read_recheck_at(failures):
+    return time.time() + READ_RETRY_DELAYS[min(failures - 1, len(READ_RETRY_DELAYS) - 1)]
 
 
 def _entry_expired(state):
@@ -128,6 +134,8 @@ class StepwiseWorker(Worker):
         self._parent = state
         if not self.armed or state['status'] in TERMINAL_STATUSES:
             return state
+        if time.time() < state.get('recheck_at', 0):
+            return state
 
         handlers = {
             'BASELINE': self._start_next_step,
@@ -150,13 +158,19 @@ class StepwiseWorker(Worker):
             if state['phase'] == 'BASELINE' and state['status'] not in TERMINAL_STATUSES:
                 self._pause_if_expired(state)
         except Exception as error:
-            from .execution_failure import exception_failure
+            from .execution_failure import exception_failure, retryable_order_read
             if state['phase'] in ('PRIMARY_PENDING', 'HEDGE_PENDING') and tracks_hedge_attempts:
                 # Observation may fail validation or projection after constructing
                 # candidate fills. Record the failure against the last committed evidence.
                 state = self.state(ident)
                 self._parent = state
             failure=exception_failure(error) or dict(stage='worker_runtime',code='unclassified')
+            if ('min_spread_bps' not in state and independent(state['intent']['stepwise'])
+                    and retryable_order_read('positions', failure)):
+                state['position_read_failures'] = state.get('position_read_failures', 0) + 1
+                state['recheck_at'] = _read_recheck_at(state['position_read_failures'])
+                self._save(state, 'position_read_retry')
+                return state
             if failure is not None:
                 state['failure']=failure
                 if state['children']:
@@ -248,6 +262,9 @@ class StepwiseWorker(Worker):
             return
         await self._owned_baseline(state)
         policy = state['intent']['stepwise']
+        if not state['children'] and independent(policy) and 'position_baseline' not in state:
+            state['position_baseline'] = await self._instrument_positions()
+            self._save(state, 'entry_position_baseline')
         from .public import PublicReadUnavailable
         try:
             samples = self.snapshots()
@@ -388,6 +405,27 @@ class StepwiseWorker(Worker):
                 requests.append(dict(quantity=quantity, price=child['intent'][label + '_price']))
         return requests
 
+    async def _observe(self, child, label):
+        from .execution_failure import exception_failure, retryable_order_read
+        order = child['orders'][label]
+        try:
+            result = await super()._observe(child, label)
+        except Reject as error:
+            failure = exception_failure(error)
+            if not any(retryable_order_read(method, failure) for method in ('order_status', 'fills')):
+                raise
+            order['read_failures'] = order.get('read_failures', 0) + 1
+            order['read_failure'] = failure
+            child['recheck_positions'] = True
+            self._parent['recheck_at'] = _read_recheck_at(order['read_failures'])
+            self._save(child, label + '_read_retry')
+            return False
+        if order.pop('read_failures', None):
+            order.pop('read_failure', None)
+            self._parent.pop('recheck_at', None)
+            self._save(child, label + '_read_recovered')
+        return result
+
     async def _observe_primary(self, state):
         if _maker_window_expired(state):
             # Entry pricing is irrelevant now. Only read a book if a confirmed
@@ -431,6 +469,8 @@ class StepwiseWorker(Worker):
             complete = number(child['primary_filled']) > 0
         else:
             complete = await self._observe(child, 'primary')
+            if order.get('read_failures'):
+                return
         if state['status'] in TERMINAL_STATUSES:
             return
         cancel_event = None
@@ -495,6 +535,8 @@ class StepwiseWorker(Worker):
                     raise
         if complete and state['status'] not in ('ATTENTION', 'UNKNOWN'):
             await self._owned_baseline(state)
+            if not await self._entry_positions_match(state, child):
+                return
             if not self._refresh_hedge(state, child, read_book):
                 return
             await self._submit(child, 'hedge')
@@ -622,6 +664,8 @@ class StepwiseWorker(Worker):
         if not complete or state['status'] in ('ATTENTION', 'UNKNOWN'):
             return
         await self._owned_baseline(state)
+        if not await self._entry_positions_match(state, child):
+            return
         if entry and self._hedge_due(child):
             if self._refresh_hedge(state, child, self.hedge_snapshot):
                 await self._submit(child, 'hedge')
@@ -674,6 +718,56 @@ class StepwiseWorker(Worker):
             hedge_filled='0', residual_base='0', fees_usdc='0',
             fills={'primary': [], 'hedge': []}, journal=[], orders={},
         )
+
+    async def _instrument_positions(self):
+        from .execution_failure import refusal_stage
+        positions = {}
+        for label, venue in (('primary', self.primary), ('hedge', self.hedge)):
+            with refusal_stage('positions_request'):
+                snapshot = await venue.positions()
+            if not isinstance(snapshot, list):
+                raise Reject('invalid instrument positions')
+            rows = [r for r in snapshot if r['symbol'] == venue.market.symbol]
+            if len(rows) > 1:
+                raise Reject('ambiguous instrument position')
+            positions[label] = str(number(rows[0]['quantity'])) if rows else '0'
+        if self._parent.pop('position_read_failures', None):
+            self._parent.pop('recheck_at', None)
+        return positions
+
+    async def _entry_positions_match(self, state, child):
+        # A manual hedge must not be duplicated after an observation outage.
+        # Account balances can veto a write, but never create synthetic trade evidence.
+        policy = state['intent']['stepwise']
+        baseline = state.get('position_baseline')
+        verify_entry = baseline and (points_mode(policy) or 'entry_target_bps' in policy)
+        if ('min_spread_bps' in state or not independent(policy)
+                or not (verify_entry or child.get('recheck_positions'))):
+            return True
+        if baseline:
+            positions = await self._instrument_positions()
+            child['observed_positions'] = positions
+            direction = 1 if child['intent']['side'] == 'buy' else -1
+            tolerance = min(self.primary.market.size_step, self.hedge.market.size_step)
+            for label, sign in (('primary', direction), ('hedge', -direction)):
+                filled = number(state[label + '_filled'])
+                change = exact_sum((positions[label], number(baseline[label]).copy_negate()))
+                difference = exact_sum((change, filled.copy_negate() if sign == 1 else filled))
+                if difference.copy_abs() >= tolerance:
+                    break
+            else:
+                child.pop('position_rechecks', None)
+                state.pop('recheck_at', None)
+                return True
+            attempts = child.get('position_rechecks', 0)
+            if attempts < POSITION_MISMATCH_RECHECKS:
+                child['position_rechecks'] = attempts + 1
+                state['recheck_at'] = _read_recheck_at(attempts + 1)
+                self._save(child, 'hedge_positions_rechecking')
+                return False
+        child.update(status='ATTENTION', reason='Position changes do not confirm strategy inventory; no new order')
+        self._save(child, 'hedge_positions_require_reconciliation')
+        return False
 
     async def _owned_baseline(self, state):
         """Only between resting orders: inventory must equal our confirmed fills."""

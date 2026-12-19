@@ -1110,6 +1110,8 @@ class LiveService:
                             emit_lifecycle('worker_failed' if state['status'] in ('UNKNOWN','ATTENTION') else 'worker_finished')
                             break
                         delay = self._config.poll_seconds
+                        if state.get('recheck_at', 0) > tick_started:
+                            delay = min(delay, max(0, state['recheck_at'] - time.time()))
                         deadline = state.get('exit_deadline', state.get('entry_deadline'))
                         if deadline is not None and tick_started < deadline:
                             # Wake once at expiry. Outstanding cancels/IOCs still

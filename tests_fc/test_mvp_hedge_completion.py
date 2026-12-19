@@ -80,6 +80,51 @@ class Entry:
 TIMED = dict(mode=INDEPENDENT, total_target='.2', per_order_step='.1', maker_timeout_seconds=60)
 
 
+@pytest.mark.parametrize('manual', [False, True])
+def test_trade_read_retry_survives_restart_and_checks_positions(tmp_path, monkeypatch, manual):
+    import time
+    from types import SimpleNamespace
+    from funding_collector import stepwise_worker
+    from funding_collector.execution_failure import ExecutionRefusal
+    entry = Entry(tmp_path, TIMED)
+    now = time.time()
+    monkeypatch.setattr(stepwise_worker, 'time', SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    reads = []
+    async def delayed(oid):
+        reads.append(oid)
+        if len(reads) == 1:
+            raise ExecutionRefusal('lighter_trade_history')
+        return await entry.maker.fills(oid)
+    entry.p.fills = delayed
+
+    async def run():
+        nonlocal now
+        with entry.worker() as worker:
+            await worker.tick('entry')
+            maker, = entry.p.calls
+            entry.maker.record(maker, 'filled', '.1')
+            state = await worker.tick('entry')
+            assert state['recheck_at'] == now + 5 and not entry.h.calls
+        async def hedge_inventory():
+            return [dict(symbol='ETH', quantity='-.1' if manual else '-.0001')]
+        entry.h.positions = hedge_inventory
+        with entry.worker() as worker:
+            await worker.tick('entry')
+            assert reads == [maker.client_id] and not entry.h.calls
+            now += 5
+            state = await worker.tick('entry')
+            assert reads == [maker.client_id] * 2 and len(entry.p.calls) == 1
+            if manual:
+                for delay in (5, 10, 10):
+                    assert not entry.h.calls and state['recheck_at'] == now + delay
+                    now += delay
+                    state = await worker.tick('entry')
+                assert state['status'] == 'ATTENTION' and not entry.h.calls
+            else:
+                assert [o.quantity for o in entry.h.calls] == [D('.1')]
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('entry_policy', [TIMED, policy()])
 def test_partial_maker_cancel_now_reconcile_racing_fill_before_hedge(tmp_path, entry_policy):
     entry = Entry(tmp_path, entry_policy)
@@ -103,6 +148,53 @@ def test_partial_maker_cancel_now_reconcile_racing_fill_before_hedge(tmp_path, e
             await worker.tick('entry')
             await worker.tick('entry')
             assert [o.quantity for o in entry.p.calls] == [D('.1'), D('.1')]
+    asyncio.run(run())
+
+
+def test_repeated_ioc_read_outage_never_sends_replacement(tmp_path, monkeypatch):
+    from funding_collector import stepwise_worker
+    from funding_collector.execution_failure import ExecutionRefusal
+    from unittest.mock import AsyncMock
+    entry = Entry(tmp_path, TIMED)
+    monkeypatch.setattr(stepwise_worker, 'READ_RETRY_DELAYS', (0, 0, 0))
+    async def run():
+        with entry.worker() as worker:
+            await entry.first_hedge(worker)
+            hedge, = entry.h.calls
+            entry.hedges.record(hedge, 'filled', '.1')
+            entry.h.fills = AsyncMock(side_effect=ExecutionRefusal('lighter_trade_history', 'read_timeout'))
+            for _ in range(6):
+                state = await worker.tick('entry')
+                assert state['phase'] == 'HEDGE_PENDING' and state['status'] != 'ATTENTION'
+            assert [call.args for call in entry.h.fills.await_args_list] == [(hedge.client_id,)] * 6
+            entry.h.fills = entry.hedges.fills
+            state = await worker.tick('entry')
+            assert state['phase'] == 'BASELINE' and D(state['residual_base']) == 0
+            assert entry.h.calls == [hedge] and len(entry.p.calls) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', [dict(entry_target_bps='0', exit_target_bps='0'), dict(pricing_rule='POINTS_V1')])
+def test_entry_waits_for_both_positions_before_advancing(tmp_path, monkeypatch, mode):
+    from funding_collector import stepwise_worker
+    from unittest.mock import AsyncMock
+    entry = Entry(tmp_path, dict(TIMED, **mode))
+    monkeypatch.setattr(stepwise_worker, 'READ_RETRY_DELAYS', (0, 0, 0))
+    async def run():
+        with entry.worker() as worker:
+            await entry.first_hedge(worker)
+            hedge, = entry.h.calls
+            entry.hedges.record(hedge, 'filled', '.1')
+            entry.h.positions = AsyncMock(side_effect=[
+                TimeoutError(), [dict(symbol='ETH', quantity='-.05')], [dict(symbol='ETH', quantity='-.1')]])
+            for event in ('position_read_retry', 'hedge_positions_rechecking'):
+                state = await worker.tick('entry')
+                assert state['journal'][-1]['event'] == event
+                assert len(entry.p.calls) == len(entry.h.calls) == 1
+            state = await worker.tick('entry')
+            assert state['phase'] == 'BASELINE'
+            await worker.tick('entry')
+            assert len(entry.p.calls) == 2 and len(entry.h.calls) == 1
     asyncio.run(run())
 
 

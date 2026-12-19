@@ -1,10 +1,11 @@
 """Bounded diagnostic metadata, never execution authority or outcome proof.
 
-Only exact built-in Reject literals are classified. Foreign exception text and
-attributes are never inspected. A stage is an observation point, not proof that
+Only known Reject literals, network error types, and typed SDK HTTP statuses
+are classified. Exception text is never logged. A stage is an observation point, not proof that
 reservation rolled back, nor permission to retry.
 """
 from contextlib import contextmanager
+import sys
 from .domain import Reject
 
 STAGES = frozenset(('preflight_authority','market_validation','client_mapping',
@@ -12,11 +13,12 @@ STAGES = frozenset(('preflight_authority','market_validation','client_mapping',
     'amount_encoding','initial_snapshot','account_fees','adapter_submit','rpc_transport',
     'order_observation','order_status_request','order_status_validation','fills_request',
     'fills_validation','status_proof_validation','fill_proof_validation','worker_runtime',
-    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history','registration'))
+    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history','positions_request','registration'))
 CODES = frozenset(('unclassified','pricegate_refused','metadata_changed','budget_refused',
     'pairedproof_refused','duplicate_reserved','nonce_refused','unresolved_reservation',
     'book_stale','authority_expired','api_refused','rpc_unavailable','maker_quote_moved',
-    'observation_proof_refused','observation_identity_refused','observation_history_refused','entropy_agent_name_mismatch'))
+    'observation_proof_refused','observation_identity_refused','observation_history_refused','entropy_agent_name_mismatch',
+    'read_timeout','read_connection','read_rate_limited','read_server_error'))
 LITERALS = {
     'exit spread no longer available':'maker_quote_moved',
     'maker quote no longer meets fresh hedge bound':'maker_quote_moved',
@@ -118,6 +120,43 @@ def exception_failure(error):
         return None
 
 
+READ_STAGES = {'order_status': ('order_status_request','lighter_active_orders','lighter_inactive_orders'),
+               'fills': ('fills_request','lighter_trade_history'), 'positions': ('positions_request',)}
+TRANSIENT_READ_CODES = ('read_timeout','read_connection','read_rate_limited','read_server_error')
+
+
+def retryable_order_read(method, failure):
+    """Only acknowledged RPC refusals before validation, never a lost RPC or a write."""
+    if not failure:
+        return False
+    stage = failure['stage']
+    return (stage in READ_STAGES.get(method, ())
+            and (failure['code'] in TRANSIENT_READ_CODES or
+                 (stage.startswith('lighter_') and failure['code'] == 'unclassified')))
+
+
+def _read_error_code(error):
+    # Only inspect status on known SDK exceptions; never log messages or payloads.
+    requests = sys.modules.get('requests.exceptions')
+    aiohttp = sys.modules.get('aiohttp.client_exceptions')
+    hl = sys.modules.get('hyperliquid.utils.error')
+    lighter = sys.modules.get('lighter.exceptions')
+    if isinstance(error, TimeoutError) or (requests and isinstance(error, requests.Timeout)):
+        return 'read_timeout'
+    if (isinstance(error, ConnectionError) or (requests and isinstance(error, requests.ConnectionError))
+            or (aiohttp and isinstance(error, aiohttp.ClientConnectionError))):
+        return 'read_connection'
+    if hl and isinstance(error, (hl.ClientError, hl.ServerError)):
+        status = error.status_code
+    elif lighter and isinstance(error, lighter.ApiException):
+        status = error.status
+    else:
+        return 'unclassified'
+    if status == 429:
+        return 'read_rate_limited'
+    return 'read_server_error' if type(status) is int and 500 <= status < 600 else 'api_refused'
+
+
 @contextmanager
 def refusal_stage(stage):
     try:
@@ -129,4 +168,6 @@ def refusal_stage(stage):
         code='unclassified'
         if type(error) is Reject and len(error.args)==1 and type(error.args[0]) is str:
             code=LITERALS.get(error.args[0],code)
+        elif any(stage in stages for stages in READ_STAGES.values()):
+            code = _read_error_code(error)
         raise ExecutionRefusal(stage,code) from None

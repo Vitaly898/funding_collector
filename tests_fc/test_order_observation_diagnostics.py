@@ -318,6 +318,54 @@ def invalidation_failure_factory(spec,secret):
     return bridge,snapshot
 
 
+def temporary_history_outage_factory(spec, secret):
+    from tests_fc.test_stepwise_hedge_only_signer import hedge_only_factory
+    from funding_collector.execution_failure import ExecutionRefusal
+    bridge, snapshot = hedge_only_factory(spec, secret)
+    original = bridge.fills
+    outage = True
+    async def fills(oid):
+        nonlocal outage
+        if outage:
+            outage = False
+            raise ExecutionRefusal('lighter_trade_history','read_rate_limited')
+        return await original(oid)
+    bridge.fills = fills
+    return bridge, snapshot
+
+
+def test_retry_real_signer_proof_after_temporary_read_outage(tmp_path):
+    from tests_fc.test_stepwise_hedge_only_signer import CoreRHHarness
+    rpc = CoreRHHarness(tmp_path)
+    try:
+        primary = rpc.sessions[0]
+        primary.close()
+        primary.factory = temporary_history_outage_factory
+        rpc.unlock(primary)
+        rpc.submit(0)
+        rpc.stage(0)
+        with pytest.raises(Reject) as caught:
+            rpc.reconcile(0)
+        assert caught.value.diagnostic['code'] == 'read_rate_limited' and primary.alive
+        assert rpc.snapshot()[0] == [1, 0]
+        rpc.reconcile(0)
+        rpc.submit(1)
+        assert rpc.snapshot()[0] == [1, 1]
+    finally:
+        rpc.close()
+
+
+@pytest.mark.parametrize('status,code',[(429,'read_rate_limited'),(503,'read_server_error'),(401,'api_refused')])
+def test_lighter_read_logs_only_bounded_http_category(status, code):
+    from lighter.exceptions import ApiException
+    from funding_collector.execution_failure import refusal_stage
+    with pytest.raises(Reject) as caught:
+        with refusal_stage('lighter_trade_history'):
+            raise ApiException(status=status, reason=CANARY)
+    assert caught.value.diagnostic == dict(stage='lighter_trade_history', code=code)
+    assert CANARY not in repr(caught.value)
+
+
 @pytest.mark.parametrize('method,stage',[('order_status','status_proof_validation'),('fills','fill_proof_validation')])
 def test_child_invalidation_failure_remains_at_proof_boundary(tmp_path,method,stage):
     from tests_fc.test_stepwise_hedge_only_signer import CoreRHHarness
