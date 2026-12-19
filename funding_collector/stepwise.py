@@ -58,6 +58,37 @@ def maker_terminal(status):
             or status.startswith('canceled-') or status.endswith('canceled'))
 
 
+# Ordinary cancellation/expiry (Extended, Aster, HyperCore, Lighter) and the
+# specific Lighter IOC liquidity/price outcomes. Other cancellation reasons
+# include liquidation, permissions and maker-only orders; do not wildcard them.
+IOC_CANCELLATIONS = frozenset({
+    'canceled', 'cancelled', 'expired', 'canceled-expired',
+    'canceled-not-enough-liquidity', 'canceled-too-much-slippage',
+})
+
+
+def ioc_settled(status, reported, total, target):
+    """Whether this IOC attempt's authenticated outcome conserves base quantity.
+
+    The caller binds the reserved order, its original target, and the exact sum
+    of its unique trades. `reported` is the order endpoint's cumulative base
+    quantity. Missing/lagging trades cannot settle a partial or zero IOC on
+    status alone. A false result does not authorize submitting the remainder.
+    """
+    if not isinstance(status, str):
+        return False
+    status = status.lower()
+    try:
+        target, total = number(target, True), number(total)
+        if not 0 <= total <= target or (reported is not None and number(reported) != total):
+            return False
+    except Reject:
+        return False
+    if status == 'filled':
+        return total == target
+    return status in IOC_CANCELLATIONS and reported is not None
+
+
 class QuantityPlan:
     """Constant-space exact plan; quantities never imply observed liquidity."""
     def __init__(self, total, step, markets=()):

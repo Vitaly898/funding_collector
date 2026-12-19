@@ -41,6 +41,15 @@ test('percent fields convert exactly to and from the saved basis-point units',()
  assert.equal(shiftDecimal('0',2),'0');
  assert.equal(shiftDecimal('',2),null);
 });
+test('unhedged quantity and action stay visible for a refused hedge',()=>{
+ const {hedgeNotice}=require('../funding_collector/live_ui/app.js');
+ const state={intent:{stepwise:{}},status:'ATTENTION',residual_base:'-0.000000000000000001',
+  journal:[{event:'partial_hedge_below_minimum'}]};
+ assert.match(hedgeNotice(state,false),/Остаток хеджа: 0\.000000000000000001.*минимум.*остановлен/);
+ assert.match(hedgeNotice({...state,journal:[{event:'hedge_residual_below_minimum'}]},false),/минимум/);
+ assert.match(hedgeNotice({...state,status:'RUNNING',journal:[{event:'hedge_reconciliation_pending'}]},true),/прежн.*IOC.*не отправ/);
+ assert.equal(hedgeNotice({...state,residual_base:'0.00'},false),null);
+});
 test('new strategy always serializes v2 without a mode flag, exact quantity and server-owned costs',()=>{
  const common={id:'ui-v2',quantity:'0.2',side:'buy',per_order_step:'0.1',maker_fee_bps:'0',taker_fee_bps:'4',reserve_bps:'3',min_entry_edge_bps:'5',max_notional:'1000',max_slippage_bps:'100',lifetime:'60',poll_seconds:'0.1'};
  const identities=[{deployment:'hyperliquid-mainnet-native'},{deployment:'lighter-core-mainnet'}];

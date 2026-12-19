@@ -23,6 +23,12 @@ PRIMARY_TRADE_HISTORY_RECHECKS = 3
 ACK_LOOKUP_GRACE_SECONDS = 20
 
 
+def submission_response_lost(error):
+    from .execution_failure import exception_failure
+    diagnostic = exception_failure(error) or {}
+    return isinstance(error, (OSError, EOFError)) or diagnostic.get('stage') == 'rpc_transport'
+
+
 class Worker:
     def __init__(self, root, primary, hedge, *, checkpoint=None):
         from types import SimpleNamespace
@@ -117,11 +123,23 @@ class Worker:
         venue=self.primary if label=='primary' else self.hedge
         order=self._order(s,label)
         venue.authority.check(venue.identity,venue.market.symbol,venue.market.market_id,order)
-        s['orders'][label]=dict(client_id=order.client_id,status='PENDING')
+        pending = dict(client_id=order.client_id, status='PENDING')
+        entry_ioc = label == 'hedge' and 'hedge_attempts' in s
+        if entry_ioc:
+            pending.update(quantity=str(order.quantity), price=str(order.price),
+                           reference_price=str(order.reference_price), fills=[])
+            s['hedge_attempts'].append(pending)
+        s['orders'][label] = pending
         s['phase']=label.upper()+'_PENDING';s['status']='RUNNING'
         self._save(s,'write_ahead_'+label)
         self.checkpoint(s['phase'])
-        ack=await venue.submit(order)
+        try:
+            ack = await venue.submit(order)
+        except Exception as error:
+            if not entry_ioc or not submission_response_lost(error):
+                raise
+            # The exchange may already have the write-ahead order.
+            ack = dict(status='UNKNOWN')
         # Injected crash probe only: exchange acceptance precedes durable ACK.
         self.checkpoint(label.upper()+'_SENT')
         s['orders'][label].update(ack)
@@ -131,6 +149,10 @@ class Worker:
                 and s.get('maker_timeout_seconds') and order.kind=='LIMIT'):
             self._save(s,'maker_rejection_pending_verification' if ack['status']=='REJECTED'
                        else 'maker_submit_outcome_pending_verification')
+            return
+        if entry_ioc and ack['status'] in ('UNKNOWN', 'REJECTED'):
+            s['reason'] = 'hedge submission outcome unverified; reconciling same order'
+            self._save(s, 'hedge_reconciliation_pending')
             return
         if ack['status']=='REJECTED':
             s.update(status='ATTENTION',reason=label+' rejected; no automatic flatten')
@@ -145,6 +167,7 @@ class Worker:
     async def _observe_order(self,s,label):
         venue=self.primary if label=='primary' else self.hedge
         o=s['orders'][label]
+        entry_ioc = label == 'hedge' and 'hedge_attempts' in s
         from .execution_failure import refusal_stage
         with refusal_stage('order_status_request'):
             started = time.monotonic()
@@ -162,6 +185,18 @@ class Worker:
             if status.get('lookup_result')=='found_by_oid':
                 self._save(s,'order_found_by_ack_id')
             if status['status']=='UNKNOWN':
+                if label == 'primary' and 'hedge_attempts' in s and 'cancel_sent_at' in o:
+                    o['last_status'] = 'UNKNOWN'
+                    s['reason'] = 'maker cancellation outcome unknown; reconciling same order'
+                    self._save(s, 'maker_ack_reconciliation_pending')
+                    return False
+                if entry_ioc:
+                    if o.get('last_status') == 'UNKNOWN':
+                        return False
+                    o['last_status'] = 'UNKNOWN'
+                    s.update(status='RUNNING', reason='hedge order unknown; reconciling same order')
+                    self._save(s, 'hedge_reconciliation_pending')
+                    return False
                 missing_ack = (status.get('lookup_result')=='both_unknown' and o.get('status')=='ACK_ONLY'
                                and o.get('order_id') is not None and o['order_id']==status.get('order_id'))
                 placement_error = o.get('status') in ('REJECTED','UNKNOWN')
@@ -197,7 +232,10 @@ class Worker:
             if status.get('lookup_result')=='found_in_open_orders':
                 o['maker_recovered_open']=True
             if oid is None:raise Reject('order status lacks authoritative order id')
-            if s.get('maker_timeout_seconds') and o.get('order_id') is not None and str(o['order_id']) != str(oid):
+            if ((s.get('maker_timeout_seconds') or 'hedge_attempts' in s)
+                    and o.get('order_id') is not None and str(o['order_id']) != str(oid)):
+                raise Reject('changed authoritative order identity/history')
+            if entry_ioc and any(str(a['order_id']) == str(oid) for a in s['hedge_attempts'][:-1]):
                 raise Reject('changed authoritative order identity/history')
             # Keep the exchange's cancellation reason even if the separate trade read fails.
             if status['status']=='canceled-too-much-slippage' and o.get('venue_status')!=status['status']:
@@ -216,7 +254,7 @@ class Worker:
                 if not optional_fees:number(f['fee'])
                 if 'executed_at' in f:
                     number(f['executed_at'],True)
-            previous={f['id']:f for f in s['fills'][label]}
+            previous={f['id']:f for f in (o['fills'] if entry_ioc else s['fills'][label])}
             current={f['id']:f for f in fills}
             for ident,old in previous.items():
                 new=current.get(ident)
@@ -232,9 +270,23 @@ class Worker:
                     if 'executed_at' in new and number(new['executed_at'],True)!=number(old['executed_at'],True):
                         raise Reject('fill execution time changed; reconcile manually')
                     new['executed_at']=old['executed_at']
-            target=number(s['intent']['quantity'] if label=='primary' else s['primary_filled'])
+            target = number(s['intent']['quantity'] if label=='primary' else s['primary_filled'])
+            if entry_ioc:
+                target = number(o['quantity'], True)
             if total>target:raise Reject('confirmed order overfill; no automatic flatten')
-            s['fills'][label]=fills;s[label+'_filled']=str(total)
+            if entry_ioc:
+                prior = [row for attempt in s['hedge_attempts'][:-1] for row in attempt['fills']]
+                if any(row['id'] in seen for row in prior):
+                    raise Reject('trade identity reused across hedge attempts')
+                combined = exact_sum(number(row['quantity'], True) for row in prior + fills)
+                if combined > number(s['primary_filled']):
+                    raise Reject('confirmed hedge exceeds maker fill')
+                o.update(order_id=oid, last_status=status['status'].lower(), fills=fills,
+                         filled_base=status.get('filled_base'))
+                s['fills'][label] = prior + fills
+                s[label+'_filled'] = str(combined)
+            else:
+                s['fills'][label]=fills;s[label+'_filled']=str(total)
             residual=exact_sum((number(s['primary_filled']),number(s['hedge_filled']).copy_negate()))
             s['residual_base']=str(residual if s['intent']['side']=='buy' else residual.copy_negate())
             from .fill_fees import totals
@@ -242,19 +294,53 @@ class Worker:
             s['fees_by_currency']=currencies or {}
             s['fees_usdc']=None if currencies is None else currencies.get('USDC','0')
             state=status['status'].lower()
+            if entry_ioc:
+                from .stepwise import IOC_CANCELLATIONS, ioc_settled, maker_terminal
+                o['settled'] = ioc_settled(state, status.get('filled_base'), total, target)
+                if o['settled']:
+                    s.pop('reason', None)
+                    event = 'hedge_attempt_settled'
+                elif maker_terminal(state) and state not in IOC_CANCELLATIONS:
+                    s.update(status='ATTENTION', reason='hedge terminal outcome does not permit a residual order')
+                    event = 'hedge_terminal_unverified'
+                else:
+                    s['reason'] = 'hedge outcome unverified; reconciling same order'
+                    event = 'hedge_reconciliation_pending'
+                self._save(s, event)
+                self.checkpoint('HEDGE_FILLS_SAVED')
+                return o['settled']
             if label=='hedge' and s.get('exit_ioc_retry'):
                 from .spread_exit import zero_fill_ioc_cancellation
                 if zero_fill_ioc_cancellation(state,status.get('filled_base'),total):
                     o['canceled_zero_verified']=True
-            if label == 'primary' and s.get('maker_timeout_seconds'):
+            if label == 'primary' and (s.get('maker_timeout_seconds') or 'hedge_attempts' in s):
                 from .stepwise import maker_terminal, POST_ONLY_REJECTIONS
                 o.update(order_id=oid, last_status=state)
+                if ('hedge_attempts' in s and state == 'filled' and status.get('filled_base') is not None
+                        and number(status['filled_base']) != target):
+                    raise Reject('status/trade conservation mismatch')
+                pending_close = o.get('pending_close_history')
+                if pending_close and (not maker_terminal(state) or status.get('filled_base') is None
+                                      or number(status['filled_base']) != number(pending_close['reported'])):
+                    raise Reject('changed authoritative order identity/history')
                 if maker_terminal(state):
                     if state in POST_ONLY_REJECTIONS and total != 0:
                         raise Reject('post-only rejection conflicts with trades')
+                    reported = status.get('filled_base')
+                    if ('hedge_attempts' in s and reported is not None and total < number(reported) <= target
+                            and (not pending_close or pending_close['reads'] < PRIMARY_TRADE_HISTORY_RECHECKS)):
+                        o['pending_close_history'] = dict(reported=reported, reads=(pending_close or {}).get('reads', 0) + 1)
+                        s['reason'] = 'maker closed; awaiting matching trade history'
+                        self._save(s, 'primary_awaiting_trade_history')
+                        return False
                     if status.get('filled_base') is None or total != number(status['filled_base']):
                         raise Reject('closed maker cumulative amount disagrees with trades')
                     o['closed_verified']=True
+                    if 'hedge_attempts' in s:
+                        o.pop('pending_close_history', None)
+                        s.pop('reason', None)
+                    if not total and not s.get('maker_timeout_seconds'):
+                        s.update(status='ATTENTION', reason='maker closed without fills; no hedge due')
                     self._save(s,'maker_closed_verified')
                     return total > 0
             pending = o.get('pending_trade_history')

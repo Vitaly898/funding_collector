@@ -82,7 +82,10 @@ class HyperliquidPrivate:
         filled = None
         if row['status'].lower() in ('canceled','cancelled','expired','badalopxrejected') and 'origSz' in o and 'sz' in o:
             from .domain import exact_sum
-            filled = str(exact_sum((number(o['origSz'],True),number(o['sz']).copy_negate())))
+            original, remaining = number(o['origSz'], True), number(o['sz'])
+            if not 0 <= remaining <= original:
+                raise Reject('invalid remaining order size')
+            filled = str(exact_sum((original, remaining.copy_negate())))
         result = {'status':row['status'],'order_id':o['oid'],'filled_base':filled}
         if recovered:
             result['lookup_result'] = 'found_by_oid'

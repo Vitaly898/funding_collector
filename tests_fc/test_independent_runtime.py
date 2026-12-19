@@ -53,6 +53,9 @@ def test_real_service_check_launch_worker_ignores_fees_inventory_age_and_shallow
         async def account_fees(self):raise AssertionError('fee reader forbidden')
         async def positions(self):return [dict(symbol='ETH',quantity='42'),dict(symbol='OTHER',quantity='5')]
         async def open_orders(self):return [dict(foreign=True)]
+        async def cancel_maker(self, cid):
+            assert cid == self.calls[-1].client_id
+            return True  # maker fills in the cancellation race below
         async def fills(self,ident):
             rows=await super().fills(ident)
             if ident in self.partial:
@@ -77,8 +80,7 @@ def test_real_service_check_launch_worker_ignores_fees_inventory_age_and_shallow
         for index in range(2):
             p.done.add(p.calls[index].client_id)
             wait_for(lambda:len(h.calls)==index+1)
-            # RH/Core market sells use the venue minimum notional, not the snapshot bid.
-            assert h.calls[index].quantity==D('.1') and h.calls[index].price==D('10')
+            assert h.calls[index].quantity==D('.1') and h.calls[index].price==D('101')
             if index==0:
                 time.sleep(.25);assert len(p.calls)==1
             h.done.add(h.calls[index].client_id)
@@ -385,7 +387,7 @@ def test_independent_quantity_resource_syntax_is_bounded(bad):
 
 
 @pytest.mark.parametrize('outcome',['partial','unknown'])
-def test_incomplete_ioc_is_terminal_and_never_blindly_retried(tmp_path,outcome):
+def test_open_partial_or_unknown_ioc_only_observes_same_order(tmp_path,outcome):
     import asyncio
     from tests_fc.test_stepwise_entry import venues,sample
     from funding_collector.stepwise_worker import StepwiseWorker
@@ -401,7 +403,7 @@ def test_incomplete_ioc_is_terminal_and_never_blindly_retried(tmp_path,outcome):
             if outcome=='partial':h.partial[h.calls[0].client_id]=D('.5')
             else:h.unknown=True
             state=await w.tick(intent['id'])
-            assert state['status']==('ATTENTION' if outcome=='partial' else 'UNKNOWN')
+            assert state['status']=='RUNNING' and state['phase']=='HEDGE_PENDING'
             for _ in range(3):await w.tick(intent['id'])
             assert len(p.calls)==len(h.calls)==1
     asyncio.run(run())

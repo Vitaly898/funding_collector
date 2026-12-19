@@ -149,9 +149,13 @@ def test_service_wires_hedge_only_provider_after_maker_fill(tmp_path):
         service.close()
 
 
-def test_partial_fill_never_fetches_new_hedge_quote_or_sends_hedge(tmp_path):
+def test_partial_maker_requests_cancel_before_reading_hedge_quote(tmp_path):
     p, h = venues()
     reads = []
+    canceled = []
+    async def cancel(cid):
+        canceled.append(cid)
+    p.cancel_maker = cancel
     def snapshots():
         reads.append(True)
         return p.sample, h.sample
@@ -165,6 +169,7 @@ def test_partial_fill_never_fetches_new_hedge_quote_or_sends_hedge(tmp_path):
             state = await worker.tick(intent['id'])
             assert state['phase'] == 'PRIMARY_PENDING'
             assert D(state['primary_filled']) == D('.05')
+            assert canceled == [p.calls[0].client_id]
             assert len(reads) == previous and not h.calls
     asyncio.run(run())
 

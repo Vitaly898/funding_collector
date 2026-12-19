@@ -123,7 +123,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await adapter.register()
         self.http.routes['GET','user/trades'] = {'status':'OK','data':[trade_row()]}
         fills = await adapter.fills(42)
-        self.assertEqual(fills, [dict(id='9',quantity='0.01',price='1800',fee='0.009',fee_currency='USD')])
+        self.assertEqual(fills, [dict(id='9',quantity='0.01',price='1800',fee='0.009',
+                                      fee_currency='USD',executed_at='0.002')])
         for row in (trade_row(accountId=24),trade_row(market='BTC-USD'),trade_row(fee='NaN'),
                     trade_row(feeCurrency='BTC'),trade_row(value='19')):
             with self.subTest(row=row):
@@ -134,6 +135,37 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.http.routes['GET','user/trades'] = {'status':'OK','data':[trade_row()],
                                                 'pagination':{'cursor':1,'count':1}}
         with self.assertRaises(Reject): await adapter.fills(42)
+
+    async def test_cancelled_market_ioc_requires_matching_trades_in_base_units(self):
+        from tests_fc.test_ioc_settlement import observed_ioc_settlement
+        adapter = self.make()
+        self.addCleanup(adapter.close)
+        order = self.prepare_submit()
+        order = Order(order.client_id, 'buy', '.02', '1800', '1800', 'MARKET')
+        await adapter.register()
+        self.assertEqual((await adapter.submit(order))['status'], 'ACK_ONLY')
+        terminal = order_row(status='CANCELLED', type='MARKET', timeInForce='IOC', postOnly=False)
+        self.http.routes['GET', 'user/orders/external/' + order.client_id] = dict(status='OK', data=[terminal])
+        for reported, trades, expected in (
+            ('.01', [], (0, False)),              # trade history lags filledQty
+            ('.01', [trade_row()], (D('.01'), True)),
+            ('0', [], (0, True)),
+            (None, [], (0, False)),
+        ):
+            with self.subTest(filledQty=reported, trades=len(trades)):
+                if reported is None:
+                    del terminal['filledQty']
+                else:
+                    terminal['filledQty'] = reported
+                self.http.routes['GET', 'user/trades'] = dict(status='OK', data=trades)
+                self.assertEqual(await observed_ioc_settlement(adapter, order), expected)
+        terminal['filledQty'] = '-.01'
+        with self.assertRaisesRegex(Reject, 'cumulative fill outside order quantity'):
+            await adapter.order_status(order.client_id)
+        terminal['filledQty'] = '0'
+        self.http.routes['GET', 'user/trades'] = dict(status='OK', data=None)
+        with self.assertRaises(Reject):
+            await observed_ioc_settlement(adapter, order)
 
     async def test_open_orders_returns_scoped_records_not_empty_on_malformed(self):
         adapter = self.make(); self.addCleanup(adapter.close)

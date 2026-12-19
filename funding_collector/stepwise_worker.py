@@ -1,13 +1,13 @@
 """Durable, sequential maker → taker entry (explicit v2 mode).
 
 Read ``tick`` for the state machine, then its four phase handlers below.
-Each child is one LIMIT plus one protected IOC, not the entire target.
+Each entry child is one LIMIT plus protected IOCs for its confirmed fills.
 Legacy Worker supplies immutable fill reconciliation and write-ahead submission;
 its storage/order hooks below bind those operations to the current v2 parent.
 
-V1 journals never migrate. No reprice/cancel/retry/flatten policy is implicit.
-Partial maker fills remain exposed until the whole child is confirmed.
+V1 journals never migrate. An uncertain IOC is observed by its original ID.
 """
+import asyncio
 import hashlib
 import json
 import time
@@ -16,12 +16,17 @@ from decimal import Decimal
 from .domain import Reject, number, exact_sum
 from .execution_log import emit_entry_check
 from .live import Order
-from .live_worker import Worker
+from .live_worker import Worker, submission_response_lost
 from .stepwise import UnsentMakerQuoteMoved, entry_mid_spread_bps, entry_minimum
 from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, HEDGE_BOUND
 
 TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ATTENTION', 'UNKNOWN'}
 CHILD_MODE = 'STEP_CHILD_V2'
+
+
+def hedge_attempt_role(attempt):
+    """Keep the original first-IOC ID for existing journals and signer grants."""
+    return 'hedge' if attempt == 0 else f'hedge:{attempt}'
 
 
 def client_id(scope, intent_id, step, role):
@@ -42,6 +47,7 @@ class StepwiseWorker(Worker):
         self.hedge_snapshot = hedge_snapshot or (lambda: self.snapshots()[1])
         self.prefetch_hedge = prefetch_hedge
         self._parent = None
+        self._tick_lock = asyncio.Lock()
         self._last_entry_check = (None, 0)
         self.entry_check = None
 
@@ -96,6 +102,10 @@ class StepwiseWorker(Worker):
 
     async def tick(self, ident):
         """Advance once; a newly eligible maker is submitted in this same tick."""
+        async with self._tick_lock:
+            return await self._tick_locked(ident)
+
+    async def _tick_locked(self, ident):
         state = self.state(ident)
         self._parent = state
         if not self.armed or state['status'] in TERMINAL_STATUSES:
@@ -108,12 +118,19 @@ class StepwiseWorker(Worker):
             'HEDGE_PENDING': self._observe_hedge,
         }
         try:
+            if state['children'] and 'min_spread_bps' not in state:
+                self._restore_attempts(state['children'][-1])
             handler = handlers.get(state['phase'])
             if handler is None:
                 raise Reject('invalid v2 phase')
             await handler(state)
         except Exception as error:
             from .execution_failure import exception_failure
+            if state['phase'] in ('PRIMARY_PENDING', 'HEDGE_PENDING') and 'min_spread_bps' not in state:
+                # Observation may fail validation or projection after constructing
+                # candidate fills. Record the failure against the last committed evidence.
+                state = self.state(ident)
+                self._parent = state
             failure=exception_failure(error) or dict(stage='worker_runtime',code='unclassified')
             if failure is not None:
                 state['failure']=failure
@@ -134,6 +151,22 @@ class StepwiseWorker(Worker):
                 except Exception:
                     pass
         return state
+
+    @staticmethod
+    def _restore_attempts(child):
+        """Bind the active order to its history row, including pre-attempt v2 journals."""
+        order = child['orders'].get('hedge')
+        attempts = child.setdefault('hedge_attempts', [])
+        if order is None:
+            return
+        if not attempts:
+            order.update(quantity=child['primary_filled'], price=child['intent']['hedge_price'],
+                         reference_price=child['intent']['hedge_reference'], fills=child['fills']['hedge'])
+            attempts.append(order)
+        else:
+            if attempts[-1] != order:
+                raise Reject('active hedge differs from durable attempt')
+            child['orders']['hedge'] = attempts[-1]
 
     async def _verify_account_fees(self):
         from .entry_cost_policy import read_fees, require_fee_bound
@@ -166,13 +199,15 @@ class StepwiseWorker(Worker):
             state.update(status='WAITING',waiting_reason='Public market data temporarily unavailable')
             self._save(state,'waiting_entry_books')
             return
-        plan = quantities(state['intent']['stepwise'], [sample[0] for sample in samples])
+        quantities(policy, [sample[0] for sample in samples])
         for sample, venue in zip(samples, (self.primary, self.hedge)):
             if (sample[0].symbol, sample[0].market_id) != (venue.market.symbol, venue.market.market_id):
                 raise Reject('fresh scope mismatch')
 
         index = len(state['children'])
-        quantity = remaining_step(policy, state['primary_filled']) if timed_maker(policy) else plan[index]
+        if 'max_steps' in policy and index >= policy['max_steps']:
+            raise Reject('maker step limit reached')
+        quantity = remaining_step(policy, state['primary_filled'])
         now = time.time()
         quote = price_step(
             policy, state['intent']['side'], quantity,
@@ -201,6 +236,7 @@ class StepwiseWorker(Worker):
             return
 
         child = self._new_child(state, index, quantity, quote)
+        child['hedge_attempts'] = []
         child['entry_hedge_vwap']=str(quote['hedge_vwap'])
         if timed_maker(policy):
             child['maker_timeout_seconds'] = 60
@@ -252,9 +288,25 @@ class StepwiseWorker(Worker):
                                      or (side == 'sell' and price > depth['worst_price'])):
                 raise Reject('saved hedge protection cannot cover fresh full step')
             sample[0].validate(quantity, price)
-            reserved = [dict(quantity=c['intent']['quantity'], price=c['intent'][label + '_price'])
-                        for c in state['children'] if label in c['orders']]
-            check_remaining_budget(venue.authority, quantity, price, reserved, depth_price=depth['worst_price'])
+            check_remaining_budget(venue.authority, quantity, price, self._reserved_orders(state, label),
+                                   depth_price=depth['worst_price'])
+
+    @staticmethod
+    def _reserved_orders(state, label):
+        """Fixed grants charge submitted size/price, including the unfilled part of each IOC."""
+        if independent(state['intent']['stepwise']):
+            return []
+        requests = []
+        for child in state['children']:
+            if label not in child['orders']:
+                continue
+            if label == 'hedge' and child.get('hedge_attempts'):
+                requests.extend(child['hedge_attempts'])
+            else:
+                # Completed children from older journals have one hedge per maker.
+                quantity = child['intent']['quantity'] if label == 'primary' else child['primary_filled']
+                requests.append(dict(quantity=quantity, price=child['intent'][label + '_price']))
+        return requests
 
     async def _observe_primary(self, state):
         paired = timed_maker(state['intent']['stepwise']) and 'min_spread_bps' not in state
@@ -286,8 +338,22 @@ class StepwiseWorker(Worker):
         complete = await self._observe(child, 'primary')
         if state['status'] in TERMINAL_STATUSES:
             return
+        order = child['orders']['primary']
+        if (not complete and 'hedge_attempts' in child and number(child['primary_filled']) > 0
+                and order.get('last_status') in MAKER_OPEN):
+            if 'cancel_sent_at' not in order:
+                order['cancel_sent_at'] = time.time()
+                self._save(child, 'maker_partial_cancel_requested')
+                try:
+                    await self.primary.cancel_maker(order['client_id'])
+                except Exception as error:
+                    if not submission_response_lost(error):
+                        raise
+                    # The cancel may have succeeded. Observe this maker again.
+            elif time.time() >= order['cancel_sent_at'] + 60:
+                raise Reject('maker cancellation unconfirmed; no replacement')
+            return
         if not complete and child.get('maker_timeout_seconds'):
-            order = child['orders']['primary']
             if 'lookup_missing_since' in order:
                 return
             if order.get('closed_verified'):
@@ -315,9 +381,8 @@ class StepwiseWorker(Worker):
                         await self.primary.cancel_maker(order['client_id'])
         if complete and state['status'] not in ('ATTENTION', 'UNKNOWN'):
             await self._owned_baseline(state)
-            if independent(state['intent']['stepwise']) or state['intent']['stepwise'].get('pricing_rule') in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1'):
-                if not self._refresh_hedge(state, child, read_book):
-                    return
+            if not self._refresh_hedge(state, child, read_book):
+                return
             await self._submit(child, 'hedge')
 
     def _entry_signal_remains(self, state, read_pair):
@@ -368,28 +433,39 @@ class StepwiseWorker(Worker):
         existing write-ahead submission and remains inside the original grant.
         """
         from .stepwise import check_remaining_budget
-        if 'hedge' in child['orders']:
+        previous = child['orders'].get('hedge')
+        if previous is not None and not previous.get('settled'):
             raise Reject('cannot reprice an attempted hedge')
-        sample = read_book()
-        market, book, _ = sample
+        quantity = self._hedge_due(child)
+        side = 'sell' if child['intent']['side'] == 'buy' else 'buy'
+        try:
+            market, book, _ = read_book()
+            if previous and not 0 <= time.time() - book.observed_at <= 3:
+                raise Reject('stale hedge book')
+            depth = executable_depth(state['intent']['stepwise'], book, side, quantity)
+        except (OSError, Reject):
+            if previous is None:
+                raise
+            child.update(status='ATTENTION', reason='fresh hedge depth unavailable for confirmed residual')
+            self._save(child, 'hedge_residual_book_stale')
+            return False
         if (market.symbol, market.market_id) != (self.hedge.market.symbol, self.hedge.market.market_id):
             raise Reject('fresh hedge scope mismatch')
-        quantity = number(child['primary_filled'], True)
-        side = 'sell' if child['intent']['side'] == 'buy' else 'buy'
-        depth = executable_depth(state['intent']['stepwise'], book, side, quantity)
         price = depth['worst_price']
-        if (child['orders']['primary'].get('closed_verified')
+        if ((child['orders']['primary'].get('closed_verified') or previous)
                 and (quantity < market.min_size or quantity % market.size_step or quantity * price < market.min_quote)):
-            child.update(status='ATTENTION', reason='confirmed maker quantity outside hedge size or notional minimum')
-            self._save(child, 'partial_hedge_below_minimum')
+            child.update(status='ATTENTION', reason='confirmed residual outside hedge size or notional minimum'
+                         if previous else 'confirmed maker quantity outside hedge size or notional minimum')
+            self._save(child, 'hedge_residual_below_minimum' if previous else 'partial_hedge_below_minimum')
             return False
         market.validate(quantity, price)
         if independent(state['intent']['stepwise']):
             price = self._hedge_price(child, market, quantity, side, price)
             market.validate(quantity, price)
-        reserved = [dict(quantity=c['intent']['quantity'], price=c['intent']['hedge_price'])
-                    for c in state['children'] if 'hedge' in c['orders']]
-        check_remaining_budget(self.hedge.authority, quantity, price, reserved, depth_price=price)
+        from .execution_failure import refusal_stage
+        with refusal_stage('reservation'):
+            check_remaining_budget(self.hedge.authority, quantity, price, self._reserved_orders(state, 'hedge'),
+                                   depth_price=price)
         reference = (book.sides['bids'][0][0] + book.sides['asks'][0][0]) / 2
         child['intent'].update(hedge_price=str(price), hedge_reference=str(reference))
         child['before_submit_hedge_vwap']=str(depth['vwap'])
@@ -399,15 +475,26 @@ class StepwiseWorker(Worker):
     def _hedge_price(self, child, market, quantity, side, executable):
         return market.market_ioc_price(quantity,side,executable)
 
+    @staticmethod
+    def _hedge_due(child):
+        if 'hedge_attempts' not in child:  # exit orders retain their separate retry contract
+            return number(child['primary_filled'], True)
+        return exact_sum((number(child['primary_filled']), number(child['hedge_filled']).copy_negate()))
+
     async def _observe_hedge(self, state):
         child = state['children'][-1]
-        complete = await self._observe(child, 'hedge')
-        if independent(state['intent']['stepwise']) and not complete and number(child['hedge_filled'])>0:
+        entry = 'hedge_attempts' in child
+        complete = child['orders']['hedge'].get('settled') or await self._observe(child, 'hedge')
+        if not entry and independent(state['intent']['stepwise']) and not complete and number(child['hedge_filled'])>0:
             child.update(status='ATTENTION',reason='partial IOC; no additional hedge or resubmit')
             self._save(child,'failure_requires_attention')
         if not complete or state['status'] in ('ATTENTION', 'UNKNOWN'):
             return
         await self._owned_baseline(state)
+        if entry and self._hedge_due(child):
+            if self._refresh_hedge(state, child, self.hedge_snapshot):
+                await self._submit(child, 'hedge')
+            return
         child.update(status='COMPLETED_CONFIRMED', phase='COMPLETE')
         if child.get('entry_hedge_vwap') and child.get('before_submit_hedge_vwap'):
             fills=child['fills']
@@ -486,10 +573,11 @@ class StepwiseWorker(Worker):
         parent = self._parent
         intent = child['intent']
         primary = label == 'primary'
+        role = label if primary else hedge_attempt_role(len(child.get('hedge_attempts', ())))
         side = intent['side'] if primary else ('sell' if intent['side'] == 'buy' else 'buy')
         return Order(
-            client_id(parent['scope'], parent['intent']['id'], child['step'], label),
-            side, number(intent['quantity'] if primary else child['primary_filled'], True),
+            client_id(parent['scope'], parent['intent']['id'], child['step'], role),
+            side, number(intent['quantity'], True) if primary else self._hedge_due(child),
             number(intent[label + '_price'], True),
             number(intent[label + '_reference'], True),
             'LIMIT' if primary else 'MARKET',

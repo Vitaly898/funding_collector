@@ -147,7 +147,7 @@ def test_worker_waits_then_cancels_when_mid_spread_drops_and_hedges_partial(tmp_
     checks = [json.loads(record.message) for record in caplog.records
               if '"entry_spread_check"' in record.message]
     assert [row['reason_code'] for row in checks] == [
-        'below_threshold', 'maker_quote_ready', 'below_threshold',
+        'below_threshold', 'maker_quote_ready',
     ]
     assert [Decimal(row['spread_bps']) for row in checks[:2]] == [Decimal('49'), Decimal('50')]
     assert all(row['minimum_bps']=='50' for row in checks)

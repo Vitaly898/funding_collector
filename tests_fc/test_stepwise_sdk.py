@@ -65,6 +65,79 @@ def moving_maker_factory(spec,secret):
     return bridge,book
 
 
+def partial_ioc_factory(spec, secret):
+    bridge, snapshot = factory(spec, secret)
+    if spec.stepwise['role'] != 'hedge':
+        return bridge, snapshot
+    api = bridge.signer.order_api
+    inactive, trades = api.account_inactive_orders, api.trades
+    submit, status = bridge.submit, bridge.order_status
+    first_client = None
+    missing_once = True
+
+    async def lost_first_ack(order):
+        nonlocal first_client
+        ack = await submit(order)
+        if first_client is None:
+            first_client = order.client_id
+            bridge.ledger.status(first_client, 'UNKNOWN')
+            return dict(status='UNKNOWN', filled_base=None)
+        return ack
+
+    async def delayed_lookup(ident):
+        nonlocal missing_once
+        if missing_once and ident == first_client:
+            missing_once = False
+            return dict(status='UNKNOWN', filled_base=None)
+        return await status(ident)
+
+    async def inactive_orders(**kwargs):
+        response = await inactive(**kwargs)
+        first = response.orders[0]
+        first.status = 'canceled-too-much-slippage'
+        first.filled_base_amount = '.01'
+        return response
+
+    async def order_trades(**kwargs):
+        response = await trades(**kwargs)
+        if kwargs['order_index'] == 1:
+            trade = response.trades[0]
+            trade.size = '.01'
+            trade.usd_amount = str(D(trade.price) * D(trade.size))
+        return response
+
+    api.account_inactive_orders, api.trades = inactive_orders, order_trades
+    bridge.submit, bridge.order_status = lost_first_ack, delayed_lookup
+    return bridge, snapshot
+
+
+def test_service_completes_partial_ioc_through_signer_and_adapter(tmp_path):
+    config, keys = configuration(tmp_path, HL, 'lighter-core-mainnet')
+    config['intent']['stepwise'] = dict(mode='DN_PRIVATE_INDEPENDENT_V1',
+                                       total_target='.04', per_order_step='.02', maker_timeout_seconds=60)
+    service = LiveService(tmp_path/'private', public_reader=reader,
+                          session_factory=lambda v, s: SignerSession(v, s, factory=partial_ioc_factory))
+    try:
+        service.configure(config)
+        for leg, key in enumerate(keys):
+            service.setup(leg, key, PASSWORD)
+        service.check([PASSWORD]*2)
+        service.start([PASSWORD]*2, 'ARM EXACT SCOPED ORDERS')
+        deadline = time.monotonic() + 30
+        while service.status()['running'] and time.monotonic() < deadline:
+            time.sleep(.05)
+        state = service.status()['state']
+        assert state['status'] == 'COMPLETED_CONFIRMED', state
+        assert [D(f['quantity']) for f in state['fills']['hedge']] == [D('.01'), D('.01'), D('.02')]
+        assert D(state['residual_base']) == 0
+        with sqlite3.connect(service.root/'signer-1'/'orders.sqlite3') as db:
+            sent = [json.loads(row[0]) for row in db.execute('SELECT request FROM orders ORDER BY rowid')]
+        assert [D(r['quantity']) for r in sent] == [D('.02'), D('.01'), D('.02')]
+        assert len({r['client_id'] for r in sent}) == 3
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize('pair,independent',[
     ((HL,'lighter-core-mainnet'),False), ((HL,'lighter-rh-mainnet'),False),
     ((ENT,ASTER),False), ((HL,EXT),False),
@@ -114,12 +187,13 @@ def test_six_default_actual_sdk_adapters_two_step_worker(tmp_path,pair,independe
                         assert order['kind']==('LIMIT' if n==0 else 'MARKET')
                         if n==1:
                             assert order['side']!=c['intent']['side']
-                            # Regression: hedge cannot be capped at the last visible level.
-                            if order['side']=='buy':
-                                ask=D('3012') if pair[1]==EXT else D('3001')
-                                assert D(order['price'])>ask
-                            else:
-                                assert D(order['price'])<3010
+                            # The venue defines the wire protection; Lighter uses the
+                            # executable level itself rather than a wider synthetic limit.
+                            market, book, _ = reader(service._config.specs[n])
+                            quantity = D(order['quantity'])
+                            depth = book.walk(order['side'], quantity, time.time(), 3)
+                            assert D(order['price']) == market.market_ioc_price(
+                                quantity, order['side'], depth['worst_price'])
         assert state['analytics']['primary']['average_price'] is not None
         assert state['analytics']['hedge']['realized_pnl'] is None
     finally:service.close()

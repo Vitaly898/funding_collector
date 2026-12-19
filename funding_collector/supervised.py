@@ -174,6 +174,27 @@ def public_snapshot(spec):
     return adapter.snapshot(spec.symbol)
 
 
+def _pending_entry_order(config):
+    """Rearming may resume observation of this write-ahead order; it cannot free a reservation."""
+    spec = config.specs[0]
+    path = Path(spec.journal).parent / 'worker' / 'orders.sqlite3'
+    if path.is_symlink() or not path.is_file():
+        return None
+    from contextlib import closing
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
+        row = db.execute('SELECT data FROM tasks WHERE id=?', (config.intent['id'],)).fetchone()
+    if not row:
+        return None
+    state = json.loads(row[0])
+    if (state['intent'] != config.intent or state['scope'] != spec.stepwise['scope']
+            or state['status'] != 'RUNNING' or not state['children']):
+        return None
+    for leg, role in enumerate(('primary', 'hedge')):
+        if state['phase'] == role.upper() + '_PENDING':
+            return leg, state['children'][-1]['orders'][role]['client_id']
+    return None
+
+
 def validate_public(c, *, reader=None):
     from types import SimpleNamespace
     from .signer_session import validate_snapshot
@@ -214,13 +235,27 @@ def validate_public(c, *, reader=None):
                         if (Path(spec.journal)/'orders.sqlite3').exists() else [] for spec in c.specs]
         from .stepwise import timed_maker
         timed = timed_maker(c.intent['stepwise'])
-        if not timed and len(reservations[0]) != len(reservations[1]):
-            raise Reject('paired journal requires reconciliation before preflight')
-        if any(status in ('PENDING', 'UNKNOWN') for rows in reservations for _, _, status in rows):
-            raise Reject('unresolved reservation remains consumed')
+        # A resumed observer reads the same reserved order first. Checks for a
+        # prospective maker would otherwise block reconciliation of a partial IOC.
+        pending = _pending_entry_order(c) if any(reservations) else None
+        observing = False
+        if pending is not None:
+            leg, client_id = pending
+            rows = reservations[leg]
+            observing = bool(rows) and rows[-1][0] == client_id
+        for leg, rows in enumerate(reservations):
+            for ident, _, status in rows:
+                if status in ('PENDING', 'UNKNOWN') and not (observing and pending == (leg, ident)):
+                    raise Reject('unresolved reservation remains consumed')
+        if not timed and not observing and len(reservations[0]) != len(reservations[1]):
+            from .domain import exact_sum
+            totals = [exact_sum(q for _, q in read_stepwise_reservations(spec, settled=True))
+                      for spec in c.specs]
+            if totals[0] != totals[1]:
+                raise Reject('paired journal requires reconciliation before preflight')
         plan = quantities(c.intent['stepwise'], markets)
         index = len(reservations[0])
-        if index < len(plan):
+        if not observing and index < len(plan):
             quantity = plan[index]
             quote = price_step(c.intent['stepwise'], c.intent['side'], quantity, *samples)
             for n, (spec, sample, rows) in enumerate(zip(c.specs, samples, reservations)):

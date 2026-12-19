@@ -16,7 +16,10 @@ def test_stepwise_sigkill_recovery_no_duplicate_children_or_orders(tmp_path,stag
     assert recovered.returncode==0,recovered.stderr
     row=json.loads(recovered.stdout)
     if stage in ('PRIMARY_PENDING','HEDGE_PENDING'):
-        assert row['state']['status']=='UNKNOWN'
+        if stage == 'HEDGE_PENDING':
+            assert row['state']['status']=='RUNNING' and row['state']['phase']=='HEDGE_PENDING'
+        else:
+            assert row['state']['status']=='UNKNOWN'
         assert row['hedge_calls']==0
     else:
         assert row['state']['status']=='COMPLETED_CONFIRMED',row

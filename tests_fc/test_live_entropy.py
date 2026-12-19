@@ -183,6 +183,31 @@ class EntropyPrivateTests(unittest.TestCase):
                     tx=json.loads(s.tx_api.send_tx.call_args.kwargs['tx_info'])
                     self.assertEqual((tx['AccountIndex'],tx['ApiKeyIndex'],tx['MarketIndex'],tx['BaseAmount'],tx['Price']),
                                      (123,4,1,1000,15990))
+                    from tests_fc.test_ioc_settlement import observed_ioc_settlement
+                    # Core and RH return base quantities here, not signed integer lots.
+                    s.order_api.account_active_orders=AsyncMock(return_value=NS(code=200, orders=[]))
+                    terminal = NS(client_order_index=kw['client_order_index'], order_index=7, owner_account_index=123,
+                                  market_index=1, status='canceled-not-enough-liquidity')
+                    s.order_api.account_inactive_orders=AsyncMock(return_value=NS(code=200, next_cursor=None, orders=[terminal]))
+                    trade = NS(trade_id=9, market_id=1, ask_account_id=123, ask_id=7, bid_account_id=321, bid_id=8,
+                               is_maker_ask=False, size='.4', price='160', usd_amount='64', taker_fee=0, integrator_taker_fee=0)
+                    for reported, trades, expected in (
+                        ('.4', [], (0, False)),  # trade history lags filled_base_amount
+                        ('.4', [trade], (Decimal('.4'), True)),
+                        ('0.0000', [], (0, True)),
+                        ('-.4', [], (0, False)),
+                    ):
+                        with self.subTest(deployment=deployment, filled_base_amount=reported, trades=len(trades)):
+                            terminal.filled_base_amount = reported
+                            s.order_api.trades = AsyncMock(return_value=NS(code=200, next_cursor=None, trades=trades))
+                            self.assertEqual(await observed_ioc_settlement(counter, order), expected)
+                    terminal.filled_base_amount = None
+                    with self.assertRaises(Reject):
+                        await counter.order_status(order.client_id)
+                    terminal.filled_base_amount = '0'
+                    s.order_api.trades.return_value = NS(code=200, next_cursor=None, trades=None)
+                    with self.assertRaises(Reject):
+                        await observed_ioc_settlement(counter, order)
                 finally:
                     for bridge in bridges:bridge.close()
                     for s in signers:await s.close()

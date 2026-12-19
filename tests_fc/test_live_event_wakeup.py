@@ -18,8 +18,11 @@ def until(predicate, seconds=2):
 
 def test_event_wakes_real_stepwise_worker_but_partial_fill_cannot_hedge(tmp_path):
     sessions=[]
+    canceled=[]
+    async def cancel(cid):
+        canceled.append(cid)
     def factory(v,s):
-        value=Session(v,s);sessions.append(value);return value
+        value=Session(v,s);value.cancel_maker=cancel;sessions.append(value);return value
     def reader(spec):return sample(asset=spec.asset_id)
     raw=config()
     raw.update(version=2,poll_seconds=10,intent=dict(id='event-driven',quantity='.2',side='buy',
@@ -36,7 +39,7 @@ def test_event_wakes_real_stepwise_worker_but_partial_fill_cannot_hedge(tmp_path
         assert getattr(p,'wake_event',None) is not None
         p.fraction=D('.5');p.wake_event.set()
         until(lambda:D(service.status()['state']['primary_filled'])==D('.05'))
-        assert not h.calls
+        assert canceled==[p.calls[0].client_id] and not h.calls
         p.fraction=D(1);p.result='filled';start=time.monotonic();p.wake_event.set()
         until(lambda:len(h.calls)==1)
         assert time.monotonic()-start<2

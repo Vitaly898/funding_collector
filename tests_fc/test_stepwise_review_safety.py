@@ -142,6 +142,55 @@ def test_preflight_includes_consumed_counter_reservations(tmp_path, status):
 
 
 
+@pytest.mark.parametrize('same_attempt', [True, False])
+@pytest.mark.parametrize('retry', [False, True])
+def test_preflight_resume_unknown_hedge_requires_matching_worker_journal(tmp_path, same_attempt, retry):
+    from contextlib import closing
+    from funding_collector.stepwise import INDEPENDENT
+    from funding_collector.stepwise_worker import StepwiseWorker
+    from funding_collector.supervised import validate_public
+    from tests_fc.test_stepwise_entry import Venue
+
+    raw = config()
+    entry_policy = policy() if retry else dict(mode=INDEPENDENT, total_target='.2', per_order_step='.1', maker_timeout_seconds=60)
+    raw.update(version=2, intent=dict(id='resume', quantity='.2', side='buy', stepwise=entry_policy))
+    path = tmp_path / 'public.json'
+    path.write_text(json.dumps(raw))
+    root = tmp_path / 'private'
+    c = load_config(path, root)
+    books = (sample(), sample('102', '103', asset=0))
+    p, h = [Venue(spec.identity, book) for spec, book in zip(c.specs, books)]
+    for venue, spec in zip((p, h), c.specs):
+        venue.authority = spec.authority()
+    from tests_fc.test_mvp_hedge_completion import Exchange
+    hedges = Exchange(h)
+    with StepwiseWorker(root/'worker', p, h, snapshots=lambda: books) as worker:
+        worker.add(c.intent)
+        worker.arm('ARM EXACT SCOPED ORDERS', lifetime=60)
+        asyncio.run(worker.tick('resume'))
+        p.done.add(p.calls[0].client_id)
+        assert asyncio.run(worker.tick('resume'))['phase'] == 'HEDGE_PENDING'
+        if retry:
+            hedges.record(h.calls[0], 'canceled', '.06')
+            asyncio.run(worker.tick('resume'))
+            assert [o.quantity for o in h.calls] == [D('.1'), D('.04')]
+    for spec, calls in zip(c.specs, (p.calls, h.calls)):
+        with closing(OrderLedger(spec.journal, spec.identity)) as signer:
+            signer.bind_budget(stepwise_budget(spec), guard=lambda _: None)
+            for nonce, order in enumerate(calls, 1):
+                pending = order is h.calls[-1]
+                if pending and not same_attempt:
+                    order = replace(order, client_id='0x' + '99' * 16)
+                signer.reserve(order, nonce)
+                signer.status(order.client_id, 'UNKNOWN' if pending else 'ACK_ONLY')
+    reader = lambda spec: books[c.specs.index(spec)]
+    if same_attempt:
+        validate_public(c, reader=reader)
+    else:
+        with pytest.raises(Reject, match='unresolved reservation'):
+            validate_public(c, reader=reader)
+
+
 def test_cli_v2_unlock_refuses_before_custody_or_signers(tmp_path, monkeypatch, capsys):
     from funding_collector import supervised
     c = parsed(tmp_path)

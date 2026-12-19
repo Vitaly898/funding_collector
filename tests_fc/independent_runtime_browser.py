@@ -87,7 +87,7 @@ def main():
                     for n,symbol in enumerate(('XRP','DOGE')):
                         expect(page.locator(f'#pair-select-{n} option[value={symbol}]')).to_be_enabled()
                         page.locator(f'#pair-select-{n}').select_option(symbol)
-                     page.locator('#config [name=notional_usd]').fill('120.44');page.locator('#config [name=order_notional_usd]').fill('60.22')
+                    page.locator('#config [name=notional_usd]').fill('120.44');page.locator('#config [name=order_notional_usd]').fill('60.22')
                     page.locator('#config [name=label]').fill('new-independent')
                     page.locator('#quote').click();expect(page.locator('#save-config')).to_be_enabled()
                     with page.expect_response('**/api/live/configure') as response:page.locator('#save-config').click()

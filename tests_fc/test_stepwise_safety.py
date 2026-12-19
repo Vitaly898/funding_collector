@@ -5,8 +5,8 @@ import pytest
 from tests_fc.test_stepwise_entry import venues,policy
 from funding_collector.stepwise_worker import StepwiseWorker
 
-@pytest.mark.parametrize('outcome',['UNKNOWN','partial_ioc'])
-def test_child_terminal_reason_projects_to_parent(tmp_path,outcome):
+@pytest.mark.parametrize('outcome',['UNKNOWN','partial_without_reported_total'])
+def test_unverified_hedge_reason_projects_to_parent_without_retry(tmp_path,outcome):
  p,h=venues();intent=dict(id='reason',quantity='.2',side='buy',stepwise=policy())
  async def run():
   with StepwiseWorker(tmp_path,p,h,snapshots=lambda:(p.sample,h.sample)) as w:
@@ -18,7 +18,7 @@ def test_child_terminal_reason_projects_to_parent(tmp_path,outcome):
     async def canceled(c):return dict(status='canceled',order_id=c)
     h.order_status=canceled
    state=await w.tick('reason')
-   assert state['status'] in ('UNKNOWN','ATTENTION')
+   assert state['status']=='RUNNING' and state['phase']=='HEDGE_PENDING'
    assert state.get('reason')==state['children'][0]['reason']
    assert state.get('reason')
    await w.tick('reason');assert len(p.calls)==len(h.calls)==1

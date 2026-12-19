@@ -13,8 +13,23 @@ from tests_fc.stepwise_sdk_probe import ENT, configuration, factory, reader
 from tests_fc.test_supervised import PASSWORD
 
 
+def timeout_reader(spec):
+    market, book, metadata = reader(spec)
+    if spec.stepwise and spec.stepwise['intent_id'] == 'lost-status' and spec.stepwise['role'] == 'primary':
+        # SELL spread vs the peer mid 3011 is -3.32 bps; only the relaxed
+        # stage may enter. The default 3000 mid would never reach -10 bps.
+        from funding_collector.domain import Book
+        book = Book({side: [dict(price=price, remaining_base_amount='100')]
+                     for side, price in [('bids', '3009'), ('asks', '3011')]}, time.time())
+    return market, book, metadata
+
+
 def timeout_factory(spec, secret):
     bridge,snapshot=factory(spec,secret)
+    if spec.stepwise['intent_id'] == 'lost-status':
+        from funding_collector import supervised
+        supervised.public_snapshot = timeout_reader
+        snapshot = lambda: timeout_reader(spec)
     if spec.stepwise['role']=='hedge':
         return bridge,snapshot
     places=[]
@@ -92,7 +107,7 @@ def test_cancel_zero_then_partial_before_replacement(tmp_path,monkeypatch,ident)
             state['entry_started_at']=time.time()-421
             worker._save(state)
         monkeypatch.setattr(StepwiseWorker,'add',start_in_final_tier)
-    service=LiveService(tmp_path/'private',session_factory=lambda v,s:SignerSession(v,s,factory=timeout_factory),public_reader=reader)
+    service=LiveService(tmp_path/'private',session_factory=lambda v,s:SignerSession(v,s,factory=timeout_factory),public_reader=timeout_reader)
     try:
         service.configure(c)
         for n,key in enumerate(keys):

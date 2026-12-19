@@ -4,7 +4,7 @@ Local filters are defense in depth, NOT protocol permissions. Dedicated agents
 and separately funded owners remain required. No approvals/transfer API exists.
 """
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 import fcntl
 import json
@@ -12,7 +12,7 @@ import os
 import re
 import sqlite3
 import time
-from .domain import Reject, number, exact_sum
+from .domain import DECIMAL_REPRESENTATION_LIMIT, Reject, number, exact_sum
 
 DEPLOYMENTS = {'hyperliquid-mainnet-native': ('https://api.hyperliquid.xyz', None),
                'entropy-mainnet-io': ('https://api.hyperliquid.xyz', None),
@@ -146,6 +146,29 @@ class Authority:
             raise Reject('explicit reference/protection slippage exceeded')
 
 
+def check_reservation_budget(budget, quantity, price, requests, *, settled=None):
+    """Charge all prior write-ahead requests, or the guard's proven timed settlement."""
+    if settled is not None:
+        from .stepwise import INDEPENDENT
+        used = number(settled)
+        if (budget.get('mode') != INDEPENDENT or not re.fullmatch(r'[0-9a-f]{64}', budget['grant_id'])
+                or used < 0):
+            raise Reject('invalid settled reservation budget')
+    else:
+        if len(requests) >= budget['max_orders']:
+            raise Reject('durable aggregate quantity/notional/order budget exceeded')
+        used = exact_sum(number(row['quantity'], True) for row in requests)
+    if exact_sum((used, quantity)) > number(budget['total_quantity'], True):
+        raise Reject('durable aggregate quantity/notional/order budget exceeded')
+    if 'total_notional' in budget:
+        with localcontext() as ctx:
+            ctx.prec = 2 * DECIMAL_REPRESENTATION_LIMIT
+            ctx.traps[Inexact] = True
+            spent = [number(row['quantity'], True) * number(row['price'], True) for row in requests]
+            if exact_sum([*spent, quantity * price]) > number(budget['total_notional'], True):
+                raise Reject('durable aggregate quantity/notional/order budget exceeded')
+
+
 class OrderLedger:
     """Write-ahead duplicate barrier + nonce audit, one local writer per scope.
 
@@ -164,6 +187,7 @@ class OrderLedger:
         except BlockingIOError:
             os.close(self.lock_fd);raise Reject('signer journal already owned') from None
         dbpath=root/'orders.sqlite3'
+        self.path=dbpath
         if dbpath.is_symlink():
             self.close();raise Reject('symlink journal refused')
         fd=os.open(dbpath,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600);os.close(fd)
@@ -183,7 +207,17 @@ class OrderLedger:
     def bind_nonce_history(self, root):
         from .operation_history import NonceHistory
         if self.nonce_history is not None:raise Reject('nonce history already bound')
-        self.nonce_history=NonceHistory(root,self.identity)
+        history=NonceHistory(root,self.identity)
+        try:
+            # A pre-existing fixed-plan journal may live inside live-strategies
+            # rather than directly under the shared account history root. Adopt
+            # its original high-water mark, reserved IDs and wire mappings too.
+            with history.db:
+                history._import(history._read_evidence(self.path))
+        except BaseException:
+            history.close()
+            raise
+        self.nonce_history=history
 
     def client_index(self, ident):
         if self.nonce_history is None:raise Reject('shared nonce history required')
@@ -223,21 +257,15 @@ class OrderLedger:
             budget = getattr(self, 'budget', None)
             if budget and re.fullmatch(r'[0-9a-f]{64}', budget['grant_id']) and not callable(getattr(self, 'guard', None)):
                 raise Reject('saved versioned grant requires identical guarded rebind')
-            settled=self.guard(order) if getattr(self,'guard',None) else None
-            if budget:
-                rows=[json.loads(r[0]) for r in self.db.execute('SELECT request FROM orders')]
-                quantity=exact_sum([number(r['quantity'],True) for r in rows]+[order.quantity])
-                notional=sum((number(r['quantity'],True)*number(r['price'],True) for r in rows),Decimal(0))+order.quantity*order.price
-                replacement = settled is not None and budget.get('mode')=='DN_PRIVATE_INDEPENDENT_V1'
-                if replacement:
-                    quantity=exact_sum((number(settled),order.quantity))
-                if ((not replacement and len(rows)+1>budget['max_orders']) or quantity>number(budget['total_quantity'],True)
-                        or ('total_notional' in budget and notional>number(budget['total_notional'],True))):
-                    raise Reject('durable aggregate quantity/notional/order budget exceeded')
             if self.db.execute('SELECT 1 FROM orders WHERE id=?',(order.client_id,)).fetchone():
                 raise Reject('client id already reserved; reconcile, never blind resubmit')
             if self.db.execute("SELECT 1 FROM orders WHERE status IN ('PENDING','UNKNOWN')").fetchone():
                 raise Reject('unresolved signer outcome blocks new IDs; reconcile first')
+            settled=self.guard(order) if getattr(self,'guard',None) else None
+            if budget:
+                requests = [] if settled is not None else [
+                    json.loads(raw) for raw, in self.db.execute('SELECT request FROM orders')]
+                check_reservation_budget(budget, order.quantity, order.price, requests, settled=settled)
             last=self.db.execute('SELECT nonce FROM scope WHERE id=1').fetchone()[0]
             if not monotonic and nonce<=last:
                 raise Reject('nonce reused/regressed; reconcile before signing')

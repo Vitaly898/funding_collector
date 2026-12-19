@@ -166,7 +166,7 @@ class AsterPrivate:
             oid=self._bind_ack(raw,client_id)
             if raw.get('status') not in ('NEW','PARTIALLY_FILLED','FILLED','CANCELED','EXPIRED','REJECTED'):raise Reject('unknown order status')
             self.ledger.status(client_id,'ACK_ONLY')
-            filled = raw.get('executedQty') if raw['status'] in ('CANCELED','EXPIRED','REJECTED') else None
+            filled = raw.get('executedQty') if raw['status'] in ('FILLED','CANCELED','EXPIRED','REJECTED') else None
             return dict(status=raw['status'],order_id=oid,filled_base=filled)
         except Reject:return dict(status='UNKNOWN',filled_base=None)
 

@@ -19,9 +19,9 @@ import time
 from types import SimpleNamespace
 from .domain import Reject, number, exact_sum
 from .execution_failure import refusal_stage, exception_failure, validate_failure, validate_submit_ack, ExecutionRefusal
-from .live import Authority, FEE_CURRENCY, Order
+from .live import Authority, FEE_CURRENCY, Order, check_reservation_budget
 from .stepwise import timed_maker, remaining_step, independent, maker_terminal, POST_ONLY_REJECTIONS, MAKER_OPEN
-from .stepwise import UnsentMakerQuoteMoved, requotable_maker
+from .stepwise import UnsentMakerQuoteMoved, requotable_maker, ioc_settled
 from .keystore import MAX_SECRET_BYTES, _decode_secret
 
 ACK='ARM EXACT SCOPED ORDERS'
@@ -168,6 +168,24 @@ def validate_read_result(method, value, *, optional_fees=False):
     return [dict(row) for row in value]
 
 
+def _entry_hedge_ioc(spec, request):
+    return ('exit_spread' not in spec.stepwise and not spec.stepwise.get('exit_ioc_retry')
+            and spec.stepwise.get('role') == 'hedge'
+            and request['kind'] == 'MARKET' and request['reduce_only'] == 'False')
+
+
+def _closed_maker(spec, request, status, total):
+    if request['kind'] != 'LIMIT' or not maker_terminal(status):
+        return False
+    if timed_maker(spec.stepwise['policy']):
+        return True
+    # Fixed plans permit covering a confirmed maker fill, but do not grant
+    # zero-fill maker replacement or release its original reservation.
+    return (spec.stepwise.get('role') == 'primary' and 'exit_spread' not in spec.stepwise
+            and request['reduce_only'] == 'False' and total > 0
+            and status not in POST_ONLY_REJECTIONS and status != 'rejected')
+
+
 class StepwiseFillProof:
     """Child-owned authenticated observations, bound to the exact reserved grant.
 
@@ -230,21 +248,27 @@ class StepwiseFillProof:
             return status
 
     def status(self, ident, status):
-        row = self.db.execute('SELECT request,status FROM orders WHERE id=?', (ident,)).fetchone()
+        row = self.db.execute('SELECT request FROM orders WHERE id=?', (ident,)).fetchone()
         if row is None: raise Reject('status outside reserved child scope')
         old = self.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?', (ident,)).fetchone()
-        if (not old and row[1] in ('PENDING','UNKNOWN','REJECTED')
-                and status['status']=='UNKNOWN' and status.get('order_id') is None):
-            # No exchange identity to bind yet. The durable rejected reservation
-            # still blocks replacement until we record terminal status AND trades.
+        missing_identity = status['status']=='UNKNOWN' and status.get('order_id') is None
+        if not old and missing_identity:
+            # No exchange identity to bind yet. The durable reservation still
+            # blocks replacement until we record terminal status AND trades.
             return
         e: dict = json.loads(old[0]) if old else dict(grant=self.grant, request=row[0], trades={}, invalid=False)
         oid = status.get('order_id')
         oid = str(oid) if oid is not None else None
+        if missing_identity:
+            # A missing lookup is not a new identity. Preserve any authenticated
+            # ID and trades for reconciliation; UNKNOWN never settles an order.
+            oid = e.get('order_id')
+        # Older journals could persist a first UNKNOWN lookup without an ID.
+        unbound = e.get('order_id') is None and e.get('status')=='unknown' and not e['trades'] and not e.get('confirmed')
         filled = status.get('filled_base')
         filled = str(number(filled)) if filled is not None else None
         if (e['grant'] != self.grant or e['request'] != row[0]
-                or ('order_id' in e and e['order_id'] != oid)
+                or ('order_id' in e and e['order_id'] != oid and not unbound)
                 or (filled is not None and (number(filled) < exact_sum(number(f['quantity']) for f in e['trades'].values())
                                             or number(filled) > number(json.loads(row[0])['quantity'])))):
             e['invalid'] = True
@@ -281,11 +305,12 @@ class StepwiseFillProof:
             complete = e['status'] == 'filled' and total == target
             if complete and reported is not None and number(reported) != target:
                 raise Reject('status/trade conservation mismatch')
-            if (timed_maker(self.spec.stepwise['policy']) and request['kind']=='LIMIT'
-                    and maker_terminal(e['status'])):
+            if _closed_maker(self.spec, request, e['status'], total):
                 if e['status'] in POST_ONLY_REJECTIONS and total != 0:
                     raise Reject('post-only rejection conflicts with trades')
                 complete = reported is not None and total == number(reported)
+            if _entry_hedge_ioc(self.spec, request):
+                complete = ioc_settled(e['status'], reported, total, target)
             if self.spec.stepwise.get('exit_ioc_retry'):
                 from .spread_exit import zero_exit_ioc
                 complete=complete or zero_exit_ioc(self.spec.stepwise,request,e['status'],reported,total)
@@ -318,12 +343,15 @@ def require_stepwise_fill_proof(db, spec, ident, request, *, allow_closed=False)
             return number('0')
         raise Reject('child lacks exact authenticated full-fill proof')
     total = exact_sum(number(f['quantity'], True) for f in e['trades'].values())
+    if allow_closed and _entry_hedge_ioc(spec, request):
+        if not ioc_settled(e['status'], e['filled_base'], total, number(request['quantity'], True)):
+            raise Reject('child lacks terminal IOC fill proof')
+        return total
     if allow_closed and spec.stepwise.get('exit_ioc_retry'):
         from .spread_exit import zero_exit_ioc
         if zero_exit_ioc(spec.stepwise,request,e['status'],e['filled_base'],total):
             return total
-    if (allow_closed and timed_maker(spec.stepwise['policy']) and request['kind']=='LIMIT'
-            and maker_terminal(e['status'])
+    if (allow_closed and _closed_maker(spec, request, e['status'], total)
             and (e['status'] not in POST_ONLY_REJECTIONS or total == 0)
             and e['filled_base'] is not None and total == number(e['filled_base']) and total <= number(request['quantity'],True)):
         return total
@@ -432,12 +460,17 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                                     raise Reject('maker quote no longer meets fresh hedge bound')
                         settled = validate_timed_reservation(spec,bridge.ledger,order)
                     else:
-                        step = validate_stepwise_order(spec,bridge,own,counter,order)
-                        validate_stepwise_reservation(spec, bridge.ledger, own, counter, order, step)
+                        validate_stepwise_reservation(spec, bridge.ledger, own, counter, order)
                     validate_snapshot(bridge,own,order,stepwise_spec=spec)
                     bridge.authority.check(spec.identity,spec.symbol,spec.asset_id,order)
                     return settled
                 bridge.ledger.bind_budget(stepwise_budget(spec),guard=grant_guard)
+                if (spec.stepwise['role'] == 'primary' and not independent(spec.stepwise['policy'])
+                        and getattr(bridge.ledger, 'nonce_history', None) is None):
+                    # The adapters reserve cancel nonces through this same account/key
+                    # history. Fixed-plan limits and every original order stay bound.
+                    from .operation_history import account_history_root
+                    bridge.ledger.bind_nonce_history(account_history_root(spec.journal))
                 proof = StepwiseFillProof(spec, bridge.ledger)
             stream_start=getattr(bridge,'start_order_stream',None)
             if not read_only and wake_event is not None and stream_start is not None:
@@ -486,7 +519,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                                 result=await apply_leverage(bridge,target)
                             leverage_ready=True
                     elif method=='cancel_maker':
-                        if not proof or not timed_maker(spec.stepwise['policy']) or (spec.stepwise['role']!='primary' and 'exit_spread' not in spec.stepwise):
+                        if not proof or (spec.stepwise['role']!='primary' and 'exit_spread' not in spec.stepwise):
                             raise Reject('maker cancellation outside grant')
                         row=bridge.ledger.db.execute('SELECT evidence FROM stepwise_fills WHERE id=?',(arg,)).fetchone()
                         if not row:raise Reject('unobserved maker')
@@ -494,6 +527,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         if (e['grant']!=proof.grant or e['invalid'] or e['status'] not in MAKER_OPEN
                                 or not e['order_id'] or e.get('cancel_requested') or json.loads(e['request'])['kind']!='LIMIT'):
                             raise Reject('cancel requires one known working maker')
+                        if not timed_maker(spec.stepwise['policy']) and not e['trades']:
+                            raise Reject('fixed-plan cancellation requires confirmed partial trades')
                         e['cancel_requested']=True
                         proof.save(arg,e)
                         try:
@@ -595,10 +630,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
     finally:conn.close()
 
 
-def validate_stepwise_order(spec, bridge, own, counter, order):
-    """Signer-side fresh pair-cost gate and exact deterministic child scope."""
-    from .stepwise import quantities,price_step,independent
-    from .stepwise_worker import client_id
+def _stepwise_plan(spec, own, counter):
+    from .stepwise import quantities
     g=spec.stepwise
     if not g:raise Reject('explicit stepwise grant required')
     if counter is None:
@@ -606,11 +639,18 @@ def validate_stepwise_order(spec, bridge, own, counter, order):
             raise Reject('fresh countervenue required outside directional hedge')
         # Fixed quantities come from the approved policy, validated against the
         # current hedge market only; never invent substitute maker metadata.
-        plan=quantities(g['policy'],(own[0],))
-    else:
-        counter_spec=g['counter'];cm=counter[0]
-        if (cm.symbol,cm.market_id)!=(counter_spec['symbol'],counter_spec['asset_id']):raise Reject('countervenue metadata identity changed')
-        plan=quantities(g['policy'],(own[0],cm))
+        return quantities(g['policy'],(own[0],))
+    counter_spec=g['counter'];cm=counter[0]
+    if (cm.symbol,cm.market_id)!=(counter_spec['symbol'],counter_spec['asset_id']):raise Reject('countervenue metadata identity changed')
+    return quantities(g['policy'],(own[0],cm))
+
+
+def validate_stepwise_order(spec, bridge, own, counter, order):
+    """Signer-side fresh pair-cost gate and exact deterministic fixed child scope."""
+    from .stepwise import price_step
+    from .stepwise_worker import client_id
+    g=spec.stepwise
+    plan = _stepwise_plan(spec, own, counter)
     # Derive the only eligible index rather than scanning a user-sized plan.
     if independent(g['policy']):
         count=bridge.ledger.db.execute('SELECT COUNT(*) FROM orders').fetchone()[0]
@@ -640,7 +680,18 @@ def paired_stepwise_spec(spec):
     return replace(SessionSpec(**data), stepwise=grant)
 
 
-def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confirmed=False, settled=False):
+def _settled_requests(db, spec, rows):
+    proven = []
+    for ident, request, status in rows:
+        if status in ('PENDING', 'UNKNOWN') or (status == 'REJECTED' and not timed_maker(spec.stepwise['policy'])):
+            raise Reject('unresolved paired reservation')
+        total = require_stepwise_fill_proof(db, spec, ident, request, allow_closed=True)
+        proven.append((ident, request, total))
+    return proven
+
+
+def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confirmed=False, settled=False,
+                               settled_requests=False):
     """Read only the exact bound counter journal; absence is NOT an empty grant."""
     import sqlite3
     from pathlib import Path
@@ -650,6 +701,7 @@ def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confi
         raise Reject('counter grant journal unavailable; no maker')
     db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)
     try:
+        db.execute('BEGIN')  # Requests, proof and grant must come from the same committed snapshot.
         scope = db.execute('SELECT value FROM scope WHERE id=1').fetchone()
         if not scope or json.loads(scope[0]) != list(spec.identity.nonce_scope):
             raise Reject('counter journal scope mismatch')
@@ -661,9 +713,9 @@ def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confi
             raise Reject('counter immutable grant mismatch')
         rows = [(ident, json.loads(raw), status) for ident, raw, status in
                 db.execute('SELECT id, request, status FROM orders ORDER BY rowid')]
-        if settled:
-            return [(ident, require_stepwise_fill_proof(db,spec,ident,request,allow_closed=True))
-                    for ident,request,_ in rows]
+        if settled or settled_requests:
+            proven = _settled_requests(db, spec, rows)
+            return proven if settled_requests else [(ident, qty) for ident, _, qty in proven]
         if require_confirmed:
             for ident, request, _ in rows: require_stepwise_fill_proof(db, spec, ident, request)
         return rows
@@ -671,79 +723,84 @@ def read_stepwise_reservations(spec, *, allow_unbound_empty=False, require_confi
         db.close()
 
 
+def _entry_sequence(spec, ledger, order):
+    """Replay each maker and all its IOC attempts inside the local reservation transaction."""
+    from .stepwise_worker import client_id, hedge_attempt_role
+    grant = spec.stepwise
+    own = _settled_requests(ledger.db, spec, (
+        (ident, json.loads(raw), status) for ident, raw, status in
+        ledger.db.execute('SELECT id,request,status FROM orders ORDER BY rowid')))
+    other = read_stepwise_reservations(paired_stepwise_spec(spec), settled_requests=True)
+    makers, hedges = (own, other) if grant['role'] == 'primary' else (other, own)
+    hedge_side = 'sell' if grant['side'] == 'buy' else 'buy'
+
+    def check(request, ident, step, role, quantity):
+        primary = role == 'primary'
+        if (ident != client_id(grant['scope'], grant['intent_id'], step, role)
+                or request['client_id'] != ident or number(request['quantity'], True) != quantity
+                or request['side'] != (grant['side'] if primary else hedge_side)
+                or request['kind'] != ('LIMIT' if primary else 'MARKET')
+                or str(request['reduce_only']) != 'False'):
+            raise Reject('order differs from proven maker/hedge quantity or scope')
+
+    filled = number('0')
+    hedge_index = 0
+    for step, (ident, request, maker_fill) in enumerate(makers):
+        check(request, ident, step, 'primary', remaining_step(grant['policy'], filled))
+        filled = exact_sum((filled, maker_fill))
+        remainder = maker_fill
+        attempt = 0
+        while remainder:
+            role = hedge_attempt_role(attempt)
+            if hedge_index == len(hedges):
+                if step != len(makers) - 1 or grant['role'] != 'hedge':
+                    raise Reject('previous maker not fully hedged')
+                check(vars(order), order.client_id, step, role, remainder)
+                return step, own, other
+            ident, request, hedge_fill = hedges[hedge_index]
+            check(request, ident, step, role, remainder)
+            remainder = exact_sum((remainder, hedge_fill.copy_negate()))
+            hedge_index += 1
+            attempt += 1
+    if hedge_index != len(hedges) or grant['role'] != 'primary':
+        raise Reject('no unique unhedged maker')
+    step = len(makers)
+    check(vars(order), order.client_id, step, 'primary', remaining_step(grant['policy'], filled))
+    return step, own, other
+
+
 def validate_timed_reservation(spec, ledger, order):
-    """Replay terminal maker attempts against their exact hedges under the reservation lock."""
-    from .stepwise_worker import client_id
-    g=spec.stepwise
-    own=[(ident,require_stepwise_fill_proof(ledger.db,spec,ident,json.loads(raw),allow_closed=True))
-         for ident,raw in ledger.db.execute('SELECT id,request FROM orders ORDER BY rowid')]
-    other=read_stepwise_reservations(paired_stepwise_spec(spec),settled=True)
-    primary=g['role']=='primary'
-    makers,hedges=(own,other) if primary else (other,own)
-    due=[]
-    for index,(ident,qty) in enumerate(makers):
-        if ident!=client_id(g['scope'],g['intent_id'],index,'primary'):
-            raise Reject('maker attempt identity mismatch')
-        if qty:
-            due.append((client_id(g['scope'],g['intent_id'],index,'hedge'),qty))
-    filled=exact_sum(q for _,q in makers)
+    _, own, _ = _entry_sequence(spec, ledger, order)
+    return exact_sum(q for _, _, q in own)
+
+
+def validate_stepwise_reservation(spec, ledger, own, counter, order, step=None):
+    """Fixed-plan grants still consume every reserved request and its original price."""
+    from .stepwise import check_remaining_budget, executable_depth
+    primary = spec.stepwise['role'] == 'primary'
     if primary:
-        if hedges!=due:raise Reject('previous maker not fully hedged')
-        ident=client_id(g['scope'],g['intent_id'],len(makers),'primary')
-        quantity=remaining_step(g['policy'],filled)
-        side=g['side']
+        planned_step = validate_stepwise_order(spec, SimpleNamespace(ledger=ledger), own, counter, order)
+        if step is not None and step != planned_step:
+            raise Reject('nonsequential paired reservation')
+        step = planned_step
     else:
-        if not due or hedges!=due[:-1]:raise Reject('no unique unhedged maker')
-        ident,quantity=due[-1]
-        side='sell' if g['side']=='buy' else 'buy'
-    if (order.client_id!=ident or order.quantity!=quantity or order.side!=side or order.reduce_only
-            or order.kind!=('LIMIT' if primary else 'MARKET')):
-        raise Reject('order differs from proven maker/hedge quantity or scope')
-    return exact_sum(q for _,q in own)
-
-
-def validate_stepwise_reservation(spec, ledger, own, counter, order, step):
-    """Called inside own BEGIN IMMEDIATE, before reserve/sign/send.
-
-    Both journals must already be bound. Hedge n requires fully confirmed primary n;
-    primary n requires exactly n fully confirmed predecessors on BOTH legs. Thus a
-    concurrent hedge cannot consume the checked remainder before primary n is
-    committed (and a second primary writer cannot acquire the owned ledger).
-    PENDING/UNKNOWN never free budget and block a new maker. No counter writer
-    is instantiated and no lock is dropped to read its committed observations.
-    """
-    from .stepwise import quantities, check_remaining_budget, independent, executable_depth
-    from .stepwise_worker import client_id
-    if counter is None and not independent(spec.stepwise['policy']) and (spec.stepwise['role']!='hedge'
-                            or spec.stepwise['policy'].get('pricing_rule') not in ('DIRECTIONAL_V1', 'OWN_VENUE_OFFSET_V1')):
-        raise Reject('fresh countervenue required outside directional hedge')
-    markets = (own[0],) if counter is None else (own[0], counter[0])
-    paired = paired_stepwise_spec(spec)
-    own_rows = [(ident, json.loads(raw), status) for ident, raw, status in
-                ledger.db.execute('SELECT id, request, status FROM orders')]
-    counter_rows = read_stepwise_reservations(paired, require_confirmed=True)
-    for ident, request, _ in own_rows:
-        require_stepwise_fill_proof(ledger.db, spec, ident, request)
-    primary = spec.stepwise['role']=='primary'
-    for leg, rows, count in ((spec, own_rows, step), (paired, counter_rows, step if primary else step+1)):
-        plan = quantities(leg.stepwise['policy'], markets)
-        expected = {client_id(leg.stepwise['scope'], leg.stepwise['intent_id'], n, leg.stepwise['role']): plan[n]
-                    for n in range(count)}
-        if len(rows)!=count or {ident for ident, _, _ in rows}!=set(expected):
-            raise Reject('nonsequential or ambiguous paired reservations')
-        side = leg.stepwise['side']
-        if leg.stepwise['role']=='hedge': side = 'sell' if side=='buy' else 'buy'
-        for ident, request, status in rows:
-            if (status in ('PENDING','UNKNOWN','REJECTED') or number(request['quantity'], True)!=expected[ident]
-                    or request['side']!=side or request['kind']!=('LIMIT' if leg.stepwise['role']=='primary' else 'MARKET')
-                    or request['reduce_only']!='False'):
-                raise Reject('unresolved or mismatched paired reservation')
+        _stepwise_plan(spec, own, counter)
+    expected, own_rows, counter_rows = _entry_sequence(spec, ledger, order)
+    if step is not None and step != expected:
+        raise Reject('nonsequential paired reservation')
     check_remaining_budget(spec.authority(), order.quantity, order.price, [r for _, r, _ in own_rows])
-    if primary and counter is not None:
-        side = 'sell' if order.side=='buy' else 'buy'
-        depth = executable_depth(spec.stepwise['policy'], counter[1], side, order.quantity)
-        counter[0].validate(order.quantity, depth['worst_price'])
-        check_remaining_budget(paired.authority(), order.quantity, depth['worst_price'], [r for _, r, _ in counter_rows])
+    if primary:
+        paired = paired_stepwise_spec(spec)
+        requests = [r for _, r, _ in counter_rows]
+        price = order.price  # Independent plans without a counter snapshot have no notional cap.
+        if counter is not None:
+            side = 'sell' if order.side=='buy' else 'buy'
+            depth = executable_depth(spec.stepwise['policy'], counter[1], side, order.quantity)
+            price = depth['worst_price']
+            counter[0].validate(order.quantity, price)
+            check_remaining_budget(paired.authority(), order.quantity, price, requests)
+        # A retry may already have consumed the peer's last order slot.
+        check_reservation_budget(stepwise_budget(paired), order.quantity, price, requests)
 
 
 def make_close_quote(bridge, snapshot, arg):

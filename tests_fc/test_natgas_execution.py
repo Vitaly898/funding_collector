@@ -79,7 +79,8 @@ def natgas_factory(spec, secret):
         async def empty_history(**kwargs):
             assert (kwargs['sort_by'], kwargs['sort_dir']) == ('timestamp', 'desc')
             result = await trades(**kwargs)
-            result.trades = []
+            if kwargs['order_index'] == 1:  # second IOC fills at the fresh quote
+                result.trades = []
             return result
 
         api.account_inactive_orders = canceled
@@ -98,6 +99,10 @@ def configure(app, root, ident):
         leg.update(symbol='NATGAS', max_quantity='10')
     raw['intent'] = dict(id=ident, side='buy', quantity='10', stepwise=dict(
         mode='DN_PRIVATE_INDEPENDENT_V1', total_target='10', per_order_step='10'))
+    if ident == 'hedge-slippage':
+        # Current browser entry grant permits a fresh IOC after a proven zero.
+        # An older fixed one-order grant cannot authorize a second submission.
+        raw['intent']['stepwise']['maker_timeout_seconds'] = 60
     app.configure(raw)
     for n, key in enumerate(keys):
         app.setup(n, key, PASSWORD)
@@ -121,10 +126,10 @@ def test_core_fill_history_before_rh_hedge(tmp_path, ident):
             assert Decimal(state['primary_filled']) == 4
             assert 'write_ahead_hedge' not in events
         elif ident == 'hedge-slippage':
-            assert state['status'] == 'ATTENTION' and 'failure' not in state
-            assert events.count('write_ahead_hedge') == 1
+            assert state['status'] == 'COMPLETED_CONFIRMED' and 'failure' not in state
+            assert events.count('write_ahead_hedge') == 2
             assert 'hedge_canceled_slippage' in events
-            assert Decimal(state['primary_filled']) == 10 and Decimal(state['hedge_filled']) == 0
+            assert Decimal(state['primary_filled']) == Decimal(state['hedge_filled']) == 10
         else:
             assert state['status'] == 'COMPLETED_CONFIRMED', state
             assert events.count('write_ahead_hedge') == 1

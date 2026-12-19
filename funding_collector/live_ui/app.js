@@ -376,6 +376,30 @@ function buildFarmingPolicy(data){
 function statusText(value,{running}={}){
  if(running===false&&['RUNNING','WAITING'].includes(value))return 'Остановлена · исполнение заблокировано';
  return ({WAITING:'Ожидает благоприятный спред и допустимую цену лимитки',DONE:'Циклы завершены · обе ноги закрыты',NEW:'Готова к запуску',RUNNING:'Исполняется',UNKNOWN:'Результат неизвестен — нужна сверка',ATTENTION:'Требуется ручная сверка',COMPLETED_CONFIRMED:'Исполнено',CONFIGURED:'Настроена'})[value]||'Ожидает запуска';}
+const hedgeStops={
+ partial_hedge_below_minimum:'Объём вне шага или минимума встречного рынка.',
+ hedge_residual_below_minimum:'Остаток вне шага или минимума встречного рынка.',
+ hedge_residual_book_stale:'Для добора нет свежего стакана.',
+ hedge_terminal_unverified:'Статус IOC не разрешает добор остатка.'
+};
+function hedgeNotice(s,running){
+ if(!s?.intent?.stepwise||s.residual_base==null)return null;
+ const residual=String(s.residual_base).replace(/^-/,'');
+ if(!/[1-9]/.test(residual.split(/[Ee]/)[0]))return null;
+ const last=s.journal?.at(-1)?.event;
+ let action;
+ if(Object.hasOwn(hedgeStops,last)){
+  action=`${hedgeStops[last]} Хедж остановлен.`;
+ }else if(!running||s.status==='ATTENTION'||s.status==='UNKNOWN'){
+  const reason=s.failure?` (${s.failure.stage}: ${s.failure.code})`:'';
+  action=`Исполнение остановлено${reason}. Сверьте заявку и сделки.`;
+ }else if(last==='hedge_reconciliation_pending'){
+  action='Бот сверяет прежнюю IOC. Новая заявка не отправляется.';
+ }else{
+  action='Бот сверяет исполнения. Следующая лимитка ждёт полного хеджа.';
+ }
+ return `Остаток хеджа: ${residual}. ${action}`;
+}
 function stepwiseSummary(s){
  const policy=s.intent?.stepwise;if(!policy)return null;
  return 'Последовательный вход · общий объём '+policy.total_target+' · объём шага '+policy.per_order_step+' · '+statusText(s.status)+' · фаза '+s.phase;
@@ -395,8 +419,8 @@ function bindPairChoices(select,onChange){
  });
 }
 function strategyName(id){const name=String(id||'').replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');return !name||name==='dn'?'Ручная стратегия':name;}
-function eventText(value){return ({hedge_refreshed_after_fill:'После полного исполнения первой заявки обновлены свежий стакан и защищённая цена IOC второй ноги',farming_created:'Созданы ограниченные автоматические циклы',opening_turnover_reserved:'Учтён лимит оборота открытия',both_legs_hedged_hold_started:'Обе ноги подтверждены; начался отсчёт удержания',write_ahead_close_primary:'Подготовлено reduce-only закрытие первой ноги',write_ahead_close_hedge:'Подготовлено reduce-only закрытие второй ноги',close_primary_ack_not_fill:'Ответ на закрытие первой ноги — это ещё не сделка',close_hedge_ack_not_fill:'Ответ на закрытие второй ноги — это ещё не сделка',close_primary_confirmed_trades:'Подтверждены сделки закрытия первой ноги',close_hedge_confirmed_trades:'Подтверждены сделки закрытия второй ноги',both_legs_confirmed_flat_done:'Обе ноги закрыты; циклы завершены',flat_random_delay_persisted:'Обе ноги закрыты; сохранена задержка перед следующим циклом',next_bounded_cycle:'Начат следующий ограниченный цикл',farming_requires_attention:'Циклы остановлены; нужна ручная сверка позиций и заявок',created:'Стратегия сохранена',reconciled_flat_baseline:'Проверены позиции и открытые заявки',reconciled_before_hedge:'Первый объём подтверждён; проверена вторая биржа',write_ahead_primary:'Подготовлена заявка на первой бирже',write_ahead_hedge:'Подготовлена встречная заявка на второй бирже',primary_ack_not_fill:'Первая биржа ответила на заявку — это ещё не сделка',hedge_ack_not_fill:'Вторая биржа ответила на заявку — это ещё не сделка',primary_confirmed_trades:'Подтверждены сделки на первой бирже',hedge_confirmed_trades:'Подтверждены сделки на второй бирже',unknown_primary:'Результат первой заявки неизвестен; повтор запрещён',unknown_hedge:'Результат второй заявки неизвестен; повтор запрещён',failure_requires_attention:'Исполнение остановлено: нужна ручная сверка',completed_confirmed_positions_remain_open:'Обе ноги исполнены; позиции остаются открытыми'})[value]||'Состояние обновлено';}
-if(typeof module!=='undefined'&&module.exports)module.exports={bindPairChoices,createLaunchFlow,createEntrySourcePanel,renderEntrySources,entrySourceNumber,entrySourceURL,filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,entryCostText,statusText,eventText,strategyName,stepwiseSummary,shiftDecimal,closedDollarResult,entryPreviewEconomics};
+function eventText(value){return ({hedge_refreshed_after_fill:'Цена встречной IOC обновлена по свежему стакану для подтверждённого остатка',farming_created:'Созданы ограниченные автоматические циклы',opening_turnover_reserved:'Учтён лимит оборота открытия',both_legs_hedged_hold_started:'Обе ноги подтверждены; начался отсчёт удержания',write_ahead_close_primary:'Подготовлено reduce-only закрытие первой ноги',write_ahead_close_hedge:'Подготовлено reduce-only закрытие второй ноги',close_primary_ack_not_fill:'Ответ на закрытие первой ноги — это ещё не сделка',close_hedge_ack_not_fill:'Ответ на закрытие второй ноги — это ещё не сделка',close_primary_confirmed_trades:'Подтверждены сделки закрытия первой ноги',close_hedge_confirmed_trades:'Подтверждены сделки закрытия второй ноги',both_legs_confirmed_flat_done:'Обе ноги закрыты; циклы завершены',flat_random_delay_persisted:'Обе ноги закрыты; сохранена задержка перед следующим циклом',next_bounded_cycle:'Начат следующий ограниченный цикл',farming_requires_attention:'Циклы остановлены; нужна ручная сверка позиций и заявок',created:'Стратегия сохранена',reconciled_flat_baseline:'Проверены позиции и открытые заявки',reconciled_before_hedge:'Первый объём подтверждён; проверена вторая биржа',write_ahead_primary:'Подготовлена заявка на первой бирже',write_ahead_hedge:'Подготовлена встречная заявка на второй бирже',primary_ack_not_fill:'Первая биржа ответила на заявку — это ещё не сделка',hedge_ack_not_fill:'Вторая биржа ответила на заявку — это ещё не сделка',primary_confirmed_trades:'Подтверждены сделки на первой бирже',hedge_confirmed_trades:'Подтверждены сделки на второй бирже',unknown_primary:'Результат первой заявки неизвестен; повтор запрещён',unknown_hedge:'Результат второй заявки неизвестен; повтор запрещён',failure_requires_attention:'Исполнение остановлено: нужна ручная сверка',completed_confirmed_positions_remain_open:'Обе ноги исполнены; позиции остаются открытыми'})[value]||'Состояние обновлено';}
+if(typeof module!=='undefined'&&module.exports)module.exports={bindPairChoices,createLaunchFlow,createEntrySourcePanel,renderEntrySources,entrySourceNumber,entrySourceURL,filterMarketRows,validateConnection,configErrorText,createMarketLoader,createClient,serializeSetupSecret,serializeLeg,logoutAndRefresh,buildSimpleConfig,buildFarmingPolicy,entryCostText,statusText,eventText,strategyName,stepwiseSummary,hedgeNotice,shiftDecimal,closedDollarResult,entryPreviewEconomics};
 if(typeof document==='undefined')return;
 const $=id=>document.getElementById(id);
 const sensitive=()=>document.querySelectorAll('input[type=password]');
@@ -1229,7 +1253,9 @@ historyCapture.addEventListener('click',async()=>{
     else cardText(summary,'span',`Порог входа: ${spreadPercent(threshold)} · до комиссий`);
   }
  if(s){
-  cardText(summary,'span',`Вход: ${s.primary_filled} / ${s.hedge_filled}`);
+   cardText(summary,'span',`Вход: ${s.primary_filled} / ${s.hedge_filled}`);
+   const notice=hedgeNotice(s,running);
+   if(notice)cardText(summary,'span',notice);
   const start=s.journal?.findLast(e=>e.event==='completed_confirmed_positions_remain_open')?.at;
   if(start){
     const clock=cardText(summary,'span','','hold-time');if(primary)clock.id='strategy-hold-time';clock.dataset.start=start;
@@ -1287,7 +1313,7 @@ historyCapture.addEventListener('click',async()=>{
   const rows=row.strategies||[];
   const signature=JSON.stringify([rows.map(({observed_at,...strategy})=>{
    const {state,running,last_error}=strategyRun(row,strategy.id);
-   return [strategy,running,last_error,state?.fills,state?.exit?.fills,state?.exit?.status,state?.exit?.active_min_spread_bps];
+   return [strategy,running,last_error,state?.fills,hedgeNotice(state,running),state?.exit?.fills,state?.exit?.status,state?.exit?.active_min_spread_bps];
   }),positionFunding?.funding_usdc]);
   $('new-strategy').disabled=(row.connection_catalog||[]).length<2||(!row.strategy_runs&&Boolean(row.state||row.running));
   if(signature===cardsSignature){updateStrategyEntrySpread(row);return;}cardsSignature=signature;
@@ -1415,11 +1441,14 @@ historyCapture.addEventListener('click',async()=>{
   maker_requote_before_send: 'Цена изменилась до отправки лимитки. Бот проверяет спред заново.',
   maker_hedge_edge_lost: 'Запрошена отмена: хедж уже невыгоден или нет свежей глубины на весь шаг.',
   maker_resting: 'Биржа подтвердила размещение лимитки. Таймер — 60 секунд.',
-  maker_cancel_requested: 'Запрошена отмена остатка. Новая заявка ждёт подтверждения.',
+   maker_cancel_requested: 'Запрошена отмена остатка. Новая заявка ждёт подтверждения.',
+   maker_partial_cancel_requested: 'Первая лимитка частично исполнена. Запрошена отмена остатка; бот сверит все сделки после отмены.',
   maker_closed_verified: 'Ордер закрыт. Исполненный объём сверен с историей сделок.',
   maker_zero_confirmed_requote: 'Сделок не было. Стратегия заново проверяет спред.',
   maker_rejection_pending_verification: 'Биржа отклонила лимитку. Бот проверяет причину и сделки перед возможной заменой.',
-  partial_hedge_below_minimum: 'Частичное исполнение меньше минимума встречной биржи. Хедж не отправлен; проверьте остаток позиции.',
+   ...hedgeStops,
+   hedge_attempt_settled: 'Исход встречной IOC подтверждён: объём заявки сверен со сделками.',
+   hedge_reconciliation_pending: 'Исход встречной IOC ещё не подтверждён. Бот проверяет прежнюю заявку и сделки.',
   primary_canceled_slippage: 'Первая биржа отменила заявку: превышено допустимое проскальзывание. Исполненный объём сверяется отдельно.',
   hedge_canceled_slippage: 'Вторая биржа отменила встречную заявку: превышено допустимое проскальзывание. Исполненный объём сверяется отдельно.',
   primary_awaiting_trade_history: 'Первая биржа сообщает о полном исполнении. Ожидаем все сделки перед отправкой встречной заявки.',

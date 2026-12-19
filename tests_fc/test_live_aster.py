@@ -95,6 +95,45 @@ class AsterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Reject):await adapter._request('POST','/fapi/v3/leverage',{})
         self.assertEqual(sum(c[0]=='POST' for c in self.wire.calls),1)
 
+    async def test_ioc_order_report_and_trades_are_separate_evidence(self):
+        from tests_fc.test_ioc_settlement import observed_ioc_settlement
+        adapter = self.make()
+        adapter.authority.arm('ARM EXACT SCOPED ORDERS', lifetime=30)
+        order = Order('0x'+'ab'*16, 'buy', '.02', '1999.99', '2000', 'MARKET')
+        row = dict(symbol='ETHUSDT', clientOrderId=order.client_id, orderId=7,
+                   side='BUY', origQty='.02', positionSide='BOTH', status='EXPIRED', executedQty='.01')
+        trade = dict(symbol='ETHUSDT', orderId=7, id=8, side='BUY', positionSide='BOTH',
+                     qty='.01', price='1999.99', commission='.01', commissionAsset='USDT')
+        self.wire.responses.update({
+            ('GET', '/fapi/v3/positionSide/dual'): {'dualSidePosition': False},
+            ('GET', '/fapi/v3/account'): {'canTrade': True},
+            ('POST', '/fapi/v3/order'): row,
+            ('GET', '/fapi/v3/order'): row,
+            ('GET', '/fapi/v3/userTrades'): [trade],
+        })
+        ack = await adapter.submit(order)
+        self.assertEqual(ack['status'], 'ACK_ONLY')
+        for status, reported, trades, expected in (
+            ('EXPIRED', '.01', [], (0, False)),  # trade history lags executedQty
+            ('EXPIRED', '.01', [trade], (D('.01'), True)),
+            ('EXPIRED', '0', [], (0, True)),
+            ('EXPIRED', '-.01', [], (0, False)),
+            ('EXPIRED', None, [], (0, False)),
+            ('FILLED', '.01', [dict(trade, qty='.02')], (D('.02'), False)),
+        ):
+            with self.subTest(status=status, executedQty=reported, trades=len(trades)):
+                row['status'] = status
+                if reported is None:
+                    row.pop('executedQty')
+                else:
+                    row['executedQty'] = reported
+                self.wire.responses['GET', '/fapi/v3/userTrades'] = trades
+                self.assertEqual(await observed_ioc_settlement(adapter, order), expected)
+        row.update(status='EXPIRED', executedQty='0')
+        self.wire.responses['GET', '/fapi/v3/userTrades'] = None
+        with self.assertRaisesRegex(Reject, 'fill page incomplete'):
+            await observed_ioc_settlement(adapter, order)
+
     async def test_arm_revoked_during_readonly_preflight_never_posts(self):
         adapter=self.make();adapter.authority.arm('ARM EXACT SCOPED ORDERS',lifetime=30)
         self.wire.responses[('GET','/fapi/v3/positionSide/dual')]={'dualSidePosition':False}
