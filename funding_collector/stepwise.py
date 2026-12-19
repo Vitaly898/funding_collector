@@ -341,30 +341,25 @@ def _target_entry_prices(policy, side, quantity, primary, hedge, now):
     price = near_taker_price(own, side, bid, ask, grid_bound)
     own.validate(quantity, price)
     counter.validate(quantity, depth['worst_price'])
-    return price, depth, hedge_vwap
+    return price, depth
 
 
-def target_maker_remains(policy, side, quantity, resting_price, primary, hedge, now):
-    """Hysteresis applies to the actual limit vs the executable hedge, not two mids."""
-    price, _, hedge_vwap = _target_entry_prices(policy, side, quantity, primary, hedge, now)
-    buy = side == 'buy'
-    bid, ask = (primary[1].sides[key][0][0] for key in ('bids', 'asks'))
-    if (buy and resting_price >= ask) or (not buy and resting_price <= bid):
-        return False
-    resting = Fraction(resting_price)
-    short, long = (hedge_vwap, resting) if buy else (resting, hedge_vwap)
-    actual = (short - long) * 10000 / long
+def target_maker_check(policy, side, quantity, resting_price, primary, hedge, now):
+    """Compare the live limit and full-step hedge, never a hypothetical new maker."""
+    if not all(0 <= now - sample[1].observed_at <= 3 for sample in (primary, hedge)):
+        return 'stale_books', None
+    try:
+        depth = hedge[1].walk('sell' if side == 'buy' else 'buy', quantity, now, 3)
+        hedge[0].validate(quantity, depth['worst_price'])
+    except Reject:
+        return 'no_executable_hedge', None
+    maker = Fraction(resting_price)
+    hedge_vwap = Fraction(depth['notional']) / Fraction(quantity)
+    short, long = (hedge_vwap, maker) if side == 'buy' else (maker, hedge_vwap)
+    spread = (short - long) * 10000 / long
     target = Fraction(number(policy['entry_target_bps']))
-    tolerance = abs(target) / 2
-    if actual < target - tolerance:
-        return False
-    if actual <= target + tolerance:
-        return True
-    # Above band, abandon queue priority only if a replacement would be eligible
-    # and better placed, or the pair no longer qualifies for entry.
-    if not entry_mid_spread_meets(policy, side, primary[1], hedge[1], now=now):
-        return False
-    return price <= resting_price if buy else price >= resting_price
+    reason = 'below_maker_floor' if spread < target - abs(target) / 2 else 'maker_resting'
+    return reason, Decimal(spread.numerator) / Decimal(spread.denominator)
 
 
 def executable_depth(policy, book, side, quantity, now=None):
@@ -429,7 +424,7 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, 
                 policy, side, primary_book, hedge_book, started_at=started_at, now=now):
             return None
         if 'entry_target_bps' in policy:
-            price, depth, _ = _target_entry_prices(policy, side, quantity, primary, hedge, now)
+            price, depth = _target_entry_prices(policy, side, quantity, primary, hedge, now)
             own_depth = executable_depth(policy, primary_book, side, quantity, now)
             advantage = depth['vwap'] - price if side == 'buy' else price - depth['vwap']
             long_price = price if side == 'buy' else depth['vwap']

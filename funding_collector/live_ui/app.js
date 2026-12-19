@@ -1334,13 +1334,21 @@ function cardText(parent,tag,value,className){
  if(className)node.className=className;
  parent.append(node);return node;
 }
- function updateHoldTime(){
-  for(const clock of document.querySelectorAll('.hold-time')){
-   const seconds=Math.max(0,Math.floor((Number(clock.dataset.end)||Date.now()/1000)-Number(clock.dataset.start)));
-   const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds/60)%60;
-   clock.textContent=`Время удержания: ${hours?hours+' ч ':''}${minutes} мин ${seconds%60} с`;
-  }
+function updateStrategyClocks(){
+ const now=Date.now()/1000;
+ for(const clock of document.querySelectorAll('.strategy-clock')){
+  const countdown=clock.dataset.deadline!==undefined;
+  const elapsed=countdown?Math.ceil(Number(clock.dataset.deadline)-now):
+   Math.floor(Number(clock.dataset.end??now)-Number(clock.dataset.start));
+  const seconds=Math.max(0,elapsed);
+  const pad=value=>String(value).padStart(2,'0');
+  const duration=countdown?`${pad(Math.floor(seconds/60))}:${pad(seconds%60)}`:
+   `${pad(Math.floor(seconds/3600))}:${pad(Math.floor(seconds/60)%60)}:${pad(seconds%60)}`;
+  const text=`${countdown?'До паузы':'Удержание'}: ${duration}`;
+  if(clock.textContent!==text)clock.textContent=text;
+ }
 }
+setInterval(updateStrategyClocks,1000);
 function closedDollarResult(state,settledFunding){
  let gross=0,fees=0,feesKnown=true;
  for(const leg of ['primary','hedge']){
@@ -1538,7 +1546,8 @@ historyCapture.addEventListener('click',async()=>{
  function strategyOverview(card,strategy,s,running,primary){
  const exit=s?.exit,closed=exit?.status==='COMPLETED_CONFIRMED';
  const ticker=strategy.legs[0]?.symbol?.replace(/^io:/,'')||'Стратегия';
- cardText(card,'small',strategyName(strategy.id),'eyebrow');
+ const meta=cardText(card,'div','','strategy-card-meta');
+ cardText(meta,'small',strategyName(strategy.id),'eyebrow');
  const heading=cardText(card,'div','','card-heading');cardText(heading,'h2',ticker);
  strategy.legs.forEach((leg,n)=>{
   const buy=(strategy.intent.side==='buy')===(n===0);
@@ -1553,18 +1562,30 @@ historyCapture.addEventListener('click',async()=>{
  if(exit?.exit_target_bps!=null&&!closed)cardText(summary,'span','','strategy-exit-progress');
   cardText(summary,'span',`Цель: ${strategy.intent.quantity} ${ticker}`);
   if(s?.accepted_quantity!=null)cardText(summary,'span',`Принятый объём: ${s.accepted_quantity} ${ticker}`);
-  if(s?.entry_deadline&&['WAITING','NEW','RUNNING'].includes(s.status)){
+  if(running&&s?.entry_deadline&&!exit&&['WAITING','NEW','RUNNING'].includes(s.status)){
     const deadline=new Date(s.entry_deadline*1000).toLocaleTimeString('ru-RU');
    const settling=Date.now()/1000>=s.entry_deadline&&['PRIMARY_PENDING','HEDGE_PENDING'].includes(s.phase);
-   cardText(summary,'span',settling?'Час входа истёк. До решения по объёму бот должен сверить заявки и завершить хедж.':`Попытка входа №${s.entry_attempt} · набор до ${deadline}`);
-   if(!settling)cardText(summary,'span','','strategy-entry-time');
+   const clock=cardText(meta,'span','','strategy-clock');
+   clock.dataset.deadline=s.entry_deadline;
+   clock.title=`Попытка входа №${s.entry_attempt} · набор до ${deadline}`;
+   if(settling)cardText(summary,'span','Час входа истёк. До решения по объёму бот должен сверить заявки и завершить хедж.');
+  }else if(s?.status==='COMPLETED_CONFIRMED'){
+   const start=s.journal?.findLast(e=>['completed_confirmed_positions_remain_open','entry_decision_accept'].includes(e.event))?.at;
+   if(start!=null){
+    const clock=cardText(meta,'span','','strategy-clock');
+    if(primary)clock.id='strategy-hold-time';
+    clock.dataset.start=start;
+    if(exit?.journal?.length)clock.dataset.end=exit.journal[0].at;
+   }
   }
    const policy=strategy.intent.stepwise;
    if(policy&&!holding&&!exit){
     const threshold=policy.entry_target_bps??s?.active_entry_min_bps??policy.buffer_bps??policy.min_entry_edge_bps??0;
     if(running&&policy.maker_timeout_seconds===60&&policy.mode==='DN_PRIVATE_INDEPENDENT_V1'){
-     cardText(summary,'span','','strategy-entry-spread');
-     cardText(summary,'small','','strategy-market-sources');
+     const quotes=cardText(summary,'div','','strategy-entry-quotes');
+      cardText(quotes,'span','','strategy-entry-spread');
+      if(policy.entry_target_bps!=null)cardText(quotes,'span','','strategy-maker-spread');
+     cardText(quotes,'span','','strategy-entry-target');
     }
     else cardText(summary,'span',`Порог входа: ${spreadPercent(threshold)} · до комиссий`);
   }
@@ -1572,11 +1593,6 @@ historyCapture.addEventListener('click',async()=>{
    cardText(summary,'span',`Вход: ${s.primary_filled} / ${s.hedge_filled}`);
    const notice=hedgeNotice(s,running);
    if(notice)cardText(summary,'span',notice);
-  const start=s.journal?.findLast(e=>['completed_confirmed_positions_remain_open','entry_decision_accept'].includes(e.event))?.at;
-  if(start){
-    const clock=cardText(summary,'span','','hold-time');if(primary)clock.id='strategy-hold-time';clock.dataset.start=start;
-   if(exit?.journal?.length)clock.dataset.end=exit.journal[0].at;
-  }
  }
  const result=cardText(card,'div','','position-result');
   const pnl=closed?closedDollarResult(s,positionFunding?.id===strategy.id?positionFunding.funding_usdc:null):null;
@@ -1637,11 +1653,6 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
  function updateStrategyQuotes(row){
   for(const card of $('strategy-list').children){
    const run=strategyRun(row,card.dataset.strategyId);
-   const countdown=card.querySelector('.strategy-entry-time');
-   if(countdown){
-    const seconds=Math.max(0,Math.ceil(run.state.entry_deadline-Date.now()/1000));
-    countdown.textContent=`До паузы набора: ${Math.floor(seconds/60)} мин ${seconds%60} с`;
-   }
    const exitProgress=card.querySelector('.strategy-exit-progress');
    if(exitProgress)exitProgress.textContent=targetExitProgress(run.state.exit,run.running);
    const field=card.querySelector('.strategy-entry-spread');
@@ -1653,13 +1664,18 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
    const policy=(state?.intent??row.strategies?.find(item=>item.id===card.dataset.strategyId)?.intent)?.stepwise;
    const threshold=check?.minimum_bps??policy?.entry_target_bps??state?.active_entry_min_bps??policy?.buffer_bps??0;
    const fresh=check?.spread_bps!=null&&Date.now()/1000<=check.fresh_until;
-   const current=check?.spread_bps==null?'нет свежих данных':`${percentNumber(check.spread_bps,4,'exceptZero')}%`;
-   const label=fresh||check?.spread_bps==null?'Спред сейчас':'Последний спред (устарел)';
-   field.textContent=`${label}: ${current} · порог входа: ${percentNumber(threshold,4,'exceptZero')}%`;
+    field.textContent=`Спред на графике: ${fresh?percentNumber(check.spread_bps,4,'exceptZero')+'%':'—'}`;
+   field.title=fresh?'':check?.spread_bps==null?'Нет свежих данных':`Последний спред (устарел): ${percentNumber(check.spread_bps,4,'exceptZero')}%`;
+    card.querySelector('.strategy-entry-target').textContent=`Цель входа: ≥ ${percentNumber(threshold,4,'exceptZero')}%`;
+    const maker=card.querySelector('.strategy-maker-spread');
+    if(maker){
+     const available=fresh&&state.phase==='PRIMARY_PENDING'&&check.maker_spread_bps!=null;
+     maker.textContent=`Спред лимитки с хеджем: ${available?percentNumber(check.maker_spread_bps,4,'exceptZero')+'%':'—'}`;
+     maker.title='По цене выставленной лимитки и встречной глубине на весь шаг, до комиссий';
+    }
   }
  }
  function renderStrategies(row){
-  updateHoldTime();
   const rows=row.strategies||[];
   const signature=JSON.stringify([rows.map(({observed_at,...strategy})=>{
    const {state,running,last_error}=strategyRun(row,strategy.id);
@@ -1740,6 +1756,7 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
    }
   }
   cardText(details,'summary',`Детали сделок и комиссий · ${fills.length}`);
+  if(card.querySelector('.strategy-entry-spread'))cardText(details,'p','','strategy-market-sources');
   if(fills.length)details.append(textTable(['Этап','Биржа','Объём','Цена','Комиссия'],fills));
   else cardText(details,'p','Подтверждённых сделок пока нет.');
   const timing=run.state?.execution_timing;
@@ -1754,8 +1771,9 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
     ['Перепроверка стаканов signer · первый хедж',timing.first_hedge_signer_book_checks_ms]
    ]));
   }
-   out.append(card);updateHoldTime();
+   out.append(card);
   });
+  updateStrategyClocks();
   updateStrategyQuotes(row);
  }
  function render(row){

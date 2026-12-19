@@ -1,5 +1,6 @@
 """Verify holding decisions and the final dollar result without exchange traffic."""
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,7 +22,8 @@ def main():
                    loss_8h_usd='16', loss_threshold_usd='9.6', budget_usd='28.8', f4_start_usd='96',
                    paid_fees_known_usd='.4', fees_complete=True, actions=['start_exit', 'continue_holding', 'details'])
     state = dict(intent=intent, status='COMPLETED_CONFIRMED', primary_filled='1', hedge_filled='1',
-                 residual_base='0', analytics=analytics('100', '104'), funding_monitor=monitor)
+                 residual_base='0', analytics=analytics('100', '104'), funding_monitor=monitor,
+                 journal=[dict(at=time.time()-120, sequence=1, event='completed_confirmed_positions_remain_open')])
     strategy = dict(id=intent['id'], legs=legs, intent=intent, status=state['status'], analytics=state['analytics'])
     settled = None
     errors = []
@@ -36,7 +38,7 @@ def main():
         if url.path == '/api/auth/status':
             return route.fulfill(json={'authenticated': True, 'csrf_token': 'fixture'})
         if url.path == '/api/live/status':
-            return route.fulfill(json=dict(mode='LIVE', strategies=[strategy], state=state,
+            return route.fulfill(json=dict(mode='LIVE', strategies=[strategy], state=state, running=state['status'] in ('WAITING','RUNNING'),
                                            vaults=[dict(automatic_ready=True)] * 2))
         if url.path == '/api/live/position-funding':
             return route.fulfill(json=dict(id='holding', funding_usdc=settled))
@@ -53,6 +55,8 @@ def main():
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.goto('http://card.test/')
         card = page.locator('#strategy-list .strategy-card')
+        clock = card.locator('.strategy-card-meta .strategy-clock')
+        expect(clock).to_contain_text('Удержание')
         expect(card).to_contain_text('Шорт · Lighter · RH · BBB')
         expect(card).to_contain_text('За следующие 8 часов возможен расход 16,00')
         card.get_by_role('button', name='Продолжить удержание').click()
@@ -71,6 +75,34 @@ def main():
         page.reload()
         expect(pnl.locator('b')).to_contain_text('6,10')
         expect(card).to_contain_text('Ценовой P/L двух ног')
+        del state['exit']
+        state.update(journal=[], entry_attempt=1, entry_deadline=time.time()+1800,
+                     primary_filled='.2', hedge_filled='.2')
+        state['status']=strategy['status']='WAITING'
+        state['entry_check']=dict(spread_bps='21.24', minimum_bps='20', fresh_until=time.time()+60)
+        page.reload()
+        expect(clock).to_contain_text('До паузы')
+        expect(card.locator('.position-summary')).not_to_contain_text('До паузы')
+        spread=card.locator('.strategy-entry-spread')
+        expect(spread).to_have_text('Спред на графике: +0,2124%')
+        maker=card.locator('.strategy-maker-spread')
+        expect(maker).to_have_text('Спред лимитки с хеджем: —')
+        state['status']=strategy['status']='RUNNING'
+        state.update(phase='PRIMARY_PENDING')
+        state['entry_check']['maker_spread_bps']='11'
+        expect(maker).to_have_text('Спред лимитки с хеджем: +0,11%')
+        expect(card.locator('.strategy-entry-target')).to_have_text('Цель входа: ≥ +0,2%')
+        expect(card.locator('.strategy-market-sources')).to_be_hidden()
+        state['entry_check']['fresh_until']=0
+        expect(spread).to_have_text('Спред на графике: —')
+        expect(maker).to_have_text('Спред лимитки с хеджем: —')
+        card.locator('details[data-strategy-id] > summary').click()
+        expect(card.locator('.strategy-market-sources')).to_be_visible()
+        state.update(status='COMPLETED_CONFIRMED', accepted_quantity='.2',
+                     journal=[dict(at=time.time()-10, sequence=2, event='entry_decision_accept')])
+        strategy['status']=state['status']
+        expect(clock).to_contain_text('Удержание')
+        expect(clock).not_to_contain_text('До паузы')
         browser.close()
     assert not errors, errors
 

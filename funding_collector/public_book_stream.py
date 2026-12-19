@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
 import json
+import logging
 import re
 import threading
 import time
@@ -176,6 +177,7 @@ def connect_socket(url):
 class _Leg:
     spec: object
     ws_status: str
+    last_ws_error: str | None = None
     ws: Book | None = None
     last_event: float = 0
     rest: tuple | None = None
@@ -187,6 +189,24 @@ class _Leg:
 
 def _fresh(book, now):
     return book is not None and 0 <= now - book.observed_at <= PREVIEW_BOOK_AGE
+
+
+def _ws_error(error):
+    # Never publish exception text, URLs, response headers, or frame contents.
+    if isinstance(error, Reject):
+        return {
+            'Lighter book sequence gap': 'sequence_gap',
+            'stale or regressing public event time': 'invalid_event_time',
+            'regressing event after public stream reconnect': 'invalid_event_time',
+            'Lighter book channel or status mismatch': 'channel_or_status_mismatch',
+        }.get(str(error), 'invalid_book')
+    if isinstance(error, TimeoutError):
+        return 'book_silent' if error.args == ('public book silent',) else 'timeout'
+    if getattr(error, 'status_code', None) == 429:
+        return 'http_429'
+    if isinstance(error, (ValueError, KeyError, TypeError)):
+        return 'invalid_message'
+    return 'connection_error'
 
 
 class PairedBookStream:
@@ -288,14 +308,19 @@ class PairedBookStream:
                             self.wake.set()
                         last_book = time.monotonic()
                         delay = .5
-            except Exception:
+            except Exception as error:
                 with self.lock:
                     if not self.stopped.is_set():
-                        changed = leg.ws_status != 'reconnecting'
+                        reason = _ws_error(error)
+                        changed = leg.ws_status != 'reconnecting' or reason != leg.last_ws_error
+                        leg.last_ws_error = reason
                         leg.ws, leg.ws_status = None, 'reconnecting'
                         if changed:
                             leg.refresh_requested.set()
                             self.wake.set()
+                            logging.getLogger('funding_collector.execution').info(json.dumps(dict(
+                                event='public_book_reconnecting', deployment=leg.spec.identity.deployment,
+                                market=leg.spec.symbol, reason_code=reason)))
             finally:
                 if socket is not None:
                     try:
@@ -428,6 +453,8 @@ class PairedBookStream:
                 if status == 'ready' and not _fresh(leg.ws, now):
                     status = 'stale'
                 result[name] = dict(source=source, observed_at=at, ws_status=status, fresh_until=expires)
+                if leg.last_ws_error:
+                    result[name]['last_ws_error'] = leg.last_ws_error
             expiries = [row['fresh_until'] for row in result.values()]
             result['fresh_until'] = min(expiries) if None not in expiries else None
             return result

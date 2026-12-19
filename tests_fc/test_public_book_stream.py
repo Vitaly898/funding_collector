@@ -134,7 +134,8 @@ def test_real_worker_wakes_on_ws_pair_only_after_fresh_signal_and_sends_one_make
         first.messages.put(lighter_book(market_id, stale))
         wait_for(first.closed.is_set)
         wait_for(lambda: sockets['hedge'] is not first)
-        assert service.status()['state']['market_data']['hedge']['source'] == 'rest' and not sent
+        hedge = service.status()['state']['market_data']['hedge']
+        assert hedge['source'] == 'rest' and hedge['last_ws_error'] == 'invalid_event_time' and not sent
         now = int(time.time()*1000)
         sockets['primary'].messages.put(hl_book('ETH', now, bid='99.99', ask='100.01'))
         sockets['hedge'].messages.put(lighter_book(market_id, now))

@@ -18,7 +18,7 @@ from .execution_log import emit_entry_check
 from .live import Order
 from .live_worker import Worker, elapsed_ms, submission_response_lost
 from .stepwise import ENTRY_WINDOW_SECONDS, UnsentMakerQuoteMoved, entry_mid_spread_bps, entry_minimum, set_entry_fees
-from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, target_maker_remains
+from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, target_maker_check
 
 TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ENTRY_FINISHED', 'ENTRY_PAUSED', 'ATTENTION', 'UNKNOWN'}
 CHILD_MODE = 'STEP_CHILD_V2'
@@ -316,15 +316,17 @@ class StepwiseWorker(Worker):
         self.checkpoint('CHILD_PRICED')
         await self._submit(child, 'primary')
 
-    def _log_entry_check(self, state, reason, spread, now, fresh_until=None):
+    def _log_entry_check(self, state, reason, spread, now, fresh_until=None, maker_spread=None):
         minimum = entry_minimum(state['intent']['stepwise'], state.get('entry_started_at'), now)
         self.entry_check = dict(spread_bps=None if spread is None else str(spread),
                                 minimum_bps=str(minimum), fresh_until=fresh_until)
+        if maker_spread is not None:
+            self.entry_check['maker_spread_bps'] = str(maker_spread)
         key = (reason, minimum)
         previous, logged_at = self._last_entry_check
         tick = time.monotonic()
         if key != previous or tick - logged_at >= 30:
-            emit_entry_check(state['intent']['id'], len(state['children']), reason, spread, minimum)
+            emit_entry_check(state['intent']['id'], len(state['children']), reason, spread, minimum, maker_spread)
             self._last_entry_check = (key, tick)
 
     async def _resume_priced_step(self, state):
@@ -509,14 +511,12 @@ class StepwiseWorker(Worker):
         intent = state['intent']
         spread = entry_mid_spread_bps(intent['side'], primary[1], hedge[1], now=now)
         if 'entry_target_bps' in policy:
-            try:
-                keep = target_maker_remains(policy, intent['side'], number(child['intent']['quantity'], True),
-                                            number(child['intent']['primary_price'], True), primary, hedge, now)
-            except Reject:
-                keep = False
-            self._log_entry_check(state, 'maker_resting' if keep else 'maker_recheck_failed', spread, now,
-                                  min(primary[1].observed_at, hedge[1].observed_at) + 3)
-            return keep
+            reason, maker_spread = target_maker_check(
+                policy, intent['side'], number(child['intent']['quantity'], True),
+                number(child['intent']['primary_price'], True), primary, hedge, now)
+            self._log_entry_check(state, reason, spread, now,
+                                  min(primary[1].observed_at, hedge[1].observed_at) + 3, maker_spread)
+            return reason == 'maker_resting'
         minimum = entry_minimum(policy, state.get('entry_started_at'), now)
         meets = spread is not None and spread >= minimum
         reason = 'stale_books' if spread is None else 'maker_resting' if meets else 'below_threshold'

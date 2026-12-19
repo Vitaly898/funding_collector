@@ -57,12 +57,14 @@ def emit_unknown_lookup(state, leg, deployment):
         pass
 
 
-def emit_entry_check(task, step, reason, spread_bps, minimum_bps):
+def emit_entry_check(task, step, reason, spread_bps, minimum_bps, maker_spread=None):
     try:
         record = dict(timestamp=time.time(), event='entry_spread_check', stage='entry',
                       task_ref=hashlib.sha256(task.encode()).hexdigest(), step=step,
                       reason_code=reason, spread_bps=None if spread_bps is None else str(spread_bps),
-                      minimum_bps=str(minimum_bps))
+                       minimum_bps=str(minimum_bps))
+        if maker_spread is not None:
+            record['maker_spread_bps'] = str(maker_spread)
         logging.getLogger('funding_collector.execution').info(json.dumps(record, separators=(',', ':')))
     except Exception:
         pass

@@ -170,15 +170,15 @@ def test_new_policy_bound_separately_and_optional_exit_default_is_only_data(tmp_
         validate_policy(dict(TIMED, exit_target_bps='0'))
 
 
-@pytest.mark.parametrize('target', [D(20), D(-20), D(0)])
-def test_resting_maker_band_and_unchanged_best_price_keep_queue(tmp_path, monkeypatch, target):
+@pytest.mark.parametrize('target', [D(50), D(-20), D(0)])
+def test_resting_maker_keeps_queue_down_to_executable_floor_and_on_improvement(tmp_path, monkeypatch, target):
     clock = [10_000.]
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     entry = Entry(tmp_path, dict(TIMED, entry_target_bps=str(target)))
-
     def books(spread):
+        # Wide hedge ask keeps chart spread favorable even when executable bids fall.
         entry.p.sample = sample('99.99', '100.01')
-        entry.h.sample = sample(100 + spread / 100, '101', asset=2)
+        entry.h.sample = sample(100 + spread / 100, '104', asset=2)
 
     books(target)
     with entry.worker() as worker:
@@ -187,19 +187,28 @@ def test_resting_maker_band_and_unchanged_best_price_keep_queue(tmp_path, monkey
         assert maker.price == D(100)
         entry.maker.record(maker, 'open')
         asyncio.run(worker.tick('entry'))
-        for spread in [target - abs(target)/2, target + abs(target)/2, target + abs(target)/2 + 1]:
+        floor = target - abs(target)/2
+        for spread in [floor, target + abs(target)/2 + 100, floor]:
             clock[0] += 61
             books(spread)
+            # A nearer passive price now exists; improvement must not lose queue.
+            entry.p.sample = sample('100.01', '100.03')
             assert asyncio.run(worker.tick('entry'))['phase'] == 'PRIMARY_PENDING'
+            assert D(worker.entry_check['maker_spread_bps']) == spread
             assert not entry.maker.cancels
+        entry.p.sample = sample('104', '105')
+        asyncio.run(worker.tick('entry'))
+        assert D(worker.entry_check['spread_bps']) < floor
+        assert D(worker.entry_check['maker_spread_bps']) == floor and not entry.maker.cancels
         assert entry.p.calls == [maker]
+        books(floor - 1)
+        asyncio.run(worker.tick('entry'))
+        assert D(worker.entry_check['spread_bps']) > target
+        assert D(worker.entry_check['maker_spread_bps']) == floor - 1
+        assert entry.maker.cancels == [maker.client_id]
 
 
-@pytest.mark.parametrize(('hedge_bid', 'new_ask', 'expected'), [
-    ('100.09', '100.01', '99.89'),  # below lower bound, less aggressive
-    ('100.31', '100.11', '100.10'),  # above upper bound, closer passive tick
-])
-def test_outside_band_waits_for_confirmed_cancel_then_reprices_once(tmp_path, hedge_bid, new_ask, expected):
+def test_below_floor_waits_for_confirmed_cancel_then_full_target(tmp_path):
     entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20'))
     entry.p.sample = sample('99.99', '100.01')
     entry.h.sample = sample('100.20', '100.30', asset=2)
@@ -207,18 +216,22 @@ def test_outside_band_waits_for_confirmed_cancel_then_reprices_once(tmp_path, he
         asyncio.run(worker.tick('entry'))
         maker, = entry.p.calls
         entry.maker.record(maker, 'open')
-        entry.p.sample = sample('99.99', new_ask)
-        entry.h.sample = sample(hedge_bid, '101', asset=2)
+        entry.h.sample = sample('100.08', '100.10', asset=2)
         asyncio.run(worker.tick('entry'))
         assert entry.maker.cancels == [maker.client_id]
         entry.maker.statuses[maker.client_id] = dict(status='UNKNOWN')
+        entry.h.sample = sample('100.21', '100.23', asset=2)
     with entry.worker() as worker:
         asyncio.run(worker.tick('entry'))
         assert entry.p.calls == [maker] and entry.maker.cancels == [maker.client_id]
         entry.maker.record(maker, 'canceled')
         assert asyncio.run(worker.tick('entry'))['phase'] == 'BASELINE'
+        entry.h.sample = sample('100.18', '100.20', asset=2)
+        assert asyncio.run(worker.tick('entry'))['status'] == 'WAITING'
+        assert entry.p.calls == [maker]
+        entry.h.sample = sample('100.19', '100.21', asset=2)
         asyncio.run(worker.tick('entry'))
-        assert len(entry.p.calls) == 2 and entry.p.calls[1].price == D(expected)
+        assert len(entry.p.calls) == 2 and entry.p.calls[1].price == D('99.99')
         assert entry.p.calls[1].client_id != maker.client_id
 
 
@@ -241,7 +254,7 @@ def test_resting_target_loses_full_depth_and_hedges_fill_during_cancel(tmp_path)
         assert entry.p.calls == [maker]
 
 
-def test_sell_maker_band_uses_executable_hedge_purchase_as_denominator(tmp_path):
+def test_sell_maker_floor_uses_full_step_hedge_ask_as_denominator(tmp_path):
     entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20'))
     entry.intent['side'] = 'sell'
     entry.p.sample = sample('100.19', '100.50')
@@ -254,13 +267,12 @@ def test_sell_maker_band_uses_executable_hedge_purchase_as_denominator(tmp_path)
         entry.h.sample = sample('99.99', '100.09', asset=2)
         asyncio.run(worker.tick('entry'))
         assert not entry.maker.cancels
-        entry.h.sample = sample('99.99', '100.10', asset=2)
+        entry.h.sample = sample('99.99', '100.09', depth='.05', asset=2)
+        entry.h.sample[1].sides['asks'].append((D('100.11'), D('.05')))
         asyncio.run(worker.tick('entry'))
-        assert entry.maker.cancels == [maker.client_id]  # 9.990... bps is below 10
-        entry.maker.record(maker, 'canceled')
-        asyncio.run(worker.tick('entry'))
-        asyncio.run(worker.tick('entry'))
-        assert entry.p.calls[1].price == D('100.31')
+        assert D(worker.entry_check['spread_bps']) > 20
+        assert 9 < D(worker.entry_check['maker_spread_bps']) < 10
+        assert entry.maker.cancels == [maker.client_id]
 
 
 @pytest.mark.parametrize(('side', 'hedge_bid', 'hedge_ask', 'price'), [
