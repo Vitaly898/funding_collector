@@ -15,6 +15,8 @@ class StrategyService(LiveService):
         self._strategy_writes = threading.RLock()
         super().__init__(root, **kwargs)
         try:
+            from .points_series import PointsSeries
+            self.points_series = PointsSeries(self.root)
             directory = self.root / STRATEGY_DIRECTORY
             if directory.exists():
                 for path in directory.iterdir():
@@ -52,6 +54,58 @@ class StrategyService(LiveService):
             raise Reject('strategy_mismatch')
         return runtime
 
+    def launch_points(self, strategy_id, configs, schedule, positions_flat_confirmed, *, epoch, authority_id):
+        from .points_series import validate_series
+        if not self._valid_id(strategy_id) or positions_flat_confirmed is not True:
+            raise Reject('invalid_points_schedule')
+        self._fence(epoch)
+        validate_series(configs, schedule)
+        with self._strategy_writes, self._custody_commit(epoch):
+            self.points_series.start(strategy_id, configs, schedule, self._execute_points_leg_pair)
+        return self.status(authority_id=authority_id)
+
+    def _execute_points_leg_pair(self, config, closing, cancel):
+        import secrets
+        ident = config['intent']['id']
+        with self._strategy_writes:
+            if cancel.is_set() or self._closed:
+                raise Reject('authority_revoked')
+            if not closing:
+                with self._strategies_lock:
+                    if self._config and self._config.intent['id'] == ident:
+                        raise Reject('strategy_mismatch')
+                    parent = self.root / STRATEGY_DIRECTORY
+                    parent.mkdir(mode=0o700, exist_ok=True)
+                    directory = parent / ident
+                    directory.mkdir(mode=0o700, exist_ok=False)
+                    runtime = self._new_runtime(directory)
+                    self._additional[ident] = runtime
+            else:
+                runtime = self._runtime(ident)
+            runtime._authorization = lambda: not cancel.is_set() and not self._closed
+            epoch = runtime._epoch
+            if not closing:
+                runtime.configure(config, epoch=epoch)
+            self._check_market_ownership(runtime)
+            args = dict(authority_id=secrets.token_hex(32), epoch=epoch)
+            if closing:
+                runtime.launch_exit(ident, confirmed=True, exit_mode='points', **args)
+            else:
+                runtime.launch(ident, positions_flat_confirmed=True, **args)
+        thread = runtime._thread
+        if thread:
+            thread.join()
+        with runtime._meta:
+            state = runtime._state or {}
+            if closing:
+                state = state.get('exit') or {}
+            if state.get('status') != 'COMPLETED_CONFIRMED' or cancel.is_set():
+                raise Reject('points_cycle_incomplete')
+
+    def _series_owns(self, ident):
+        state = self.points_series.snapshot()
+        return state and state['running'] and state['strategy_id'] == ident
+
     def _authority_for(self, runtime, epoch):
         if runtime is not self and hasattr(self, '_authorization'):
             authorized = self._authorization
@@ -67,6 +121,8 @@ class StrategyService(LiveService):
             raise Reject('invalid_config')
         with self._strategy_writes:
             self._fence(epoch)
+            if self._series_owns(ident):
+                raise Reject('strategy_running')
             if tombstoned(self.root, ident):
                 raise Reject('strategy_mismatch')
             if self._config is None or self._config.intent['id'] == ident:
@@ -118,6 +174,8 @@ class StrategyService(LiveService):
     def _run_scoped(self, operation, strategy_id, *, epoch, authority_id, **kwargs):
         with self._strategy_writes:
             self._fence(epoch)
+            if self._series_owns(strategy_id):
+                raise Reject('strategy_running')
             runtime = self._runtime(strategy_id)
             if operation in ('launch', 'launch_exit') or (operation == 'entry_decision' and kwargs['decision'] == 'continue'):
                 self._check_market_ownership(runtime)
@@ -140,11 +198,11 @@ class StrategyService(LiveService):
             return super().start(*args, **kwargs)
 
     def launch_exit(self, strategy_id, min_spread_bps=OMITTED, confirmed=False, *, authority_id, epoch,
-                    target_spread_bps=OMITTED, round_trip=OMITTED, staged_exit=OMITTED):
+                    target_spread_bps=OMITTED, round_trip=OMITTED, staged_exit=OMITTED, exit_mode=OMITTED):
         return self._run_scoped('launch_exit', strategy_id, authority_id=authority_id, epoch=epoch,
                                 min_spread_bps=min_spread_bps, confirmed=confirmed,
                                 target_spread_bps=target_spread_bps, _command_started_at=time.time(),
-                                round_trip=round_trip, staged_exit=staged_exit)
+                                round_trip=round_trip, staged_exit=staged_exit, exit_mode=exit_mode)
 
     def inspect_leverage(self, strategy_id, *, authority_id, epoch):
         return self._run_scoped('inspect_leverage', strategy_id, authority_id=authority_id, epoch=epoch)
@@ -154,12 +212,31 @@ class StrategyService(LiveService):
                                 confirmed=confirmed)
 
     def stop_strategy(self, strategy_id):
+        if not self._valid_id(strategy_id):
+            raise Reject('strategy_mismatch')
+        series = self.points_series.snapshot()
+        if series and strategy_id in (series['id'], series['strategy_id']) and series['running']:
+            active = self.points_series.stop(strategy_id)
+            with self._strategies_lock:
+                runtime = self._additional.get(active)
+            if runtime:
+                runtime.stop()
+            return self.status()
         runtime = self._runtime(strategy_id)
         if runtime is not self:
             with self._meta:
                 self._epoch += 1
         LiveService.stop(runtime)
         return self.status()
+
+    def stop(self, *, _timer=None):
+        if _timer is None and hasattr(self, 'points_series'):
+            active = self.points_series.stop()
+            with self._strategies_lock:
+                runtime = self._additional.get(active)
+            if runtime and not runtime._closed:
+                runtime.stop()
+        return super().stop(_timer=_timer)
 
     def trade_history(self, strategy_id=None):
         if strategy_id is not None:
@@ -203,13 +280,25 @@ class StrategyService(LiveService):
                 if runtime is not self:
                     result['strategies'].append(strategy)
         result['strategy_runs'] = runs
+        result['points_series'] = self.points_series.snapshot() if hasattr(self, 'points_series') else None
         return result
 
     def revoke_browser(self):
-        for runtime in self._runtimes():
-            LiveService.revoke_browser(runtime)
+        series = self.points_series.snapshot()
+        # A series creates its own child and only backend-scoped leases. Browser
+        # operations on that child are excluded until the series releases it.
+        with self._strategies_lock:
+            owned = self._additional.get(series['strategy_id']) if series and series['running'] else None
+            runtimes = self._runtimes()
+        for runtime in runtimes:
+            if runtime is not owned:
+                LiveService.revoke_browser(runtime)
 
     def close(self):
+        if hasattr(self, 'points_series'):
+            self.points_series.stop()
         for runtime in self._runtimes()[1:]:
             runtime.close()
+        if getattr(getattr(self, 'points_series', None), 'thread', None):
+            self.points_series.thread.join()
         super().close()

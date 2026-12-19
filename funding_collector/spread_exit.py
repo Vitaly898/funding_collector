@@ -9,6 +9,7 @@ import time
 
 from .domain import Reject, number, exact_sum, quantity_parts
 from .stepwise import INDEPENDENT, MAKER_CLOSED, near_taker_price, rounded, remaining_step, timed_maker
+from .stepwise import POINTS, points_mode, points_quote, reconciled_exit
 from .stepwise_worker import StepwiseWorker, client_id
 
 EXIT_HEDGE_ALLOWANCE = Decimal('0.0002')
@@ -161,7 +162,11 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
         policy_target = quantity
         if accepted < number(step, True):
             step = quantity
-    if not isinstance(minimum, str) or not -10000 < number(minimum) < 10000:
+    points = points_mode(config.intent['stepwise'])
+    if points:
+        if minimum is not None or round_trip or staged_exit or exit_target_bps is not None or exit_deadline is not None:
+            raise Reject('points exit does not accept spread terms')
+    elif not isinstance(minimum, str) or not -10000 < number(minimum) < 10000:
         raise Reject('invalid exit spread')
     if type(staged_exit) is not bool or (staged_exit and (round_trip is not True or number(minimum) not in (0,-5))):
         raise Reject('invalid staged round-trip exit threshold')
@@ -175,6 +180,8 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
             raise Reject('opening trade proofs disagree with target')
     policy = dict(mode=INDEPENDENT, total_target=policy_target,
                   per_order_step=step, maker_timeout_seconds=60)
+    if points:
+        policy['pricing_rule'] = POINTS
     side = 'sell' if config.intent['side'] == 'buy' else 'buy'
     extra = {}
     if exit_target_bps is not None:
@@ -246,7 +253,7 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
     except sqlite3.Error:
         raise Reject('invalid exit signer journal') from None
     except Reject as error:
-        if (str(error) != 'counter immutable grant mismatch' or exit_target_bps is not None
+        if (str(error) != 'counter immutable grant mismatch' or points or exit_target_bps is not None
                 or not exit_ioc_retry or (previous is not None and not orphan_task)):
             raise
         # Older signers predate exit_ioc_retry. Without worker metadata, try
@@ -281,7 +288,7 @@ def _target_exit_sequence(spec, ledger, order, state, now):
             or parent['side'] != grant['side'] or parent['stepwise'] != grant['policy']
             or number(parent['quantity'], True) != number(grant['policy']['total_target'], True)
             or state['min_spread_bps'] != grant['exit_spread']
-            or state['exit_target_bps'] != grant['exit_target_bps'] or state['exit_deadline'] != grant['exit_deadline']):
+            or any(state.get(k) != grant.get(k) for k in ('exit_target_bps', 'exit_deadline'))):
         raise Reject('exit state differs from immutable grant')
     own_slot = 0 if grant['role'] == 'primary' else 1
     history, settled = _target_exit_history(spec, ledger, own_slot)
@@ -307,6 +314,7 @@ def _target_exit_sequence(spec, ledger, order, state, now):
         maker = child['maker']
         market = child.get('market_close', False)
         if (type(maker) is not int or maker not in (0,1) or type(market) is not bool
+                or (points_mode(grant['policy']) and (maker != 0 or market))
                 or (market and maker != 0) or child['step'] != index):
             raise Reject('invalid exit route')
         primary_qty = remaining_step(grant['policy'], closed)
@@ -347,11 +355,11 @@ def _target_exit_sequence(spec, ledger, order, state, now):
             raise Reject('exit hedge differs from prepared attempt')
     if pending != expected:
         raise Reject('exit order differs from prepared request')
-    if role == 'primary' and (number(now()) >= number(grant['exit_deadline'], True)) != market:
+    if role == 'primary' and 'exit_deadline' in grant and (number(now()) >= number(grant['exit_deadline'], True)) != market:
         if market:
             raise Reject('market close before deadline')
         raise Reject('exit spread no longer available')
-    return settled, number(grant['exit_target_bps'])
+    return settled, number(grant['exit_target_bps']) if 'exit_target_bps' in grant else None
 
 
 def verify_exit_order(spec, ledger, order, *, now=None):
@@ -367,7 +375,7 @@ def verify_exit_order(spec, ledger, order, *, now=None):
         if not row:
             raise Reject('exit order has no committed worker state')
         state = json.loads(row[0])
-        if 'exit_target_bps' in grant:
+        if reconciled_exit(grant):
             return _target_exit_sequence(spec, ledger, order, state, time.time if now is None else now)
         step = state['children'][-1]
         role = 'primary' if order.kind == 'LIMIT' else 'hedge'
@@ -513,7 +521,12 @@ class ExitWorker(StepwiseWorker):
         side = state['intent']['side']
         target = state.get('exit_target_bps')
         forced = target is not None and now >= state['exit_deadline']
-        if forced:
+        points = points_mode(state['intent']['stepwise'])
+        if points:
+            best = points_quote(side, qty, *samples, now)
+            if best:
+                best.update(maker=0, side=side)
+        elif forced:
             best = self._forced_quote(state, samples, qty, now)
         elif target is not None:
             options = (_target_candidate(samples, i, side, qty, now, target, self.near_taker) for i in range(2))
@@ -529,7 +542,7 @@ class ExitWorker(StepwiseWorker):
         if best is None:
             if state['status'] != 'WAITING':
                 state.update(status='WAITING')
-                self._save(state,'waiting_exit_spread')
+                self._save(state,'waiting_exit_books' if points else 'waiting_exit_spread')
             return
         maker = best['maker']
         self._roles(maker)
@@ -540,7 +553,7 @@ class ExitWorker(StepwiseWorker):
             child['market_close'] = True
         else:
             child['maker_timeout_seconds'] = 60
-        if target is not None:
+        if target is not None or points:
             child['hedge_attempts'] = []
         else:
             if state.get('staged_exit'):
@@ -563,7 +576,7 @@ class ExitWorker(StepwiseWorker):
             await super()._submit(child,label)
         except UnsentMakerQuoteMoved:
             state = self._parent
-            if 'exit_target_bps' not in state or order.kind != 'MARKET':
+            if 'hedge_attempts' not in child or order.kind != 'MARKET':
                 raise
             active = child['orders'][label]
             if (active['client_id'] != order.client_id or active['status'] != 'PENDING'
