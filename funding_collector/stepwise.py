@@ -27,6 +27,7 @@ MAX_STEPS = 100
 ENTRY_WINDOW_SECONDS = 3600
 INDEPENDENT = 'DN_PRIVATE_INDEPENDENT_V1'
 HEDGE_BOUND = 'HEDGE_BOUND_V1'
+POINTS = 'POINTS_V1'
 INDEPENDENT_FIELDS = {'mode', 'total_target', 'per_order_step'}
 
 
@@ -51,6 +52,16 @@ def entry_deadline_reached(policy, deadline, now):
     if deadline is None and policy.get('wait_until_stopped') is True:
         return False
     return number(now) >= number(deadline)
+
+
+def points_mode(policy):
+    return independent(policy) and policy.get('pricing_rule') == POINTS
+
+
+def reconciled_exit(grant):
+    """Exit grants with authenticated per-attempt IOC settlement."""
+    return bool(grant and ('exit_target_bps' in grant or
+                ('exit_spread' in grant and points_mode(grant.get('policy')))))
 
 
 def set_entry_fees(state):
@@ -183,7 +194,11 @@ def validate_policy(p):
     policy = p
     if independent(policy):
         fields = INDEPENDENT_FIELDS | ({'maker_timeout_seconds'} if timed_maker(policy) else set())
-        if 'entry_target_bps' in policy:
+        if points_mode(policy):
+            if not timed_maker(policy):
+                raise Reject('points mode requires timed maker reconciliation')
+            fields = fields | {'pricing_rule'}
+        elif 'entry_target_bps' in policy:
             if not timed_maker(policy):
                 raise Reject('signed target requires timed maker reconciliation')
             if 'wait_until_stopped' in policy:
@@ -406,6 +421,27 @@ def executable_depth(policy, book, side, quantity, now=None):
                 visible_quantity=visible, complete_depth=not bool(left))
 
 
+def points_quote(side, quantity, primary, hedge, now):
+    """Join the maker's touch, with fresh executable counter depth on this step."""
+    market, book, _ = primary
+    counter, other, _ = hedge
+    if not 0 <= now - book.observed_at <= 3:
+        return None
+    bid, ask = (book.sides[key][0][0] for key in ('bids', 'asks'))
+    if bid >= ask:
+        return None
+    buy = side == 'buy'
+    price = bid if buy else ask
+    try:
+        depth = other.walk('sell' if buy else 'buy', quantity, now, 3)
+        market.validate(quantity, price)
+        counter.validate(quantity, depth['worst_price'])
+    except Reject:
+        return None
+    return dict(primary_price=price, primary_reference=price, hedge_price=depth['worst_price'],
+                hedge_reference=depth['vwap'], hedge_vwap=depth['vwap'])
+
+
 def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, started_at=None):
     """Return an admissible maker/hedge plan, or None to wait without orders.
 
@@ -427,6 +463,8 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, 
     hedge_market, hedge_book, _ = hedge
     quantities(policy, (primary_market, hedge_market))
     quantity = number(quantity, True)
+    if points_mode(policy):
+        return points_quote(side, quantity, primary, hedge, now)
     try:
         opposite = 'sell' if side == 'buy' else 'buy'
         hedge_bound=policy.get('pricing_rule')==HEDGE_BOUND

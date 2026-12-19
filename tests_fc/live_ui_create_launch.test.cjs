@@ -7,6 +7,14 @@ const common={id:'draft',quantity:'.02',per_order_step:'.01',side:'sell',history
  max_notional:'1',max_slippage_bps:'1',lifetime:60,poll_seconds:1,leverage:'2'};
 const identities=[{deployment:'aster-mainnet'},{deployment:'extended-mainnet-starknet'}];
 const quote={legs:[{symbol:'BTCUSDT',asset_id:1},{symbol:'BTC-USD',asset_id:8}]};
+test('points mode ignores chart targets and preserves maker and hedge selection',()=>{
+ const config=buildSimpleConfig({...common,farm_mode:'points',history_entry_pct:'',history_exit_pct:''},identities,quote);
+ assert.equal(config.intent.stepwise.pricing_rule,'POINTS_V1');
+ assert.equal(config.intent.stepwise.entry_target_bps,undefined);
+ assert.equal(config.intent.stepwise.exit_target_bps,undefined);
+ assert.deepEqual(config.legs.map(l=>l.identity),identities);
+ assert.equal(config.legs[1].fee_rate_cap,'0.0005');
+});
 test('both chart targets become exact scoped strategy terms, without a time-based price relaxation',()=>{
  const config=buildSimpleConfig(common,identities,quote,['','.001']);
  assert.equal(config.intent.stepwise.entry_target_bps,'-5');

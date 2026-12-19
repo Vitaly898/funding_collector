@@ -19,6 +19,7 @@ from .live import Order
 from .live_worker import Worker, elapsed_ms, submission_response_lost
 from .stepwise import ENTRY_WINDOW_SECONDS, UnsentMakerQuoteMoved, entry_deadline_reached, entry_mid_spread_bps, entry_minimum, set_entry_fees
 from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, target_maker_check
+from .stepwise import points_mode, points_quote
 
 TERMINAL_STATUSES = {'COMPLETED_CONFIRMED', 'ENTRY_FINISHED', 'ENTRY_PAUSED', 'ATTENTION', 'UNKNOWN'}
 CHILD_MODE = 'STEP_CHILD_V2'
@@ -134,7 +135,8 @@ class StepwiseWorker(Worker):
             'PRIMARY_PENDING': self._observe_primary,
             'HEDGE_PENDING': self._observe_hedge,
         }
-        tracks_hedge_attempts = 'min_spread_bps' not in state or 'exit_target_bps' in state
+        tracks_hedge_attempts = ('min_spread_bps' not in state or 'exit_target_bps' in state
+                                 or points_mode(state['intent']['stepwise']))
         try:
             if ('entry_deadline' not in state and 'min_spread_bps' not in state
                     and timed_maker(state['intent']['stepwise'])):
@@ -271,7 +273,7 @@ class StepwiseWorker(Worker):
             *samples, started_at=state.get('entry_started_at'), now=now,
         )
         signal_at = time.time()
-        if timed_maker(policy):
+        if timed_maker(policy) and not points_mode(policy):
             spread = entry_mid_spread_bps(state['intent']['side'], samples[0][1], samples[1][1], now=now)
             minimum = entry_minimum(policy, state.get('entry_started_at'), now)
             if spread is None:
@@ -288,7 +290,8 @@ class StepwiseWorker(Worker):
             if state['status'] != 'WAITING':
                 state.update(
                     status='WAITING',
-                    waiting_reason='No admissible fresh pair-cost edge/depth; no order',
+                    waiting_reason=('No fresh passive quote or hedge depth' if points_mode(policy)
+                                    else 'No admissible fresh pair-cost edge/depth; no order'),
                 )
                 self._save(state, 'waiting_pair_cost')
             return
@@ -320,6 +323,8 @@ class StepwiseWorker(Worker):
         await self._submit(child, 'primary')
 
     def _log_entry_check(self, state, reason, spread, now, fresh_until=None, maker_spread=None):
+        if points_mode(state['intent']['stepwise']):
+            return
         minimum = entry_minimum(state['intent']['stepwise'], state.get('entry_started_at'), now)
         # Display history only. An unavailable pair still has no current spread.
         last_spread = ((self.entry_check or {}).get('last_spread_bps')
@@ -388,7 +393,7 @@ class StepwiseWorker(Worker):
             # Entry pricing is irrelevant now. Only read a book if a confirmed
             # fill actually needs a hedge; public reads must not delay cancel.
             return await self._reconcile_primary(state, self.hedge_snapshot)
-        if 'entry_target_bps' in state['intent']['stepwise']:
+        if 'entry_target_bps' in state['intent']['stepwise'] or points_mode(state['intent']['stepwise']):
             # Use the same synchronized pair source as initial placement. A fill
             # needs only the independent hedge book, even if the pair is stale.
             return await self._reconcile_primary(state, self.hedge_snapshot, read_pair=self.snapshots)
@@ -515,6 +520,9 @@ class StepwiseWorker(Worker):
             return False
         now = time.time()
         intent = state['intent']
+        if points_mode(policy):
+            quote = points_quote(intent['side'], number(child['intent']['quantity'], True), primary, hedge, now)
+            return quote is not None and quote['primary_price'] == number(child['intent']['primary_price'])
         spread = entry_mid_spread_bps(intent['side'], primary[1], hedge[1], now=now)
         if 'entry_target_bps' in policy:
             reason, maker_spread = target_maker_check(
@@ -562,7 +570,7 @@ class StepwiseWorker(Worker):
         side = 'sell' if child['intent']['side'] == 'buy' else 'buy'
         try:
             market, book, _ = read_book()
-            if (previous or 'exit_deadline' in state) and not 0 <= time.time() - book.observed_at <= 3:
+            if (previous or 'exit_deadline' in state or points_mode(state['intent']['stepwise'])) and not 0 <= time.time() - book.observed_at <= 3:
                 raise Reject('stale hedge book')
             depth = executable_depth(state['intent']['stepwise'], book, side, quantity)
         except (OSError, Reject):
