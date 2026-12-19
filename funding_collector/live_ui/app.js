@@ -1499,10 +1499,14 @@ function runTitle(row){
  const cycle=row.cycle==null?'':` · цикл ${row.cycle} из ${row.cycles}`;
  return row.run_number==null?label:`${label} · прогон ${row.run_number}${cycle}`;
 }
+function historyTitle(row){
+ const symbols=[...new Set(row.legs.map(leg=>leg.symbol).filter(Boolean))].join(' / ');
+ return [symbols,runTitle(row)].filter(Boolean).join(' · ');
+}
 async function openHistoryCard(row){
  const version=++historyDetailVersion;
  const active=()=>version===historyDetailVersion&&historyModal.open;
- $('history-title').textContent=runTitle(row);
+ $('history-title').textContent=historyTitle(row);
  historyCard.replaceChildren();
  const legs=cardText(historyCard,'div','','pair');
  row.legs.forEach((leg,n)=>{
@@ -1563,7 +1567,8 @@ function renderHistoryPage(){
  const start=historyPage*historyPageSize;
  for(const row of historyRows.slice(start,start+historyPageSize)){
   const line=cardText(historyList,'article','','strategy-card');
-  cardText(line,'h3',`${runTitle(row)} · ${historyDate(row.closed_at)}`);
+  const title=historyTitle(row);
+  cardText(line,'h3',`${title} · ${historyDate(row.closed_at)}`);
   cardText(line,'p',row.no_fills?`${row.legs[0].symbol} · вход завершён без сделок`:`${row.quantity} ${row.legs[0].symbol} на ногу · ${dollars(Number(row.trade_pnl))} до комиссий`);
   const actions=cardText(line,'div','','actions');
   const open=cardText(actions,'button','Открыть');
@@ -1572,7 +1577,7 @@ function renderHistoryPage(){
   const remove=cardText(actions,'button','Удалить из истории','secondary');
   remove.type='button';
   remove.addEventListener('click',async()=>{
-   if(remove.disabled||!window.confirm(`Удалить ${runTitle(row)} из истории? Журналы сделок сохранятся.`))return;
+   if(remove.disabled||!window.confirm(`Удалить ${title} из истории? Журналы сделок сохранятся.`))return;
    remove.disabled=true;
    const generation=client.generation;
    try{
