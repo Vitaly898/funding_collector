@@ -318,8 +318,11 @@ class StepwiseWorker(Worker):
 
     def _log_entry_check(self, state, reason, spread, now, fresh_until=None, maker_spread=None):
         minimum = entry_minimum(state['intent']['stepwise'], state.get('entry_started_at'), now)
+        # Display history only. An unavailable pair still has no current spread.
+        last_spread = ((self.entry_check or {}).get('last_spread_bps')
+                       if spread is None else str(spread))
         self.entry_check = dict(spread_bps=None if spread is None else str(spread),
-                                minimum_bps=str(minimum), fresh_until=fresh_until)
+                                last_spread_bps=last_spread, minimum_bps=str(minimum), fresh_until=fresh_until)
         if maker_spread is not None:
             self.entry_check['maker_spread_bps'] = str(maker_spread)
         key = (reason, minimum)

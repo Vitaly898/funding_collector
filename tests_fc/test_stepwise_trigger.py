@@ -87,6 +87,21 @@ def test_lost_window_rejected_at_durable_reservation_before_send(tmp_path,failur
     finally:ledger.close()
 
 
+def test_missing_books_preserve_only_display_history(tmp_path):
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps='50'))
+    entry.h.sample = sample('99', '100', asset=2)
+    with entry.worker() as worker:
+        asyncio.run(worker.tick('entry'))
+        previous = worker.entry_check['spread_bps']
+        assert previous is not None
+        entry.h.sample[1].observed_at -= 4
+        for _ in range(2):
+            assert asyncio.run(worker.tick('entry'))['status'] == 'WAITING'
+            assert worker.entry_check['spread_bps'] is None
+            assert worker.entry_check['last_spread_bps'] == previous
+        assert not entry.p.calls
+
+
 def test_hidden_between_poll_opportunity_is_not_claimed_captured(tmp_path):
     """A window absent from the samples read by the worker cannot be traded."""
     p,h=venues();counter={'sample':sample('99','100',asset=2)}

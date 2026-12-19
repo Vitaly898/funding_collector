@@ -1664,8 +1664,10 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
    const policy=(state?.intent??row.strategies?.find(item=>item.id===card.dataset.strategyId)?.intent)?.stepwise;
    const threshold=check?.minimum_bps??policy?.entry_target_bps??state?.active_entry_min_bps??policy?.buffer_bps??0;
    const fresh=check?.spread_bps!=null&&Date.now()/1000<=check.fresh_until;
-    field.textContent=`Спред на графике: ${fresh?percentNumber(check.spread_bps,4,'exceptZero')+'%':'—'}`;
-   field.title=fresh?'':check?.spread_bps==null?'Нет свежих данных':`Последний спред (устарел): ${percentNumber(check.spread_bps,4,'exceptZero')}%`;
+    const displayed=check?.spread_bps??check?.last_spread_bps;
+    const previous=!fresh&&displayed!=null;
+    field.textContent=`Спред на графике: ${displayed==null?'—':percentNumber(displayed,4,'exceptZero')+'%'}${previous?' (предыдущий)':''}`;
+    field.title=previous?'Последний расчёт по свежим стаканам. Новых данных пока нет.':displayed==null?'Ещё нет расчёта':'';
     card.querySelector('.strategy-entry-target').textContent=`Цель входа: ≥ ${percentNumber(threshold,4,'exceptZero')}%`;
     const maker=card.querySelector('.strategy-maker-spread');
     if(maker){
