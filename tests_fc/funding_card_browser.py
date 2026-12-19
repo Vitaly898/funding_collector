@@ -1,5 +1,6 @@
 """Verify holding decisions and the final dollar result without exchange traffic."""
 import os
+import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -99,12 +100,14 @@ def main():
         expect(card.locator('.strategy-entry-target')).to_have_text('Цель входа: ≥ +0,2%')
         expect(card.locator('.strategy-market-sources')).to_be_hidden()
         state['entry_check']['fresh_until']=0
-        expect(spread).to_have_text('Спред на графике: +0,2124% (предыдущий)')
+        expect(spread).to_have_class(re.compile(r'\bmuted\b'))
+        expect(spread).to_have_text('Спред на графике: +0,2124%')
         expect(maker).to_have_text('Спред лимитки с хеджем: —')
         state['entry_check'].update(spread_bps=None, last_spread_bps='0', fresh_until=None)
-        expect(spread).to_have_text('Спред на графике: 0% (предыдущий)')
+        expect(spread).to_have_text('Спред на графике: 0%')
         state['entry_check'].update(spread_bps='-12', last_spread_bps='-12', fresh_until=time.time()+60)
         expect(spread).to_have_text('Спред на графике: -0,12%')
+        expect(spread).not_to_have_class(re.compile(r'\bmuted\b'))
         card.locator('details[data-strategy-id] > summary').click()
         expect(card.locator('.strategy-market-sources')).to_be_visible()
         state.update(status='COMPLETED_CONFIRMED', accepted_quantity='.2',

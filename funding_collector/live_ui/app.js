@@ -1798,7 +1798,8 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
    const fresh=check?.spread_bps!=null&&Date.now()/1000<=check.fresh_until;
     const displayed=check?.spread_bps??check?.last_spread_bps;
     const previous=!fresh&&displayed!=null;
-    field.textContent=`Спред на графике: ${displayed==null?'—':percentNumber(displayed,4,'exceptZero')+'%'}${previous?' (предыдущий)':''}`;
+    field.textContent=`Спред на графике: ${displayed==null?'—':percentNumber(displayed,4,'exceptZero')+'%'}`;
+    field.classList.toggle('muted',previous);
     field.title=previous?'Последний расчёт по свежим стаканам. Новых данных пока нет.':displayed==null?'Ещё нет расчёта':'';
     card.querySelector('.strategy-entry-target').textContent=`Цель входа: ≥ ${percentNumber(threshold,4,'exceptZero')}%`;
     const maker=card.querySelector('.strategy-maker-spread');
