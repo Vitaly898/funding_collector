@@ -116,6 +116,9 @@ summary { font-size:15px; color:var(--ink); font-weight:550 }
 .strategy-entry-quotes { flex:0 0 100%; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,21ch),1fr)); gap:2px 12px; font-variant-numeric:tabular-nums }
 .strategy-card-meta { display:flex; align-items:baseline; justify-content:space-between; gap:8px }
 .strategy-card-meta .eyebrow { min-width:0; overflow-wrap:anywhere }
+.points-card-timing { display:grid; justify-items:end; text-align:right; line-height:1.35; gap:2px }
+.points-card-timing small { margin:0 }
+.points-card-cycle { font-size:13px; color:var(--muted) }
 .strategy-clock { flex:none; color:var(--ink); font-size:14px; white-space:nowrap; font-variant-numeric:tabular-nums }
 .position-result { display:grid; grid-template-columns:1fr auto; align-items:center; padding:16px 20px; border-radius:12px; background:#1d302d }
 .position-result strong { font-size:20px }

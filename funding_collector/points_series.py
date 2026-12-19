@@ -15,6 +15,10 @@ from .stepwise import points_mode
 from .supervised import load_config
 
 
+def _cycle_prefix(series_id):
+    return 'points-' + hashlib.sha256(series_id.encode()).hexdigest()[:32]
+
+
 def validate_series(configs, schedule):
     fields = {'cycles', 'hold_min', 'hold_max', 'pause_min', 'pause_max'}
     if (not isinstance(schedule, dict) or set(schedule) != fields
@@ -47,19 +51,35 @@ class PointsSeries:
         self.lock = threading.RLock()
         self.path = root/'points-series.sqlite3'
         self.state = None
+        self._by_prefix = {}
         self.cancel = threading.Event()
         self.thread = None
         if self.path.exists():
             with closing(sqlite3.connect(self.path)) as db:
-                row = db.execute('SELECT state FROM series ORDER BY rowid DESC LIMIT 1').fetchone()
-            if row:
-                self.state = json.loads(row[0])
-                if self.state['running']:
-                    self._update(running=False, phase='STOPPED', deadline=None)
+                for (raw,) in db.execute('SELECT state FROM series ORDER BY rowid'):
+                    self.state = json.loads(raw)
+                    self._by_prefix[_cycle_prefix(self.state['id'])] = self.state
+            if self.state and self.state['running']:
+                self._update(running=False, phase='STOPPED', deadline=None)
 
     def snapshot(self):
         with self.lock:
-            return deepcopy(self.state)
+            if self.state is not None:
+                return deepcopy({key: value for key, value in self.state.items() if key != 'holds'})
+
+    def card_progress(self, strategy_id):
+        prefix, _, suffix = strategy_id.rpartition('-')
+        with self.lock:
+            series = self._by_prefix.get(prefix)
+            if not series or not suffix.isascii() or not suffix.isdecimal():
+                return None
+            cycle = int(suffix)
+            if not 1 <= cycle <= series['cycle'] or str(cycle) != suffix:
+                return None
+            schedule = series['schedule']
+            started, seconds = series.get('holds', {}).get(suffix, (None, None))
+            return dict(cycle=cycle, total=schedule['cycles'], hold_min=schedule['hold_min'],
+                        hold_max=schedule['hold_max'], hold_started_at=started, hold_seconds=seconds)
 
     def _update(self, **changes):
         with self.lock:
@@ -67,6 +87,7 @@ class PointsSeries:
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute('UPDATE series SET state=? WHERE id=?', (json.dumps(state), state['id']))
             self.state = state
+            self._by_prefix[_cycle_prefix(state['id'])] = state
 
     def start(self, ident, configs, schedule, execute):
         with self.lock:
@@ -90,8 +111,15 @@ class PointsSeries:
                 raise
 
     def _wait(self, phase, lo, hi):
-        deadline = time.time() + random.randint(lo * 60, hi * 60)
-        self._update(phase=phase, deadline=deadline)
+        seconds = random.randint(lo * 60, hi * 60)
+        start = time.time()
+        deadline = start + seconds
+        changes = dict(phase=phase, deadline=deadline)
+        if phase == 'HOLDING':
+            holds = dict(self.state.get('holds', {}))
+            holds[str(self.state['cycle'])] = (start, seconds)
+            changes['holds'] = holds
+        self._update(**changes)
         if self.cancel.wait(max(0, deadline - time.time())):
             raise Reject('series_stopped')
 
@@ -104,8 +132,7 @@ class PointsSeries:
                     break
                 index = n % len(configs)
                 config = deepcopy(configs[index])
-                digest = hashlib.sha256(self.state['id'].encode()).hexdigest()[:32]
-                ident = config['intent']['id'] = f'points-{digest}-{n+1}'
+                ident = config['intent']['id'] = f"{_cycle_prefix(self.state['id'])}-{n+1}"
                 self._update(cycle=n+1, pair=index, strategy_id=ident, phase='OPENING', deadline=None)
                 execute(config, False, self.cancel)
                 self._wait('HOLDING', schedule['hold_min'], schedule['hold_max'])

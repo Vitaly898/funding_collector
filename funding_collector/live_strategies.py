@@ -6,6 +6,7 @@ import time
 from .domain import Reject
 from .live_web_service import LiveService, OMITTED
 from .operation_history import STRATEGY_DIRECTORY
+from .stepwise import points_mode
 
 
 class StrategyService(LiveService):
@@ -275,6 +276,10 @@ class StrategyService(LiveService):
         for runtime in self._runtimes():
             scope = result if runtime is self else runtime.status(authority_id=authority_id)
             for strategy in list(scope['strategies']):
+                if points_mode(strategy['intent'].get('stepwise')) and hasattr(self, 'points_series'):
+                    progress = self.points_series.card_progress(strategy['id'])
+                    if progress:
+                        strategy['points_cycle'] = progress
                 runs[strategy['id']] = {field: scope[field] for field in
                                         ('state', 'running', 'vaults', 'last_error', 'connections', 'fee_rate_caps')}
                 if runtime is not self:

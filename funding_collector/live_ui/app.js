@@ -1351,17 +1351,23 @@ function cardText(parent,tag,value,className){
  if(className)node.className=className;
  parent.append(node);return node;
 }
+function durationHMS(seconds){
+ const pad=value=>String(value).padStart(2,'0');
+ return `${pad(Math.floor(seconds/3600))}:${pad(Math.floor(seconds/60)%60)}:${pad(seconds%60)}`;
+}
 function updateStrategyClocks(){
  const now=Date.now()/1000;
  for(const clock of document.querySelectorAll('.strategy-clock')){
   const countdown=clock.dataset.deadline!==undefined;
   const elapsed=countdown?Math.ceil(Number(clock.dataset.deadline)-now):
-   Math.floor(Number(clock.dataset.end??now)-Number(clock.dataset.start));
+   Math.floor(Number(clock.dataset.end??now)-Number(clock.dataset.start??now));
   const seconds=Math.max(0,elapsed);
   const pad=value=>String(value).padStart(2,'0');
   const duration=countdown?`${pad(Math.floor(seconds/60))}:${pad(seconds%60)}`:
-   `${pad(Math.floor(seconds/3600))}:${pad(Math.floor(seconds/60)%60)}:${pad(seconds%60)}`;
-  const text=`${countdown?'До паузы':'Удержание'}: ${duration}`;
+   durationHMS(seconds);
+  const text=clock.dataset.plan!==undefined
+   ?`${clock.dataset.start===undefined?'—':duration} / ${clock.dataset.plan}`
+   :`${countdown?'До паузы':'Удержание'}: ${duration}`;
   if(clock.textContent!==text)clock.textContent=text;
  }
 }
@@ -1565,6 +1571,8 @@ historyCapture.addEventListener('click',async()=>{
  const ticker=strategy.legs[0]?.symbol?.replace(/^io:/,'')||'Стратегия';
  const meta=cardText(card,'div','','strategy-card-meta');
  cardText(meta,'small',strategyName(strategy.id),'eyebrow');
+ const points=pointsMode(strategy.intent.stepwise);
+ const timing=points?cardText(meta,'div','','points-card-timing'):meta;
  const heading=cardText(card,'div','','card-heading');cardText(heading,'h2',ticker);
  strategy.legs.forEach((leg,n)=>{
   const buy=(strategy.intent.side==='buy')===(n===0);
@@ -1582,16 +1590,29 @@ historyCapture.addEventListener('click',async()=>{
   if(running&&s?.entry_deadline&&!exit&&['WAITING','NEW','RUNNING'].includes(s.status)){
     const deadline=new Date(s.entry_deadline*1000).toLocaleTimeString('ru-RU');
    const settling=Date.now()/1000>=s.entry_deadline&&['PRIMARY_PENDING','HEDGE_PENDING'].includes(s.phase);
-   const clock=cardText(meta,'span','','strategy-clock');
+   const clock=cardText(timing,'span','','strategy-clock');
    clock.dataset.deadline=s.entry_deadline;
    clock.title=`Попытка входа №${s.entry_attempt} · набор до ${deadline}`;
    if(settling)cardText(summary,'span','Час входа истёк. До решения по объёму бот должен сверить заявки и завершить хедж.');
-  }else if(s?.status==='COMPLETED_CONFIRMED'){
-   const start=s.journal?.findLast(e=>['completed_confirmed_positions_remain_open','entry_decision_accept'].includes(e.event))?.at;
-   if(start!=null){
-    const clock=cardText(meta,'span','','strategy-clock');
+  }
+  const cycle=strategy.points_cycle;
+  if(points||s?.status==='COMPLETED_CONFIRMED'){
+   const start=cycle?.hold_started_at??s?.journal?.findLast(e=>['completed_confirmed_positions_remain_open','entry_decision_accept'].includes(e.event))?.at;
+   if(points||start!=null){
+    if(points)cardText(timing,'small','Удержание · прошло / план');
+    const clock=cardText(timing,'span','','strategy-clock');
     if(primary)clock.id='strategy-hold-time';
-    clock.dataset.start=start;
+    if(start!=null)clock.dataset.start=start;
+    if(points){
+     let plan='до ручного выхода';
+     if(cycle){
+      plan=`${cycle.hold_min}–${cycle.hold_max} мин`;
+      if(cycle.hold_seconds!=null)plan=durationHMS(cycle.hold_seconds);
+      else if(cycle.hold_min===cycle.hold_max)plan=durationHMS(cycle.hold_min*60);
+      cardText(timing,'span',`Цикл ${cycle.cycle} из ${cycle.total}`,'points-card-cycle');
+     }
+     clock.dataset.plan=plan;
+    }
     if(exit?.journal?.length)clock.dataset.end=exit.journal[0].at;
    }
   }

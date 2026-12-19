@@ -115,3 +115,8 @@ def test_stop_interrupts_random_hold_without_authorizing_close_or_next_entry(tmp
     series.thread.join(2)
     assert executed == [False]
     assert series.snapshot()['phase'] == 'STOPPED'
+    ident = series.snapshot()['strategy_id']
+    card = series.card_progress(ident)
+    assert (card['cycle'], card['total'], card['hold_seconds']) == (1, 2, 300)
+    assert card['hold_started_at'] > 0
+    assert points_series.PointsSeries(tmp_path).card_progress(ident) == card

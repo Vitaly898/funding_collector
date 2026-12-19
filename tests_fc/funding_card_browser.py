@@ -112,6 +112,14 @@ def main():
         strategy['status']=state['status']
         expect(clock).to_contain_text('Удержание')
         expect(clock).not_to_contain_text('До паузы')
+        intent['stepwise'] = dict(mode=policy['mode'], pricing_rule='POINTS_V1', maker_timeout_seconds=60,
+                                  total_target='1', per_order_step='1')
+        strategy['points_cycle'] = dict(cycle=1, total=3, hold_started_at=time.time()-60,
+                                        hold_seconds=150, hold_min=2, hold_max=3)
+        timing=card.locator('.points-card-timing')
+        expect(timing).to_contain_text('Удержание · прошло / план')
+        expect(timing.locator('.strategy-clock')).to_contain_text(' / 00:02:30')
+        expect(timing.locator('.strategy-clock + .points-card-cycle')).to_have_text('Цикл 1 из 3')
         browser.close()
     assert not errors, errors
 
