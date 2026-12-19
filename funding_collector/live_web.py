@@ -111,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('invalid target exit')
                     elif 'min_spread_bps' not in data:
                         raise ValueError('missing exit threshold')
+                elif name == 'launch_points':
+                    data = self.body(fields, ('restart_of',))
                 else:
                     data = self.body(fields)
                 s.service._authorization_lock=s.sessions.lock
@@ -313,7 +315,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,s.service.stop())
         if not s.mutation_limit.allow() or not s.kdf.acquire(blocking=False):return self.reply(429,{'error':'rate_limited'})
         try:
-            data=self.body(fields,('preview_quantity','preview_notional','order_notional')) if name=='quote' else self.body(fields)
+            optional={'quote':('preview_quantity','preview_notional','order_notional'), 'configure':('restart_of',)}
+            data=self.body(fields,optional.get(name,()))
             token=self.token('fc_session')
             if s.sessions.validate(token)!=csrf:
                 status,result=401,{'error':'authentication_required'}

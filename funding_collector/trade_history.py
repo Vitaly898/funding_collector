@@ -38,17 +38,27 @@ def archived_trade(directory, strategy_id):
         if row is None:
             return None
         state = json.loads(row[0])
-        if state['status'] != 'COMPLETED_CONFIRMED' or state['intent']['id'] != strategy_id:
+        if state['intent']['id'] != strategy_id:
             return None
         states.append(state)
+        if folder == 'worker' and state['status'] == 'ENTRY_FINISHED':
+            break
+        if state['status'] != 'COMPLETED_CONFIRMED':
+            return None
     config = read_private(directory/'config.json')
     if config['intent']['id'] != strategy_id:
         raise Reject('history strategy identity mismatch')
-    return config['legs'], dict(states[0], exit=states[1])
+    return config['legs'], dict(states[0], exit=states[1] if len(states)>1 else None)
 
 
 def trade_summary(legs, state, *, detail=False):
     close = state.get('exit')
+    if state['status'] == 'ENTRY_FINISHED' and not close and not any(state['fills'].values()):
+        journal = state.get('journal') or []
+        intent = state['intent']
+        return dict(id=intent['id'], side=intent['side'], quantity='0', original_target=intent['quantity'],
+                    no_fills=True, opened_at=None, closed_at=journal[-1]['at'] if journal else None,
+                    legs=[dict(deployment=leg['identity']['deployment'], symbol=leg['symbol']) for leg in legs])
     if state['status'] != 'COMPLETED_CONFIRMED' or not close or close['status'] != 'COMPLETED_CONFIRMED':
         return None
     intent = state['intent']

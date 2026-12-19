@@ -164,6 +164,47 @@ def test_save_restart_preserves_execution_and_restores_entire_queue(tmp_path):
         assert app.status()['strategies'][0]['restart_settings'] == draft
 
 
+def test_series_cycles_and_restarts_share_card_but_keep_named_history(tmp_path, monkeypatch):
+    from funding_collector.live_web_service import LiveService
+    root = tmp_path / 'live'
+    grant = dict(authority_id='test', epoch=0)
+    schedule = dict(cycles=2, hold_min=1, hold_max=1, pause_min=0, pause_max=0)
+    configs = [strategy('night', symbol, index) for index, symbol in enumerate(('NVDA','ETH'))]
+    for config in configs:
+        policy = config['intent']['stepwise']
+        del policy['buffer_bps']
+        policy['pricing_rule'] = 'POINTS_V1'
+
+    def completed(runtime, ident, *args, **kwargs):
+        closing = bool(kwargs.get('exit_mode'))
+        state = dict(intent=dict(runtime._config.intent, side='sell' if closing else 'buy'),
+                     status='COMPLETED_CONFIRMED', phase='COMPLETE', primary_filled='.5',
+                     hedge_filled='.5', residual_base='0', analytics={}, journal=[],
+                     fills={k:[dict(quantity='.5',price='100',fee='0',fee_currency='USD',executed_at=1)]
+                            for k in ('primary','hedge')})
+        if closing:
+            runtime._state['exit'] = state
+        else:
+            runtime._state = state
+
+    with closing(StrategyService(root)) as app:
+        app.configure(strategy('morning', 'ETH'))
+        monkeypatch.setattr(LiveService, 'launch', completed)
+        monkeypatch.setattr(LiveService, 'launch_exit', completed)
+        monkeypatch.setattr(app.points_series, '_wait', lambda *_: None)
+        app.launch_points('night', configs, schedule, True, restart_of='morning', **grant)
+        app.points_series.thread.join(3)
+        assert app.points_series.snapshot()['phase'] == 'DONE'
+        card, = app.status()['strategies']
+        assert (card['card_id'],card['name_id'],card['run_number'],card['points_cycle']['cycle']) == ('morning','night',2,2)
+        app.configure(strategy('day', 'BTC'), restart_of=card['id'])
+        latest, = app.status()['strategies']
+        assert (latest['card_id'],latest['id'],latest['run_number']) == ('morning','day',3)
+        history = app.trade_history()['strategies']
+        assert {(r['cycle'],r['legs'][0]['symbol']) for r in history} == {(1,'NVDA'),(2,'ETH')}
+        assert all((r['name_id'],r['run_number'],r['card_id']) == ('night',2,'morning') for r in history)
+
+
 def test_shared_nonce_history_and_writer_lock(tmp_path):
     from funding_collector.live import Identity
 
@@ -286,3 +327,18 @@ def test_scoped_entry_decision_after_restart_respects_writer_and_market_ownershi
         else:
             assert row['status'] == 'ENTRY_FINISHED'
             app._check_market_ownership(app)
+            app.configure(strategy('renamed', 'BTC', 1), restart_of='pair')
+            visible = app.status()['strategies']
+            assert {s['id'] for s in visible} == {'competing', 'renamed'}
+            card = next(s for s in visible if s['id'] == 'renamed')
+            assert (card['card_id'], card['run_number'], card['name_id']) == ('pair', 2, 'renamed')
+            previous, = app.trade_history()['strategies']
+            assert previous['name_id'] == 'pair' and previous['run_number'] == 1 and previous['no_fills']
+            with pytest.raises(Reject, match='strategy_mismatch'):
+                app.configure(strategy('duplicate', 'ETH'), restart_of='pair')
+    if not partial:
+        with closing(StrategyService(root)) as app:
+            assert {s['card_id'] for s in app.status()['strategies']} == {'pair','competing'}
+            app.delete_strategy('renamed', True, **grant)
+            assert [s['id'] for s in app.status()['strategies']] == ['competing']
+            assert app.trade_history('pair')['no_fills']

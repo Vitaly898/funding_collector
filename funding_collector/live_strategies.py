@@ -1,6 +1,7 @@
 """Own a set of isolated strategy runtimes in one live web service."""
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ class StrategyService(LiveService):
         self._strategies_lock = threading.RLock()
         self._additional = {}
         self._strategy_writes = threading.RLock()
+        self._run_links = {}
         super().__init__(root, **kwargs)
         try:
             from .points_series import PointsSeries
@@ -31,6 +33,12 @@ class StrategyService(LiveService):
                     config = self._additional[path.name]._config
                     if config is not None and config.intent['id'] != path.name:
                         raise Reject('invalid_persisted_state')
+            self._links_path = self.root / 'strategy-run-links.json'
+            if self._links_path.exists():
+                links = json.loads(self._links_path.read_bytes())
+                # The link is journaled before creating the successor. A crash
+                # before its config/series commit must leave the old card usable.
+                self._run_links = {key: link for key, link in links.items() if self._known_run(key)}
         except BaseException:
             self.close()
             raise
@@ -59,14 +67,91 @@ class StrategyService(LiveService):
             raise Reject('strategy_mismatch')
         return runtime
 
-    def launch_points(self, strategy_id, configs, schedule, positions_flat_confirmed, *, epoch, authority_id):
+    def _known_run(self, ident):
+        from .strategy_archive import tombstoned
+        if self.points_series.contains_series(ident):
+            return True
+        return any((r._config and r._config.intent['id'] == ident) or tombstoned(r.root, ident)
+                   for r in self._runtimes())
+
+    def _cycle_configured(self, ident):
+        with self._strategies_lock:
+            runtime = self._additional.get(ident)
+            if runtime is None:
+                return False
+            if runtime._config:
+                return True
+        from .strategy_archive import tombstoned
+        return tombstoned(runtime.root, ident)
+
+    def _visible_run_limits(self, series, links):
+        # A series announces the next cycle before the child's config exists.
+        # Keep the previous card through that transition or a failed first setup.
+        superseded = {link['previous'] for link in links.values()
+                      if 'first_cycle' not in link or self._cycle_configured(link['first_cycle'])}
+        pending = series['id'] if series and not self._cycle_configured(series['strategy_id']) else None
+        return superseded, pending
+
+    def _current_run(self, ident):
+        if not self._valid_id(ident):
+            raise Reject('strategy_mismatch')
+        cycle = self.points_series.card_progress(ident)
+        run = cycle['series_id'] if cycle else ident
+        series = self.points_series.snapshot()
+        superseded, pending = self._visible_run_limits(series, self._run_links)
+        if pending and series['running'] and (run == pending or self._run_links.get(pending, {}).get('previous') == run):
+            raise Reject('strategy_running')
+        if run in superseded or (cycle and cycle['cycle'] != cycle['latest_cycle'] - (pending == run)):
+            raise Reject('strategy_mismatch')
+        return run
+
+    @contextmanager
+    def _link_restart(self, previous, ident, epoch, *, series_run=False):
+        """Under the strategy write lock; never recycle an execution ID or its journal."""
+        from .paper import atomic_json
+        if previous is None:
+            yield
+            return
+        source = self._runtime(previous)
+        run = self._current_run(previous)
+        series = self.points_series.snapshot()
+        with source._meta:
+            if not source._config or source._config.intent['id'] != previous:
+                raise Reject('strategy_mismatch')
+            state = source._state
+            if (source._running or (series and series['running'] and series['id'] == run)
+                    or (state and state['status'] != 'ENTRY_FINISHED'
+                        and (state.get('exit') or {}).get('status') != 'COMPLETED_CONFIRMED')):
+                raise Reject('strategy_running')
+        if ident in self._run_links or self._known_run(ident):
+            raise Reject('strategy_mismatch')
+        old = self._run_links
+        parent = old.get(run, {})
+        link = dict(previous=run, card_id=parent.get('card_id', run), number=parent.get('number', 1)+1)
+        if series_run:
+            from .points_series import cycle_id
+            link['first_cycle'] = cycle_id(ident, 1)
+        linked = {**old, ident: link}
+        with self._custody_commit(epoch):
+            atomic_json(self._links_path, linked)
+        try:
+            yield
+        finally:
+            if self._known_run(ident):
+                self._run_links = linked
+            else:
+                atomic_json(self._links_path, old)
+
+    def launch_points(self, strategy_id, configs, schedule, positions_flat_confirmed, *, epoch, authority_id,
+                      restart_of=None):
         from .points_series import validate_series
         if not self._valid_id(strategy_id) or positions_flat_confirmed is not True:
             raise Reject('invalid_points_schedule')
         self._fence(epoch)
         validate_series(configs, schedule)
-        with self._strategy_writes, self._custody_commit(epoch):
-            self.points_series.start(strategy_id, configs, schedule, self._execute_points_leg_pair)
+        with self._strategy_writes, self._link_restart(restart_of, strategy_id, epoch, series_run=True):
+            with self._custody_commit(epoch):
+                self.points_series.start(strategy_id, configs, schedule, self._execute_points_leg_pair)
         return self.status(authority_id=authority_id)
 
     def save_restart(self, strategy_id, configs, schedule, *, epoch, authority_id):
@@ -94,6 +179,7 @@ class StrategyService(LiveService):
                      schedule=schedule, pairs=pairs)
         with self._strategy_writes, self._custody_commit(epoch):
             runtime = self._runtime(strategy_id)
+            self._current_run(strategy_id)
             series = self.points_series.snapshot()
             cycle = self.points_series.card_progress(strategy_id)
             if runtime._running or (cycle and series and series['running'] and series['id'] == cycle['series_id']):
@@ -152,33 +238,34 @@ class StrategyService(LiveService):
             runtime._authorization_lock = self._authorization_lock
         return epoch if runtime is self else runtime._epoch
 
-    def configure(self, config, *, epoch=None):
+    def configure(self, config, *, epoch=None, restart_of=None):
         from .strategy_archive import tombstoned
         epoch = self._epoch if epoch is None else epoch
         ident = config.get('intent', {}).get('id') if isinstance(config, dict) and isinstance(config.get('intent'), dict) else None
         if not self._valid_id(ident):
             raise Reject('invalid_config')
-        with self._strategy_writes:
+        with self._strategy_writes, self._link_restart(restart_of, ident, epoch):
             self._fence(epoch)
+            self._current_run(ident)
             if self._series_owns(ident):
                 raise Reject('strategy_running')
             if tombstoned(self.root, ident):
                 raise Reject('strategy_mismatch')
-            if self._config is None or self._config.intent['id'] == ident:
-                with self._strategies_lock:
-                    exists = ident in self._additional
-                if not exists:
-                    return super().configure(config, epoch=epoch)
-            if config.get('version') != 2:
-                raise Reject('invalid_config')
             with self._strategies_lock:
                 runtime = self._additional.get(ident)
-                if runtime is None:
-                    directory = self.root / STRATEGY_DIRECTORY
-                    directory.mkdir(mode=0o700, exist_ok=True)
-                    runtime = self._additional[ident] = self._new_runtime(directory / ident)
-            runtime.configure(config, epoch=self._authority_for(runtime, epoch))
-            return self.status()
+                primary = not runtime and (self._config is None or self._config.intent['id'] == ident)
+                if not primary:
+                    if config.get('version') != 2:
+                        raise Reject('invalid_config')
+                    if runtime is None:
+                        directory = self.root / STRATEGY_DIRECTORY
+                        directory.mkdir(mode=0o700, exist_ok=True)
+                        runtime = self._additional[ident] = self._new_runtime(directory / ident)
+            if primary:
+                super().configure(config, epoch=epoch)
+            else:
+                runtime.configure(config, epoch=self._authority_for(runtime, epoch))
+        return self.status()
 
     @staticmethod
     def _market_keys(config):
@@ -213,6 +300,7 @@ class StrategyService(LiveService):
     def _run_scoped(self, operation, strategy_id, *, epoch, authority_id, **kwargs):
         with self._strategy_writes:
             self._fence(epoch)
+            self._current_run(strategy_id)
             if self._series_owns(strategy_id):
                 raise Reject('strategy_running')
             runtime = self._runtime(strategy_id)
@@ -233,6 +321,8 @@ class StrategyService(LiveService):
 
     def start(self, *args, **kwargs):
         with self._strategy_writes:
+            if self._config:
+                self._current_run(self._config.intent['id'])
             self._check_market_ownership(self)
             return super().start(*args, **kwargs)
 
@@ -261,6 +351,7 @@ class StrategyService(LiveService):
             if runtime:
                 runtime.stop()
             return self.status()
+        self._current_run(strategy_id)
         runtime = self._runtime(strategy_id)
         if runtime is not self:
             with self._meta:
@@ -278,14 +369,25 @@ class StrategyService(LiveService):
         return super().stop(_timer=_timer)
 
     def trade_history(self, strategy_id=None):
+        def named(row):
+            cycle = self.points_series.card_progress(row['id'], [s['deployment'] for s in row['legs']])
+            run = cycle['series_id'] if cycle else row['id']
+            link = self._run_links.get(run, {})
+            row.update(name_id=run, card_id=link.get('card_id', run), run_number=link.get('number', 1))
+            if cycle:
+                row.update(cycle=cycle['cycle'], cycles=cycle['total'])
+                if strategy_id is not None:
+                    row.update(schedule=cycle['schedule'], pairs=cycle['pairs'])
+            return row
+
         if strategy_id is not None:
             with self._strategies_lock:
                 runtime = self._additional.get(strategy_id, self)
-            return LiveService.trade_history(runtime, strategy_id)
+            return named(LiveService.trade_history(runtime, strategy_id))
         rows, skipped = [], 0
         for runtime in self._runtimes():
             history = LiveService.trade_history(runtime)
-            rows.extend(history['strategies'])
+            rows.extend(named(row) for row in history['strategies'])
             skipped += history['skipped']
         return dict(strategies=sorted(rows, key=lambda row: row['closed_at'] or 0, reverse=True),
                     skipped=skipped)
@@ -300,7 +402,6 @@ class StrategyService(LiveService):
         return LiveService.delete_trade_history(runtime, strategy_id, confirmed)
 
     def _change_connection(self, identity, epoch, authority_id, *, replacement=None):
-        from dataclasses import asdict
         with self._strategy_writes:
             for runtime in self._runtimes():
                 config = runtime._config
@@ -311,13 +412,34 @@ class StrategyService(LiveService):
     def status(self, *, authority_id=None):
         result = super().status(authority_id=authority_id)
         runs = {}
+        visible = {}
+        links = self._run_links
+        series = self.points_series.snapshot() if hasattr(self, 'points_series') else None
+        superseded, pending = self._visible_run_limits(series, links)
         for runtime in self._runtimes():
+            config = runtime._config
+            if not config:
+                continue
+            ident = run_id = config.intent['id']
+            progress = None
+            if points_mode(config.intent.get('stepwise')):
+                progress = self.points_series.card_progress(ident, [s.identity.deployment for s in config.specs])
+                if progress:
+                    run_id = progress['series_id']
+                    if progress['cycle'] < progress['latest_cycle'] - (pending == run_id):
+                        continue
+            if run_id in superseded:
+                continue
             scope = result if runtime is self else runtime.status(authority_id=authority_id)
-            for strategy in list(scope['strategies']):
-                if points_mode(strategy['intent'].get('stepwise')) and hasattr(self, 'points_series'):
-                    progress = self.points_series.card_progress(strategy['id'], [s['deployment'] for s in strategy['legs']])
-                    if progress:
-                        strategy['points_cycle'] = progress
+            for strategy in scope['strategies']:
+                if strategy['id'] != ident:
+                    continue
+                if progress:
+                    strategy['points_cycle'] = progress
+                link = links.get(run_id, {})
+                strategy.update(card_id=link.get('card_id', run_id), run_number=link.get('number', 1), name_id=run_id)
+                if pending and series['running'] and (run_id == pending or links.get(pending, {}).get('previous') == run_id):
+                    strategy['transitioning'] = True
                 settings = runtime._root / 'restart-settings.json'
                 if settings.is_file():
                     draft = json.loads(settings.read_bytes())
@@ -325,10 +447,13 @@ class StrategyService(LiveService):
                         strategy['restart_settings'] = draft
                 runs[strategy['id']] = {field: scope[field] for field in
                                         ('state', 'running', 'vaults', 'last_error', 'connections', 'fee_rate_caps')}
-                if runtime is not self:
-                    result['strategies'].append(strategy)
-        result['strategy_runs'] = runs
-        result['points_series'] = self.points_series.snapshot() if hasattr(self, 'points_series') else None
+                key = strategy['card_id']
+                rank = (strategy['run_number'], strategy.get('points_cycle', {}).get('cycle', 0))
+                if key not in visible or rank > visible[key][0]:
+                    visible[key] = rank, strategy
+        result['strategies'] = [strategy for _, strategy in visible.values()]
+        result['strategy_runs'] = {s['id']: runs[s['id']] for s in result['strategies']}
+        result['points_series'] = series
         return result
 
     def revoke_browser(self):

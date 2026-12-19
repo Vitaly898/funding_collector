@@ -397,7 +397,10 @@ class LiveService:
                       and (strategy_id is None or manifest['strategy_id']==strategy_id)]
 
         def detail(record, scoped_config, saved_state):
-            add_settlement(record,self._settled_amount(scoped_config,saved_state) if scoped_config else None)
+            if scoped_config:
+                record['parameters'] = dict(policy=scoped_config.intent.get('stepwise'), sizing_usd=scoped_config.sizing_usd)
+            if not record.get('no_fills'):
+                add_settlement(record,self._settled_amount(scoped_config,saved_state) if scoped_config else None)
             return record
 
         rows=[]

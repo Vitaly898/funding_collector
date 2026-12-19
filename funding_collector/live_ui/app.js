@@ -360,13 +360,13 @@ function buildSimpleConfig(common,identities,quote,feeCaps=[],selectedMarkets){
 }
 function createAndLaunch(client){
  let pending=false;
- return async function start(config,{confirmed,current,onConfigured=()=>{}}){
+ return async function start(config,{confirmed,current,onConfigured=()=>{},restartOf=null}){
   if(pending)return;
   if(!confirmed)throw Error('CONSENT_REQUIRED');
   if(!current())throw Error('STALE');
   pending=true;
   try{
-   const row=await client.mutate('configure',{config});
+   const row=await client.mutate('configure',restartOf?{config,restart_of:restartOf}:{config});
    if(!current())throw Error('STALE');
    const id=config.intent.id;
    if(!row.strategies?.some(s=>s.id===id))throw Error('strategy_mismatch');
@@ -1122,7 +1122,9 @@ const positionBooks=[null,null];
 let positionState=null;
 let monitoredId=null;
 function monitoredStrategy(row){
- return row?.strategy_runs?.[monitoredId]?monitoredId:row?.state?.intent?.id;
+ const cards=row?.strategies??[];
+ const selected=cards.find(s=>(s.card_id??s.id)===monitoredId);
+ return selected?.id??cards.find(s=>s.id===row?.state?.intent?.id)?.id??cards[0]?.id;
 }
 let lastPositionQuote=null,positionFunding=null,fundingScope=null,nextFundingRead=0;
 const acknowledgedFunding=new Map();
@@ -1296,7 +1298,7 @@ function changeMaker(){
  }
 }
  const tabs=['trade','history','connections','diagnostics'];
- function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});if(name==='history'&&!historyLoaded)loadTradeHistory();}
+ function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});if(name==='history')loadTradeHistory();}
  tabs.forEach((name,n)=>{const button=$('tab-'+name);button.addEventListener('click',()=>openTab(name));button.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(n+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length;openTab(tabs[next]);$('tab-'+tabs[next]).focus();}});});
 for(let n=0;n<2;n++){
  const box=$('leg-'+n),select=$(n?'hedge-deployment':'primary-deployment');
@@ -1378,7 +1380,7 @@ function openStrategyForm(strategy=null, edit=false){
   for(const k of ['cycles','hold_min','hold_max','pause_min','pause_max'])f[k].value=schedule?.[k]??f[k].defaultValue;
   for(const k of ['notional_usd','order_notional_usd'])f[k].value=source.sizing_usd?.[k]??'';
   f.leverage.value=policy?.leverage??1;
-  const name=source.intent.id.replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');
+  const name=(source.name_id??source.intent.id).replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');
   f.label.value=name==='dn'||name==='points'||/^points-[0-9a-f]{32}-\d+$/.test(name)?'':name.slice(0,40);
   for(const [field,bps] of [['history_entry_pct',policy?.entry_target_bps],['history_exit_pct',policy?.exit_target_bps]]){
    f[field].value=bps==null?(pointsMode(policy)?f[field].defaultValue:''):shiftDecimal(bps,-2);
@@ -1469,12 +1471,10 @@ const historyFilter=$('trade-history-filter'),historyRefresh=$('refresh-trade-hi
 const historyCapture=$('capture-history-balances'),historyCaptureStatus=$('history-capture-status');
 const historyModal=$('history-modal'),historyCard=$('history-card');
 const historyPageSize=10;
-let historyLoaded=false;
 let historyRows=[],historyPage=0,historyDetailVersion=0;
 const deletedHistoryIds=new Set();
 for(const [deployment,name] of venues)$('history-venue').append(new Option(name,deployment));
 function resetTradeHistory(){
- historyLoaded=false;
  historyRows=[];historyPage=0;
  deletedHistoryIds.clear();
  historyDetailVersion++;
@@ -1493,10 +1493,16 @@ function resetTradeHistory(){
 function historyDate(at){
  return at==null?'нет данных':new Date(Number(at)*1000).toLocaleString('ru-RU');
 }
+function runTitle(row){
+ const name=strategyName(row.name_id??row.id);
+ const label=name==='points'?'Фарм поинтов':name;
+ const cycle=row.cycle==null?'':` · цикл ${row.cycle} из ${row.cycles}`;
+ return row.run_number==null?label:`${label} · прогон ${row.run_number}${cycle}`;
+}
 async function openHistoryCard(row){
  const version=++historyDetailVersion;
  const active=()=>version===historyDetailVersion&&historyModal.open;
- $('history-title').textContent=strategyName(row.id);
+ $('history-title').textContent=runTitle(row);
  historyCard.replaceChildren();
  const legs=cardText(historyCard,'div','','pair');
  row.legs.forEach((leg,n)=>{
@@ -1506,6 +1512,11 @@ async function openHistoryCard(row){
   cardText(fieldset,'legend',`${side} · ${venue}`);
   cardText(fieldset,'p',`${leg.symbol} · ${row.quantity}`);
  });
+ if(row.no_fills){
+  cardText(historyCard,'p',`Вход завершён без сделок · исходная цель ${row.original_target} · ${historyDate(row.closed_at)}`);
+  historyModal.showModal();
+  return;
+ }
  cardText(historyCard,'p',`Вход: ${historyDate(row.opened_at)} · Выход: ${historyDate(row.closed_at)}`);
  if(row.original_target!=null)cardText(historyCard,'p',`Исходная цель: ${row.original_target} · принят и закрыт объём ${row.quantity} на ногу.`);
  const result=cardText(historyCard,'fieldset','');
@@ -1519,6 +1530,15 @@ async function openHistoryCard(row){
  try{
   const data=await client.tradeHistory(row.id);
   if(!active()||data.id!==row.id)return;
+  const policy=data.parameters?.policy,amounts=data.parameters?.sizing_usd;
+  if(policy){
+   cardText(historyCard,'p',`Параметры прогона: ${amounts?`${amounts.notional_usd} $ на ногу · шаг ${amounts.order_notional_usd} $`:`цель ${policy.total_target} · шаг ${policy.per_order_step}`}`);
+   if(policy.entry_target_bps!=null)cardText(historyCard,'p',`Цель входа ${targetPercent(policy.entry_target_bps)} · цель выхода ${targetPercent(policy.exit_target_bps)}`);
+  }
+  if(data.schedule){
+   const s=data.schedule;
+   cardText(historyCard,'p',`Очередь: ${data.pairs.map(pair=>pair.map(leg=>leg.symbol).join(' / ')).join(' → ')}. Удержание ${s.hold_min}–${s.hold_max} мин · пауза ${s.pause_min}–${s.pause_max} мин.`);
+  }
   message.textContent=`Фандинг: ${data.funding_usdc==null?'нет данных':dollars(Number(data.funding_usdc))}`;
   cardText(result,'p',`Итог с комиссиями и фандингом: ${data.net_usd==null?'нет данных':dollars(Number(data.net_usd))}`);
   const trades=data.fills.map(f=>[
@@ -1543,8 +1563,8 @@ function renderHistoryPage(){
  const start=historyPage*historyPageSize;
  for(const row of historyRows.slice(start,start+historyPageSize)){
   const line=cardText(historyList,'article','','strategy-card');
-  cardText(line,'h3',`${strategyName(row.id)} · ${historyDate(row.closed_at)}`);
-  cardText(line,'p',`${row.quantity} ${row.legs[0].symbol} на ногу · ${dollars(Number(row.trade_pnl))} до комиссий`);
+  cardText(line,'h3',`${runTitle(row)} · ${historyDate(row.closed_at)}`);
+  cardText(line,'p',row.no_fills?`${row.legs[0].symbol} · вход завершён без сделок`:`${row.quantity} ${row.legs[0].symbol} на ногу · ${dollars(Number(row.trade_pnl))} до комиссий`);
   const actions=cardText(line,'div','','actions');
   const open=cardText(actions,'button','Открыть');
   open.type='button';
@@ -1552,7 +1572,7 @@ function renderHistoryPage(){
   const remove=cardText(actions,'button','Удалить из истории','secondary');
   remove.type='button';
   remove.addEventListener('click',async()=>{
-   if(remove.disabled||!window.confirm(`Удалить ${strategyName(row.id)} из истории? Журналы сделок сохранятся.`))return;
+   if(remove.disabled||!window.confirm(`Удалить ${runTitle(row)} из истории? Журналы сделок сохранятся.`))return;
    remove.disabled=true;
    const generation=client.generation;
    try{
@@ -1595,7 +1615,6 @@ async function loadTradeHistory(){
    &&(start===null||row.closed_at>=start)&&(end===null||row.closed_at!==null&&row.closed_at<end));
   historyPage=0;
   renderHistoryPage();
-  historyLoaded=true;
   historyStatus.textContent=historyRows.length?'':'Подтверждённых закрытых стратегий по фильтру нет.';
   if(data.skipped)historyStatus.textContent+=` Не удалось прочитать записей: ${data.skipped}.`;
  }).catch(error=>{
@@ -1638,7 +1657,7 @@ historyCapture.addEventListener('click',async()=>{
  const exit=s?.exit,closed=exit?.status==='COMPLETED_CONFIRMED';
  const ticker=strategy.legs[0]?.symbol?.replace(/^io:/,'')||'Стратегия';
  const meta=cardText(card,'div','','strategy-card-meta');
- cardText(meta,'small',strategyName(strategy.id),'eyebrow');
+ cardText(meta,'small',runTitle(strategy),'eyebrow');
  const points=pointsMode(strategy.intent.stepwise);
  const timing=points?cardText(meta,'div','','points-card-timing'):meta;
  const heading=cardText(card,'div','','card-heading');cardText(heading,'h2',ticker);
@@ -1797,13 +1816,19 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
   $('new-strategy').disabled=(row.connection_catalog||[]).length<2||(!row.strategy_runs&&Boolean(row.state||row.running));
   if(signature===cardsSignature){updateStrategyQuotes(row);return;}cardsSignature=signature;
  const out=$('strategy-list');
- const expandedId=out.querySelector('details[data-strategy-id][open]')?.dataset.strategyId;
+ const cards=new Map(Array.from(out.children,card=>[card.dataset.cardId,card]));
+ const currentIds=new Set(rows.map(s=>s.card_id??s.id));
+ const expandedCards=new Set(Array.from(out.querySelectorAll('details[data-strategy-id][open]'),
+  el=>el.closest('article').dataset.cardId));
  const expandedFunding=new Set(Array.from(out.querySelectorAll('details[data-funding-id][open]'),el=>el.dataset.fundingId));
- out.replaceChildren();
+ for(const [id,card] of cards)if(!currentIds.has(id))card.remove();
  if(!rows.length){out.textContent='Стратегий пока нет. Соберите первую стратегию.';return;}
+ if(!out.children.length)out.replaceChildren();
   rows.forEach(strategy=>{
    const run=strategyRun(row,strategy.id);
-   const card=document.createElement('article');card.className='strategy-card';card.dataset.strategyId=strategy.id;
+   const cardId=strategy.card_id??strategy.id;
+   const card=cards.get(cardId)??document.createElement('article');
+   card.replaceChildren();card.className='strategy-card';card.dataset.strategyId=strategy.id;card.dataset.cardId=cardId;
    const monitored=monitoredStrategy(row)===strategy.id;
    strategyOverview(card,strategy,run.state,run.running,monitored);
    renderFundingMonitor(card,strategy,run,row,expandedFunding);
@@ -1814,9 +1839,9 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
   const actions=document.createElement('div');actions.className='actions';
   if(!monitored&&Number(run.state?.hedge_filled)>0&&['ENTRY_PAUSED','COMPLETED_CONFIRMED'].includes(strategy.status)){
    const watch=cardText(actions,'button','Наблюдать позицию','secondary');watch.type='button';
-   watch.addEventListener('click',()=>{monitoredId=strategy.id;renderStrategies(row);syncPositionBooks(row);});
+    watch.addEventListener('click',()=>{monitoredId=strategy.card_id??strategy.id;renderStrategies(row);syncPositionBooks(row);});
   }
-   const managed=seriesChild===strategy.id;
+   const managed=seriesChild===strategy.id||strategy.transitioning;
    for(const [decision,label] of Object.entries(managed?{}:entryDecisionLabels(run.state))){
    const button=cardText(actions,'button',label);button.type='button';button.disabled=run.running;
    button.addEventListener('click',()=>action(actions,()=>client.mutate('entry-decision',{
@@ -1869,7 +1894,7 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
     const remove=document.createElement('button');remove.type='button';remove.className='secondary';remove.textContent='Удалить';remove.disabled=managed||Boolean(run.running);remove.addEventListener('click',()=>{clearSecrets();launchFlow.reset();deleteFlow.open(strategy.id);});
   actions.append(live,remove);card.append(actions);
   const details=cardText(card,'details','');
-  details.dataset.strategyId=strategy.id;details.open=expandedId===strategy.id;
+  details.dataset.strategyId=strategy.id;details.open=expandedCards.has(cardId);
   const fills=[];
    if(run.state?.intent?.id===strategy.id){
     for(const [stage,state] of [['Вход',run.state],['Выход',run.state.exit]]){
@@ -1896,7 +1921,7 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
     ['Перепроверка стаканов signer · первый хедж',timing.first_hedge_signer_book_checks_ms]
    ]));
   }
-   out.append(card);
+   if(!card.parentNode)out.append(card);
   });
   updateStrategyClocks();
   updateStrategyQuotes(row);
@@ -2218,7 +2243,7 @@ $('config').addEventListener('submit',async event=>{
    }
    const result=saveSettingsOnly
     ?await client.mutate('save-restart',{strategy_id:editSource,configs,schedule})
-    :await client.mutate('launch-points',{strategy_id:draftId,configs,schedule,positions_flat_confirmed:true});
+    :await client.mutate('launch-points',{strategy_id:draftId,configs,schedule,positions_flat_confirmed:true,...(editSource?{restart_of:editSource}:{})});
    if(current()){dialog.close();render(result);}return;
   }
   const quote=await refreshSizing();
@@ -2233,7 +2258,7 @@ $('config').addEventListener('submit',async event=>{
    const result=await client.mutate('save-restart',{strategy_id:editSource,configs:[config],schedule:null});
    if(current()){dialog.close();render(result);}return;
   }
-  const result=await submitCreated(config,{confirmed,current,onConfigured:()=>{
+  const result=await submitCreated(config,{confirmed,current,restartOf:editSource,onConfigured:()=>{
    configured=true;$('config-message').textContent='Стратегия создана. Проверка аккаунтов и запуск…';
   }});
   if(current()){dialog.close();render(result);}

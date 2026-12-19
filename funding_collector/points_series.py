@@ -18,6 +18,9 @@ from .supervised import load_config
 def _cycle_prefix(series_id):
     return 'points-' + hashlib.sha256(series_id.encode()).hexdigest()[:32]
 
+def cycle_id(series_id, cycle):
+    return f'{_cycle_prefix(series_id)}-{cycle}'
+
 
 def validate_series(configs, schedule):
     fields = {'cycles', 'hold_min', 'hold_max', 'pause_min', 'pause_max'}
@@ -67,6 +70,10 @@ class PointsSeries:
             if self.state is not None:
                 return deepcopy({key: value for key, value in self.state.items() if key != 'holds'})
 
+    def contains_series(self, ident):
+        with self.lock:
+            return _cycle_prefix(ident) in self._by_prefix or (self.state or {}).get('id') == ident
+
     def card_progress(self, strategy_id, deployments=()):
         prefix, _, suffix = strategy_id.rpartition('-')
         with self.lock:
@@ -84,7 +91,7 @@ class PointsSeries:
                       for n, venue in enumerate(deployments)] for i, symbols in enumerate(series['pairs'])]
             return dict(cycle=cycle, total=schedule['cycles'], hold_min=schedule['hold_min'],
                         hold_max=schedule['hold_max'], hold_started_at=started, hold_seconds=seconds,
-                        series_id=series['id'], schedule=dict(schedule), pairs=pairs)
+                        series_id=series['id'], latest_cycle=series['cycle'], schedule=dict(schedule), pairs=pairs)
 
     def _update(self, **changes):
         with self.lock:
@@ -138,7 +145,7 @@ class PointsSeries:
                     break
                 index = n % len(configs)
                 config = deepcopy(configs[index])
-                ident = config['intent']['id'] = f"{_cycle_prefix(self.state['id'])}-{n+1}"
+                ident = config['intent']['id'] = cycle_id(self.state['id'], n+1)
                 self._update(cycle=n+1, pair=index, strategy_id=ident, phase='OPENING', deadline=None)
                 execute(config, False, self.cancel)
                 self._wait('HOLDING', schedule['hold_min'], schedule['hold_max'])
