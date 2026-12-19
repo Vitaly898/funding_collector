@@ -34,12 +34,20 @@ class Config:
     poll_seconds: float
     farming: dict | None = None
     auto_cost: dict | None = None
+    sizing_usd: dict | None = None
 
 
 def load_config(path, root):
     raw=Path(path).read_bytes()
     if len(raw)>16384:raise Reject('oversized public config')
     c=json.loads(raw)
+    sizing = None
+    if isinstance(c, dict) and c.get('version') == 2 and 'sizing_usd' in c:
+        from .live_markets import _preview_amount
+        sizing = c.pop('sizing_usd')
+        if (not isinstance(sizing, dict) or set(sizing) != {'notional_usd', 'order_notional_usd'}
+                or not all(_preview_amount(v) for v in sizing.values())):
+            raise Reject('invalid sizing')
     if not isinstance(c,dict) or set(c) not in ({'version','legs','intent','lifetime','poll_seconds'}, {'version','legs','intent','lifetime','poll_seconds','farming'}) or c['version'] not in (1,2):
         raise Reject('exact versioned public config required')
     if type(c['lifetime']) is not int or not 1<=c['lifetime']<=900:raise Reject('bounded unlock required')
@@ -87,7 +95,7 @@ def load_config(path, root):
         specs=[replace(s,stepwise=dict(policy=dict(i['stepwise']),intent_id=i['id'],side=i['side'],
                      role='primary' if n==0 else 'hedge',scope=scope,
                      counter=asdict(original[1-n]))) for n,s in enumerate(specs)]
-        return Config(tuple(specs),dict(i),c['lifetime'],float(c['poll_seconds']))
+        return Config(tuple(specs),dict(i),c['lifetime'],float(c['poll_seconds']),sizing_usd=sizing)
     if (not isinstance(i,dict) or set(i)!=INTENT or any(not isinstance(v,str) for v in i.values())
             or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',i['id'])):raise Reject('exact bounded intent required')
     for n,spec in enumerate(specs):

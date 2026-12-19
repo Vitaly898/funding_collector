@@ -67,7 +67,7 @@ class PointsSeries:
             if self.state is not None:
                 return deepcopy({key: value for key, value in self.state.items() if key != 'holds'})
 
-    def card_progress(self, strategy_id):
+    def card_progress(self, strategy_id, deployments=()):
         prefix, _, suffix = strategy_id.rpartition('-')
         with self.lock:
             series = self._by_prefix.get(prefix)
@@ -78,8 +78,13 @@ class PointsSeries:
                 return None
             schedule = series['schedule']
             started, seconds = series.get('holds', {}).get(suffix, (None, None))
+            from .live_markets import public_symbol
+            pairs = [[dict(symbol=public_symbol(venue, symbols[n]),
+                           asset_id=series['assets'][i][n] if 'assets' in series else None)
+                      for n, venue in enumerate(deployments)] for i, symbols in enumerate(series['pairs'])]
             return dict(cycle=cycle, total=schedule['cycles'], hold_min=schedule['hold_min'],
-                        hold_max=schedule['hold_max'], hold_started_at=started, hold_seconds=seconds)
+                        hold_max=schedule['hold_max'], hold_started_at=started, hold_seconds=seconds,
+                        series_id=series['id'], schedule=dict(schedule), pairs=pairs)
 
     def _update(self, **changes):
         with self.lock:
@@ -95,6 +100,7 @@ class PointsSeries:
                 raise Reject('strategy_running')
             state = dict(id=ident, running=True, phase='STARTING', cycle=0, strategy_id=None,
                          deadline=None, schedule=schedule, pairs=[[s['symbol'] for s in c['legs']] for c in configs])
+            state['assets'] = [[str(s['asset_id']) for s in c['legs']] for c in configs]
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS series(id TEXT PRIMARY KEY, state TEXT NOT NULL)')
                 try:

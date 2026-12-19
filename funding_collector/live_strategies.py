@@ -1,5 +1,9 @@
 """Own a set of isolated strategy runtimes in one live web service."""
+import json
 import re
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 
@@ -63,6 +67,40 @@ class StrategyService(LiveService):
         validate_series(configs, schedule)
         with self._strategy_writes, self._custody_commit(epoch):
             self.points_series.start(strategy_id, configs, schedule, self._execute_points_leg_pair)
+        return self.status(authority_id=authority_id)
+
+    def save_restart(self, strategy_id, configs, schedule, *, epoch, authority_id):
+        """Store parameters for a future run, independently of the executed config and journals."""
+        from .live_markets import public_symbol
+        from .paper import atomic_json
+        from .points_series import validate_series
+        from .supervised import load_config
+        self._fence(epoch)
+        if schedule is not None:
+            validate_series(configs, schedule)
+        elif not isinstance(configs, list) or len(configs) != 1:
+            raise Reject('invalid_config')
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'config.json'
+            path.write_text(json.dumps(configs[0], allow_nan=False))
+            parsed = load_config(path, Path(folder))
+        if not parsed.sizing_usd:
+            raise Reject('invalid_config')
+        legs = [dict(identity=asdict(s.identity), public_symbol=public_symbol(s.identity.deployment, s.symbol),
+                     asset_id=str(s.asset_id)) for s in parsed.specs]
+        pairs = [[dict(symbol=public_symbol(leg['identity']['deployment'], leg['symbol']),
+                       asset_id=str(leg['asset_id'])) for leg in c['legs']] for c in configs]
+        draft = dict(id=strategy_id, intent=parsed.intent, legs=legs, sizing_usd=parsed.sizing_usd,
+                     schedule=schedule, pairs=pairs)
+        with self._strategy_writes, self._custody_commit(epoch):
+            runtime = self._runtime(strategy_id)
+            series = self.points_series.snapshot()
+            cycle = self.points_series.card_progress(strategy_id)
+            if runtime._running or (cycle and series and series['running'] and series['id'] == cycle['series_id']):
+                raise Reject('strategy_running')
+            if not runtime._config or runtime._config.intent['id'] != strategy_id:
+                raise Reject('strategy_mismatch')
+            atomic_json(runtime._root / 'restart-settings.json', draft)
         return self.status(authority_id=authority_id)
 
     def _execute_points_leg_pair(self, config, closing, cancel):
@@ -277,9 +315,14 @@ class StrategyService(LiveService):
             scope = result if runtime is self else runtime.status(authority_id=authority_id)
             for strategy in list(scope['strategies']):
                 if points_mode(strategy['intent'].get('stepwise')) and hasattr(self, 'points_series'):
-                    progress = self.points_series.card_progress(strategy['id'])
+                    progress = self.points_series.card_progress(strategy['id'], [s['deployment'] for s in strategy['legs']])
                     if progress:
                         strategy['points_cycle'] = progress
+                settings = runtime._root / 'restart-settings.json'
+                if settings.is_file():
+                    draft = json.loads(settings.read_bytes())
+                    if draft['id'] == strategy['id']:
+                        strategy['restart_settings'] = draft
                 runs[strategy['id']] = {field: scope[field] for field in
                                         ('state', 'running', 'vaults', 'last_error', 'connections', 'fee_rate_caps')}
                 if runtime is not self:

@@ -155,7 +155,7 @@ function createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onR
 }
 function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
  let authenticated=false,csrf='',generation=0,boot=null,poll=null,sourceFlight=null;
-  const allowed=new Set(['configure','prepare','setup','check','start','lock','stop-strategy','markets','quote','unlock-runtime','launch','launch-points','launch-exit','entry-decision','delete-strategy','inspect-leverage','delete-connection','update-connection']);
+  const allowed=new Set(['configure','prepare','setup','check','start','lock','stop-strategy','markets','quote','unlock-runtime','launch','launch-points','save-restart','launch-exit','entry-decision','delete-strategy','inspect-leverage','delete-connection','update-connection']);
  function reset(){authenticated=false;csrf='';boot=null;poll=null;sourceFlight=null;onAuth(false);}
  async function request(path,body,epoch=generation,token=csrf,{signal,isCurrent=()=>true}={}){
   const options={credentials:'same-origin',redirect:'error',cache:'no-store',headers:{}};
@@ -353,7 +353,10 @@ function buildSimpleConfig(common,identities,quote,feeCaps=[],selectedMarkets){
    policy.leverage=Number(common.leverage);
   }
   // No fee observation or cost approval is requested for new operations.
- return {version:2,legs,intent:{id:common.id,quantity:common.quantity,side:common.side,stepwise:policy},lifetime:Number(common.lifetime),poll_seconds:Number(common.poll_seconds)};
+ const sizing=common.notional_usd===undefined?{}:{sizing_usd:{
+  notional_usd:shiftDecimal(common.notional_usd.trim(),0),order_notional_usd:shiftDecimal(common.order_notional_usd.trim(),0)
+ }};
+ return {version:2,legs,...sizing,intent:{id:common.id,quantity:common.quantity,side:common.side,stepwise:policy},lifetime:Number(common.lifetime),poll_seconds:Number(common.poll_seconds)};
 }
 function createAndLaunch(client){
  let pending=false;
@@ -909,11 +912,12 @@ function input(label,name,{password=false,required=true,value=''}={}){
 let marketRows=[[],[]],quoteData=null,marketGeneration=0;
 const queuedPairs=[];
 let createPending=false, draftId=null, draftGeneration=0, observedCaps=[];
+let editSource=null, saveSettingsOnly=false;
 const submitCreated=createAndLaunch(client);
 function updateCreateButton(){
  const selected=[0,1].every(n=>marketRows[n].some(m=>m.supported&&m.symbol===$('pair-select-'+n).value));
  const hasQueue=$('config').elements.exit_mode.value==='cycles'&&queuedPairs.length>0;
- $('save-config').disabled=createPending||(!selected&&!hasQueue)||!$('create-flat-confirmed')?.checked
+ $('save-config').disabled=createPending||(!selected&&!hasQueue)||(!saveSettingsOnly&&!$('create-flat-confirmed')?.checked)
   ||!previewDollars('notional_usd')||!previewDollars('order_notional_usd');
 }
 function invalidate(markets=false){
@@ -1338,8 +1342,72 @@ function textTable(headers,rows){
 }
 let cardsSignature='';
 
-$('new-strategy').addEventListener('click',()=>{$('config-message').textContent='';$('config-connections').hidden=true;connectionTarget=null;$('strategy-modal').showModal();stream.setVisible(!document.hidden);stream.setActive(true);loadLeg(0);loadLeg(1);});
-$('new-strategy').addEventListener('click',()=>{draftGeneration++;draftId=null;$('create-flat-confirmed').checked=false;updateCreateButton();});
+function openStrategyForm(strategy=null, edit=false){
+ const clearPrevious=editSource&&!strategy;
+ editSource=strategy?.id??null;saveSettingsOnly=edit;
+ const serial=++draftGeneration;
+ draftId=null;connectionTarget=null;
+ const consent=$('create-flat-confirmed');
+ consent.checked=false;consent.disabled=edit;consent.closest('label').hidden=edit;
+ $('config-message').textContent='';$('config-connections').hidden=true;
+ $('strategy-title').textContent=edit?'Параметры следующего запуска':strategy?'Перезапуск стратегии':'Новая стратегия';
+ $('save-config').textContent=edit?'Сохранить параметры':strategy?'Подтвердить перезапуск':'Создать и запустить';
+ const source=strategy?.restart_settings??strategy,policy=source?.intent.stepwise;
+ const cycle=strategy?.points_cycle;
+ const schedule=strategy?.restart_settings?source.schedule:cycle?.schedule;
+ const form=$('config'),f=form.elements;
+ form.inert=false;
+ if(clearPrevious){
+  // Reset form fields without resetting the dynamically populated account selectors.
+  for(const field of form.querySelectorAll('input[name]')){
+   field.value=field.defaultValue;field.setCustomValidity('');
+  }
+  f.farm_mode.value='funding';f.side.value=makerSide='buy';
+  f.farm_mode.dispatchEvent(new Event('change'));
+ }
+ clearPointsPairs();
+ if(source){
+  f.farm_mode.value=pointsMode(policy)?'points':'funding';
+  f.farm_mode.dispatchEvent(new Event('change'));
+  f.side.value=makerSide=source.intent.side;
+  for(const [n,leg] of source.legs.entries()){
+   connectionSelects[n].selectedIndex=Array.from(connectionSelects[n].options).findIndex(opt=>sameConnection(opt.identity,leg.identity));
+  }
+  labelLegs();
+  f.exit_mode.value=schedule?'cycles':'manual';updatePointsSchedule();
+  for(const k of ['cycles','hold_min','hold_max','pause_min','pause_max'])f[k].value=schedule?.[k]??f[k].defaultValue;
+  for(const k of ['notional_usd','order_notional_usd'])f[k].value=source.sizing_usd?.[k]??'';
+  f.leverage.value=policy?.leverage??1;
+  const name=source.intent.id.replace(/-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,'');
+  f.label.value=name==='dn'||name==='points'||/^points-[0-9a-f]{32}-\d+$/.test(name)?'':name.slice(0,40);
+  for(const [field,bps] of [['history_entry_pct',policy?.entry_target_bps],['history_exit_pct',policy?.exit_target_bps]]){
+   f[field].value=bps==null?(pointsMode(policy)?f[field].defaultValue:''):shiftDecimal(bps,-2);
+   f[field].setCustomValidity('');
+  }
+  if(!source.sizing_usd)$('config-message').textContent='Прежний запуск сохранил количество контрактов, но не суммы в долларах. Укажите объём и шаг.';
+  if(!pointsMode(policy)&&policy?.entry_target_bps==null)$('config-message').textContent+=' Для нового запуска укажите цели входа и выхода по спреду.';
+ }
+ $('strategy-modal').showModal();stream.setVisible(!document.hidden);stream.setActive(true);
+ updateCreateButton();
+ const ready=Promise.all([loadLeg(0),loadLeg(1)]);
+ if(!source)return;
+ form.inert=true;
+ ready.then(()=>{
+  if(serial!==draftGeneration||!$('strategy-modal').open)return;
+  const legs=source.legs.map(leg=>({symbol:leg.public_symbol??leg.symbol,asset_id:leg.asset_id}));
+  const savedPairs=schedule?(source.pairs??cycle.pairs):[legs];
+  const pairs=savedPairs.map(pair=>pair.map((leg,n)=>marketRows[n].find(m=>m.supported&&m.symbol===leg.symbol&&
+   (leg.asset_id==null||String(m.asset_id)===String(leg.asset_id)))));
+  if(pairs.length&&pairs.every(pair=>pair.length===2&&pair.every(Boolean))){
+   pairs[0].forEach((m,n)=>{pickers[n].setCatalog(marketRows[n],m.symbol);syncPrice(n);});
+   if(schedule)queuedPairs.push(...pairs);
+   paintPointsPairs();
+  }else{
+   $('config-message').textContent='Не удалось восстановить все инструменты или подключения. Выберите обе ноги и соберите очередь заново.';
+  }
+ }).finally(()=>{if(serial===draftGeneration){form.inert=false;updateCreateButton();}});
+}
+$('new-strategy').addEventListener('click',()=>openStrategyForm());
 $('config-connections').addEventListener('click',()=>{$('strategy-modal').close();openTab('connections');openConnection(connectionTarget?.leg??null,connectionTarget?.field??null);});
 $('prepare-connections').addEventListener('click',()=>openTab('connections'));
 $('close-strategy').addEventListener('click',()=>{$('strategy-modal').close();});
@@ -1720,7 +1788,7 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
  function renderStrategies(row){
   const rows=row.strategies||[];
   const seriesChild=row.points_series?.running?row.points_series.strategy_id:null;
-  const signature=JSON.stringify([seriesChild,rows.map(({observed_at,...strategy})=>{
+  const signature=JSON.stringify([seriesChild,row.points_series?.running,rows.map(({observed_at,...strategy})=>{
    const {state,running,last_error}=strategyRun(row,strategy.id);
    return [strategy,running,last_error,state?.fills,hedgeNotice(state,running),
     state?.phase,state?.entry_attempt,state?.entry_deadline,Date.now()/1000>=state?.entry_deadline,state?.accepted_quantity,
@@ -1784,6 +1852,19 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
   }
    const live=document.createElement('button');live.type='button';live.textContent=active?'Остановить':'Запустить';live.disabled=Boolean(run.running&&!active);
    if(managed||(!active && ['COMPLETED_CONFIRMED','ENTRY_PAUSED','ENTRY_FINISHED'].includes(strategy.status)))live.hidden=true;
+   const seriesBusy=row.points_series?.running&&strategy.points_cycle?.series_id===row.points_series.id;
+   if(!run.running&&!managed&&!seriesBusy){
+    const edit=cardText(actions,'button','Редактировать','secondary');edit.type='button';
+    edit.addEventListener('click',()=>openStrategyForm(strategy,true));
+    const restart=cardText(actions,'button','Перезапустить');restart.type='button';
+    restart.disabled=Boolean(run.state&&strategy.status!=='ENTRY_FINISHED'&&run.state.exit?.status!=='COMPLETED_CONFIRMED');
+    if(restart.disabled)restart.title='Сначала завершите текущую операцию: позиции или заявки могут оставаться открытыми.';
+    restart.addEventListener('click',()=>openStrategyForm(strategy));
+    if(strategy.restart_settings){
+     cardText(card,'small','Сохранены параметры следующего запуска.');
+     if(!run.state)live.hidden=true;
+    }
+   }
    live.addEventListener('click',()=>{if(active)action(actions,()=>row.strategy_runs?client.mutate('stop-strategy',{strategy_id:strategy.id}):client.mutate('lock',{}),{errorText:liveErrorText});else{clearSecrets();deleteFlow.reset();launchFlow.open(strategy.id);}});
     const remove=document.createElement('button');remove.type='button';remove.className='secondary';remove.textContent='Удалить';remove.disabled=managed||Boolean(run.running);remove.addEventListener('click',()=>{clearSecrets();launchFlow.reset();deleteFlow.open(strategy.id);});
   actions.append(live,remove);card.append(actions);
@@ -1954,7 +2035,6 @@ function paintPointsPairs(){
 }
 function clearPointsPairs(){queuedPairs.length=0;paintPointsPairs();}
 for(const select of [...connectionSelects,targetFields.side])select.addEventListener('change',clearPointsPairs);
-$('new-strategy').addEventListener('click',clearPointsPairs);
 $('points-add-pair').addEventListener('click',()=>{
  const pair=marketRows.map((rows,n)=>rows.find(m=>m.supported&&m.symbol===$('pair-select-'+n).value));
  if(!pair.every(Boolean)||queuedPairs.length>=5||queuedPairs.some(p=>p.every((m,n)=>m.asset_id===pair[n].asset_id))){
@@ -2114,7 +2194,7 @@ $('config').addEventListener('submit',async event=>{
  let configured=false;
  createPending=true;form.inert=true;updateCreateButton();
  try{
-  if(!confirmed)throw Error('CONSENT_REQUIRED');
+  if(!saveSettingsOnly&&!confirmed)throw Error('CONSENT_REQUIRED');
   const identities=[0,1].map(n=>validateConnection($(n?'hedge-deployment':'primary-deployment').selectedOptions[0]?.identity||{},n));
   const selectedMarkets=marketRows.map((rows,n)=>rows.find(m=>m.supported&&m.symbol===$('pair-select-'+n).value));
    if(!form.reportValidity())return;
@@ -2127,7 +2207,7 @@ $('config').addEventListener('submit',async event=>{
    const pairs=queuedPairs.length?queuedPairs:[selectedMarkets];
    const configs=[];
    const caps=identities.map(id=>observedCaps.filter(row=>sameConnection(id,row.identity)).map(row=>row.cap).sort(compareFeeCaps)[0]);
-   draftId??='points-'+root.crypto.randomUUID();
+   draftId??=(common.label||'points')+'-'+root.crypto.randomUUID();
    for(const pair of pairs){
     const quote=await client.mutate('quote',{...deploymentPair(),primary_symbol:pair[0].symbol,hedge_symbol:pair[1].symbol,
      side:common.side,offset_pct:'0',protection_bps:'50',preview_notional:previewDollars('notional_usd'),order_notional:previewDollars('order_notional_usd')});
@@ -2136,7 +2216,9 @@ $('config').addEventListener('submit',async event=>{
     configs.push(buildSimpleConfig({...common,id:draftId,quantity:quote.sizing.quantity,per_order_step:quote.sizing.order_quantity,
      max_notional:'1',max_slippage_bps:'1',lifetime:120,poll_seconds:$('poll-seconds').value},identities,quote,caps,pair));
    }
-   const result=await client.mutate('launch-points',{strategy_id:draftId,configs,schedule,positions_flat_confirmed:true});
+   const result=saveSettingsOnly
+    ?await client.mutate('save-restart',{strategy_id:editSource,configs,schedule})
+    :await client.mutate('launch-points',{strategy_id:draftId,configs,schedule,positions_flat_confirmed:true});
    if(current()){dialog.close();render(result);}return;
   }
   const quote=await refreshSizing();
@@ -2147,6 +2229,10 @@ $('config').addEventListener('submit',async event=>{
   common.id=draftId;common.max_notional='1';common.max_slippage_bps='1';common.lifetime='120';common.poll_seconds=$('poll-seconds').value;
   const caps=identities.map(id=>observedCaps.filter(row=>sameConnection(id,row.identity)).map(row=>row.cap).sort(compareFeeCaps)[0]);
   const config=buildSimpleConfig(common,identities,quote,caps,selectedMarkets);
+  if(saveSettingsOnly){
+   const result=await client.mutate('save-restart',{strategy_id:editSource,configs:[config],schedule:null});
+   if(current()){dialog.close();render(result);}return;
+  }
   const result=await submitCreated(config,{confirmed,current,onConfigured:()=>{
    configured=true;$('config-message').textContent='Стратегия создана. Проверка аккаунтов и запуск…';
   }});

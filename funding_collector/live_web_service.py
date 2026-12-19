@@ -333,7 +333,8 @@ class LiveService:
             if isinstance(config,dict) and isinstance(config.get('intent'),dict) and tombstoned(self._root,config['intent'].get('id')):raise Reject('strategy_mismatch')
             if self._running or (self._root / 'worker' / 'orders.sqlite3').exists():
                 raise Reject('configuration_locked')
-            if not isinstance(config, dict) or set(config) not in ({'version','legs','intent','lifetime','poll_seconds'}, {'version','legs','intent','lifetime','poll_seconds','farming'}):
+            optional_sizing = {'sizing_usd'} if isinstance(config, dict) and config.get('version') == 2 else set()
+            if not isinstance(config, dict) or set(config) - optional_sizing not in ({'version','legs','intent','lifetime','poll_seconds'}, {'version','legs','intent','lifetime','poll_seconds','farming'}):
                 raise Reject('invalid_config')
             from .supervised import FIELDS, INTENT
             if not isinstance(config['legs'],list) or len(config['legs']) != 2:
@@ -1130,13 +1131,15 @@ class LiveService:
             ready.set()
 
     def _strategies(self):
+        from dataclasses import asdict
         from .live_markets import public_symbol
         # Current engine owns one persisted config / exclusive worker root.
         if self._config is None:return []
         state=self._state
         return [dict(id=self._config.intent['id'],intent=dict(self._config.intent),
             status=state['status'] if state else 'CONFIGURED',
-            legs=[dict(deployment=s.identity.deployment,symbol=s.symbol,
+            sizing_usd=self._config.sizing_usd,
+            legs=[dict(deployment=s.identity.deployment,identity=asdict(s.identity),symbol=s.symbol,
                        public_symbol=public_symbol(s.identity.deployment,s.symbol),
                        asset_id=str(s.asset_id) if s.asset_id>2**53-1 else s.asset_id) for s in self._config.specs],
             analytics=state['analytics'] if state else strategy_analytics(dict(intent=self._config.intent)),

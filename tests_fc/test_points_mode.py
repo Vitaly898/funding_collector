@@ -70,7 +70,7 @@ def test_round_robin_only_after_completed_close(tmp_path, monkeypatch, stop_at):
     from funding_collector.points_series import PointsSeries
     series = PointsSeries(tmp_path)
     coins = ['ETH', 'BTC', 'SOL', 'XRP', 'ADA']
-    configs = [dict(intent={}, legs=[dict(symbol=s), dict(symbol=s)]) for s in coins]
+    configs = [dict(intent={}, legs=[dict(symbol=s, asset_id=i)]*2) for i, s in enumerate(coins)]
     schedule = dict(cycles=6, hold_min=1, hold_max=2, pause_min=3, pause_max=4)
     events = []
     def execute(config, closing, cancel):
@@ -107,7 +107,7 @@ def test_stop_interrupts_random_hold_without_authorizing_close_or_next_entry(tmp
         return hi
     monkeypatch.setattr(points_series.random, 'randint', choose)
     executed = []
-    series.start('cancel', [dict(intent={}, legs=[dict(symbol='ETH')]*2)],
+    series.start('cancel', [dict(intent={}, legs=[dict(symbol='ETH', asset_id=1)]*2)],
                  dict(cycles=2, hold_min=2, hold_max=5, pause_min=1, pause_max=2),
                  lambda config, closing, cancel: executed.append(closing))
     assert chosen.wait(2)

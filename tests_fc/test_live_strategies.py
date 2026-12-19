@@ -141,6 +141,29 @@ def test_shared_accounts_different_markets_run_and_stop_independently(tmp_path):
         assert runs['btc']['state']['intent']['id'] == 'btc'
 
 
+def test_save_restart_preserves_execution_and_restores_entire_queue(tmp_path):
+    root = tmp_path / 'live'
+    original = strategy('finished', 'NVDA')
+    configs = [strategy('next', symbol, index) for index, symbol in enumerate(('ETH', 'NVDA'))]
+    schedule = dict(cycles=4, hold_min=5, hold_max=6, pause_min=1, pause_max=2)
+    for config in configs:
+        policy = config['intent']['stepwise']
+        del policy['buffer_bps']
+        policy['pricing_rule'] = 'POINTS_V1'
+        config['sizing_usd'] = dict(notional_usd='250', order_notional_usd='25')
+    with closing(StrategyService(root)) as app:
+        app.configure(original)
+        row = app.save_restart('finished', configs, schedule, epoch=app._epoch, authority_id='test')
+        card, = row['strategies']
+        assert card['legs'][0]['symbol'] == 'NVDA' and not row['running']
+        draft = card['restart_settings']
+        assert draft['schedule'] == schedule and draft['sizing_usd'] == configs[0]['sizing_usd']
+        assert [p[0]['symbol'] for p in draft['pairs']] == ['ETH', 'NVDA']
+        assert not (root / 'worker' / 'orders.sqlite3').exists()
+    with closing(StrategyService(root)) as app:
+        assert app.status()['strategies'][0]['restart_settings'] == draft
+
+
 def test_shared_nonce_history_and_writer_lock(tmp_path):
     from funding_collector.live import Identity
 
