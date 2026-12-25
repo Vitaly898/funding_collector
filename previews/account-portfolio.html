@@ -50,11 +50,11 @@
       <label>Биржа <select id="venue"><option>Все</option><option>Hyperliquid Native</option><option>Entropy · io</option><option>Lighter Core</option><option>Lighter RH</option></select></label>
     </div>
     <div class="scroll"><table>
-      <thead><tr><th>Биржа</th><th>Контракт</th><th>Размер позиции, USD</th><th>Цена входа</th><th>Текущая цена · mark</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead>
+      <thead><tr><th>Биржа</th><th aria-sort="ascending">Контракт ↑</th><th>Размер позиции, USD</th><th>Цена входа</th><th>Текущая цена · mark</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead>
       <tbody id="positions">
         <tr><td>Hyperliquid Native</td><td>STABLE</td><td><strong>$216,00</strong><small>Шорт</small></td><td>0,01200</td><td>0,01080</td><td>0,01600</td><td class="up" title="USDC">+24,00</td></tr>
         <tr><td>Lighter Core</td><td>STABLE</td><td><strong>$231,00</strong><small>Лонг</small></td><td>0,01205</td><td>0,01155</td><td>0,00810</td><td class="down" title="USDC">−10,00</td></tr>
-        <tr><td>Entropy · io</td><td>io:TSLA</td><td><strong>$187,50</strong><small>Лонг</small></td><td>340,00</td><td>375,00</td><td>—</td><td class="up" title="USDC">+17,50</td></tr>
+        <tr><td>Entropy · io</td><td data-sort-contract="TSLA">io:TSLA</td><td><strong>$187,50</strong><small>Лонг</small></td><td>340,00</td><td>375,00</td><td>—</td><td class="up" title="USDC">+17,50</td></tr>
       </tbody>
     </table></div>
     <p id="empty" hidden>По последнему успешному ответу открытых позиций нет.</p>
@@ -63,8 +63,13 @@
 </main>
 <script>
   const filter=document.querySelector('#venue');
+  const positions=document.querySelector('#positions');
+  const rows=[...positions.rows];
+  const collator=new Intl.Collator('en',{numeric:true});
+  const contract=row=>row.cells[1].dataset.sortContract??row.cells[1].textContent;
+  rows.sort((a,b)=>collator.compare(contract(a),contract(b))||collator.compare(a.cells[0].textContent,b.cells[0].textContent));
+  positions.append(...rows);
   filter.addEventListener('change',()=>{
-    const rows=[...document.querySelector('#positions').rows];
     for(const row of rows)row.hidden=filter.value!=='Все'&&row.cells[0].textContent!==filter.value;
     document.querySelector('#empty').hidden=rows.some(row=>!row.hidden);
   });
