@@ -33,11 +33,10 @@
   <h1>Личный кабинет</h1>
   <p class="muted">Все подключённые торговые аккаунты, включая сделки, открытые вручную.</p>
   <section>
-    <div class="heading"><h2>Капитал торговых аккаунтов</h2><small>Снимок на 12:45 · оценка в USD</small></div>
+    <div class="heading"><h2>Общий баланс</h2><small>Все подключённые биржи · снимок на 12:45</small></div>
     <div class="metrics">
-      <div><small>Капитал</small><strong>≈ $12 430</strong></div>
-      <div><small>Изменение за 24 ч</small><strong class="up">+$180</strong></div>
-      <div><small>Нереализованный PnL</small><strong class="up">+$31,50</strong></div>
+      <strong>≈ 12 430 USDT</strong>
+      <small class="up">+180 USDT за 24 ч</small>
     </div>
     <svg class="chart" viewBox="0 0 1000 86" preserveAspectRatio="none" role="img" aria-label="Пример истории капитала за сутки. Разрыв линии — нет снимков.">
       <path d="M0 65H1000 M0 32H1000" stroke="#304039" fill="none"/>
@@ -51,31 +50,15 @@
       <label>Биржа <select id="venue"><option>Все</option><option>Hyperliquid Native</option><option>Entropy · io</option><option>Lighter Core</option><option>Lighter RH</option></select></label>
     </div>
     <div class="scroll"><table>
-      <thead><tr><th>Биржа / аккаунт</th><th>Контракт</th><th>Сторона и размер</th><th>Цена входа</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead>
+      <thead><tr><th>Биржа / аккаунт</th><th>Контракт</th><th>Сторона и размер</th><th>Цена входа</th><th>Текущая цена · mark</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead>
       <tbody id="positions">
-        <tr><td>Hyperliquid Native<small>Кошелёк A · native</small></td><td>STABLE</td><td>Шорт · 20 000</td><td>0,01200</td><td>0,01600</td><td class="up">+24,00 USDC</td></tr>
-        <tr><td>Lighter Core<small>Аккаунт B · Core</small></td><td>STABLE</td><td>Лонг · 20 000</td><td>0,01205</td><td>0,00810</td><td class="down">−10,00 USDC</td></tr>
-        <tr><td>Entropy · io<small>Кошелёк A · HIP-3</small></td><td>io:TSLA</td><td>Лонг · 0,5</td><td>340,00</td><td>—</td><td class="up">+17,50 USDC</td></tr>
+        <tr><td>Hyperliquid Native<small>Кошелёк A · native</small></td><td>STABLE</td><td>Шорт · 20 000</td><td>0,01200</td><td>0,01080</td><td>0,01600</td><td class="up">+24,00 USDC</td></tr>
+        <tr><td>Lighter Core<small>Аккаунт B · Core</small></td><td>STABLE</td><td>Лонг · 20 000</td><td>0,01205</td><td>0,01155</td><td>0,00810</td><td class="down">−10,00 USDC</td></tr>
+        <tr><td>Entropy · io<small>Кошелёк A · HIP-3</small></td><td>io:TSLA</td><td>Лонг · 0,5</td><td>340,00</td><td>375,00</td><td>—</td><td class="up">+17,50 USDC</td></tr>
       </tbody>
     </table></div>
     <p id="empty" hidden>По последнему успешному ответу открытых позиций нет.</p>
     <small>Биржа указана по рынку исполнения. Нативная позиция Hyperliquid остаётся одной строкой, даже если видна в другом интерфейсе.</small>
-  </section>
-  <section>
-    <h2>Балансы по аккаунтам</h2>
-    <div class="scroll"><table>
-      <thead><tr><th>Где учтены средства</th><th>Капитал, оценка</th><th>Доступно</th><th>Данные</th></tr></thead>
-      <tbody>
-        <tr><td>Hyperliquid + Entropy<small>Пример общего баланса кошелька A</small></td><td>$6 000</td><td>4 200 USDC</td><td>12:45</td></tr>
-        <tr><td>Lighter Core<small>Аккаунт B</small></td><td>$4 430</td><td>3 100 USDC</td><td>12:45</td></tr>
-        <tr><td>Lighter RH<small>Аккаунт C</small></td><td>$2 000</td><td>2 000 USDC</td><td>12:45</td></tr>
-        <tr><td>EVEDEX</td><td>—</td><td>—</td><td class="notice">Не подключена</td></tr>
-      </tbody>
-    </table></div>
-    <details><summary>Как считается итог</summary>
-      Общий залог одного кошелька учитывается один раз. PnL показан отдельно и повторно к капиталу не прибавляется.
-      Если оценка аккаунта недоступна, итог помечается как частичный. Пропущенный ответ биржи не означает нулевой баланс.
-    </details>
   </section>
 </main>
 <script>
