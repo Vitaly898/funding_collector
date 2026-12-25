@@ -31,7 +31,7 @@
 <header><b>Funding Collector</b><span>Личный кабинет</span><small>Макет · все суммы и позиции вымышлены</small></header>
 <main>
   <h1>Личный кабинет</h1>
-  <p class="muted">Все подключённые торговые аккаунты, включая сделки, открытые вручную.</p>
+  <p class="muted">Позиции на всех подключённых биржах, включая открытые вручную.</p>
   <section>
     <div class="heading"><h2>Общий баланс</h2><small>Все подключённые биржи · снимок на 12:45</small></div>
     <div class="metrics">
@@ -50,11 +50,11 @@
       <label>Биржа <select id="venue"><option>Все</option><option>Hyperliquid Native</option><option>Entropy · io</option><option>Lighter Core</option><option>Lighter RH</option></select></label>
     </div>
     <div class="scroll"><table>
-      <thead><tr><th>Биржа / аккаунт</th><th>Контракт</th><th>Сторона и размер</th><th>Цена входа</th><th>Текущая цена · mark</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead>
+      <thead><tr><th>Биржа</th><th>Контракт</th><th>Размер позиции, USD</th><th>Цена входа</th><th>Текущая цена · mark</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead>
       <tbody id="positions">
-        <tr><td>Hyperliquid Native<small>Кошелёк A · native</small></td><td>STABLE</td><td>Шорт · 20 000</td><td>0,01200</td><td>0,01080</td><td>0,01600</td><td class="up">+24,00 USDC</td></tr>
-        <tr><td>Lighter Core<small>Аккаунт B · Core</small></td><td>STABLE</td><td>Лонг · 20 000</td><td>0,01205</td><td>0,01155</td><td>0,00810</td><td class="down">−10,00 USDC</td></tr>
-        <tr><td>Entropy · io<small>Кошелёк A · HIP-3</small></td><td>io:TSLA</td><td>Лонг · 0,5</td><td>340,00</td><td>375,00</td><td>—</td><td class="up">+17,50 USDC</td></tr>
+        <tr><td>Hyperliquid Native</td><td>STABLE</td><td><strong>$216,00</strong><small>Шорт · 20 000 STABLE</small></td><td>0,01200</td><td>0,01080</td><td>0,01600</td><td class="up" title="USDC">+24,00</td></tr>
+        <tr><td>Lighter Core</td><td>STABLE</td><td><strong>$231,00</strong><small>Лонг · 20 000 STABLE</small></td><td>0,01205</td><td>0,01155</td><td>0,00810</td><td class="down" title="USDC">−10,00</td></tr>
+        <tr><td>Entropy · io</td><td>io:TSLA</td><td><strong>$187,50</strong><small>Лонг · 0,5 io:TSLA</small></td><td>340,00</td><td>375,00</td><td>—</td><td class="up" title="USDC">+17,50</td></tr>
       </tbody>
     </table></div>
     <p id="empty" hidden>По последнему успешному ответу открытых позиций нет.</p>
@@ -65,7 +65,7 @@
   const filter=document.querySelector('#venue');
   filter.addEventListener('change',()=>{
     const rows=[...document.querySelector('#positions').rows];
-    for(const row of rows)row.hidden=filter.value!=='Все'&&row.cells[0].firstChild.textContent!==filter.value;
+    for(const row of rows)row.hidden=filter.value!=='Все'&&row.cells[0].textContent!==filter.value;
     document.querySelector('#empty').hidden=rows.some(row=>!row.hidden);
   });
 </script>
