@@ -5,6 +5,7 @@ The application lock is held until all lifecycle work has actually finished.
 """
 from contextlib import closing, contextmanager, nullcontext
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
@@ -556,6 +557,10 @@ class LiveService:
 
     @staticmethod
     def _credential_secret(deployment,secret):
+        if deployment=='evedex-arbitrum-one':
+            if not isinstance(secret,dict) or set(secret)!={'api_key','owner','oct_private_key'}:
+                raise Reject('invalid_credentials')
+            return json.dumps(secret, separators=(',', ':'))
         if deployment=='extended-mainnet-starknet':
             from .extended_private import ExtendedCredentials
             if not isinstance(secret,dict) or set(secret)!={'api_key','stark_private_key','stark_public_key','vault'}:raise Reject('invalid_credentials')
@@ -567,6 +572,39 @@ class LiveService:
             return ExtendedCredentials(**dict(secret,vault=vault_id))
         if not isinstance(secret,str) or len(secret)>1024:raise Reject('invalid_credentials')
         return secret
+
+    def connection_positions(self, identity, *, epoch, authority_id):
+        import asyncio
+        from tempfile import TemporaryDirectory
+        from .connection_catalog import locate
+        from .evedex import LIVE, REVIEWED
+        from .keystore import KeyStore
+        from .live import Identity
+        from .managed_custody import ManagedCustody
+        from .signer_session import SessionSpec, SignerSession
+
+        self._fence(epoch)
+        identity = Identity(**identity)
+        if identity.deployment != LIVE:
+            raise Reject('unsupported connection')
+        with self._operation:
+            found = locate(self._root, identity)
+            if not found:
+                raise Reject('connection_not_found')
+            directory, slot = found
+            vault = KeyStore(directory / f'vault-{slot}')
+            with TemporaryDirectory() as folder:
+                market_id, _, base = REVIEWED['ETHUSD']
+                spec = SessionSpec(identity,base,int.from_bytes(market_id.encode(),'big'),'1','1','1',
+                                   folder+'/journal',folder+'/public')
+                with SignerSession(vault,spec) as session:
+                    self._fence(epoch)
+                    session.unlock_readonly(ManagedCustody(directory).password(slot))
+                    asyncio.run(session.registration())
+                    self._fence(epoch)
+                    rows = asyncio.run(session.positions())
+        self._fence(epoch)
+        return dict(positions=rows)
 
     def prepare(self,leg,deployment,account,api_key_index,secret,passphrase):
         """Encrypt a dedicated execution key BEFORE a strategy exists; never unlock."""
@@ -892,6 +930,8 @@ class LiveService:
             with self._meta:
                 if self._running:raise Reject('strategy_running')
                 if not isinstance(strategy_id,str) or not self._config or strategy_id!=self._config.intent['id']:raise Reject('strategy_mismatch')
+                if exit_spread is not OMITTED and any(s.identity.deployment=='evedex-arbitrum-one' for s in self._config.specs):
+                    raise Reject('exit_adapter_unsupported')
                 if start and exit_spread is OMITTED and entry_attempt is None and (self._state or {}).get('status') in ('ENTRY_PAUSED','ENTRY_FINISHED'):
                     raise Reject('task_locked')
             if not self._runtime_ready(authority_id):

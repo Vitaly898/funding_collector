@@ -16,6 +16,65 @@ def market():
 
 
 class EvedexTests(unittest.TestCase):
+    def test_live_entry_and_observation(self):
+        import asyncio
+        import json
+        from unittest.mock import Mock
+        from funding_collector.evedex import LIVE, live_market
+        from funding_collector.keystore import _binding, _decode_secret, _encode_secret
+        from funding_collector.live import Authority, Order
+        from funding_collector.live_evedex import EvedexPrivate, signed_limit
+        from funding_collector.live_web_service import LiveService
+
+        owner='0x'+'22'*20
+        data=dict(owner=owner,api_key='dummy-api',oct_private_key='11'*32)
+        secret=LiveService._credential_secret(LIVE,data)
+        identity=_binding(LIVE,'user-1',None,secret)
+        self.assertEqual(_decode_secret(identity,_encode_secret(identity,secret)),secret)
+        m=live_market(dict(market(),maxLeverage=20))
+        m.symbol=m.base_asset
+        grant=Authority(identity,m.symbol,m.market_id,1,2000,10)
+        order=Order('0x'+'a'*32,'sell','.1','1800','1800','LIMIT')
+        with tempfile.TemporaryDirectory() as root:
+            adapter=EvedexPrivate(identity,secret,m,grant,root,2)
+            self.addCleanup(adapter.close)
+            # Generated independently with WalletAccount.signLimitOrderV2 from SDK 1.2.17.
+            vector=signed_limit(adapter._wallet,'00518:'+'a'*26,'ETHUSD',order,2)
+            self.assertEqual(vector['signature'],'0x56f5aa66500fa31887a6348f113ac2ef3614203e86c694173262b4a07e07603a1f49f049b1440026bb932d090142ba0bbac4afa614441a16d8bc679aba65bab91b')
+            stored={}
+            def exchange(method,path,body=None):
+                if path=='user/me':return dict(id='user-1',wallet=owner,disabledPFTrading=False)
+                if path=='user/oct/delegate':return dict(list=[dict(delegate=identity.signer)])
+                if path=='position':
+                    return dict(list=[dict(user='user-1',instrument='BTCUSD',side='SELL',quantity='.02')])
+                if path=='v2/order/limit':
+                    self.assertEqual(body.get('postOnly'),'yes' if order.kind=='LIMIT' else None)
+                    self.assertEqual(body.get('timeInForce'),None if order.kind=='LIMIT' else 'IOC')
+                    stored.update(body,user='user-1',type='LIMIT',status='FILLED',unFilledQuantity='0')
+                    return stored
+                if path=='order/'+stored['id']:return stored
+                if path=='order/'+stored['id']+'/fill':
+                    return [dict(id='t1',fillQuantity='.1',fillPrice='1800',
+                                 fee=[dict(coin='usd',quantity='0.01')],createdAt='2026-12-01T01:00:00Z')]
+                self.fail((method,path))
+            adapter._request=Mock(side_effect=exchange)
+            with self.assertRaises(Reject):asyncio.run(adapter.submit(order))
+            adapter._request.assert_not_called()
+            self.assertEqual(asyncio.run(adapter.positions()),[dict(symbol='BTC',quantity='-0.02')])
+            grant.arm('ARM EXACT SCOPED ORDERS',lifetime=60)
+            for kind,client in [('LIMIT','a'),('MARKET','b')]:
+                order=Order('0x'+client*32,'sell','.1','1800','1800',kind)
+                self.assertEqual(asyncio.run(adapter.submit(order)),dict(status='ACK_ONLY',filled_base=None))
+                status=asyncio.run(adapter.order_status(order.client_id))
+                self.assertEqual(status['status'],'filled')
+                self.assertEqual(asyncio.run(adapter.fills(status['order_id']))[0]['quantity'],'0.1')
+                with self.assertRaises(Reject):asyncio.run(adapter.submit(order))
+            adapter._request=Mock(side_effect=TimeoutError())
+            with self.assertRaises(Reject):asyncio.run(adapter.fills('00518:'+'a'*26))
+            adapter._request.assert_not_called()
+        with self.assertRaises(Reject):
+            _binding(LIVE,'user-1',None,json.dumps(dict(data,owner=identity.signer)))
+
     def test_verified_base_units_and_fail_closed_identity(self):
         m=normalize_market(market())
         self.assertEqual((m.base_asset,m.price_step,m.size_step),('ETH',Decimal('.01'),Decimal('.01')))

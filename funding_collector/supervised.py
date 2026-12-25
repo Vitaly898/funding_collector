@@ -164,6 +164,10 @@ def configure(commands):
 
 def public_snapshot(spec):
     # Public adapter receives no account, signer, or credential.
+    if spec.identity.deployment=='evedex-arbitrum-one':
+        from .evedex import EvedexLivePublic
+        from .signer_factory import evedex_snapshot
+        return evedex_snapshot(EvedexLivePublic(spec.artifacts),spec)
     if spec.identity.deployment=='hyperliquid-mainnet-native':
         from .hyperliquid import HyperliquidPublicAdapter
         adapter=HyperliquidPublicAdapter(spec.artifacts)
@@ -281,6 +285,7 @@ def validate_public(c, *, reader=None):
         for spec,market in zip(c.specs,markets):
             dep=spec.identity.deployment
             name,venue={'entropy-mainnet-io':('hyperliquid-mainnet-io','entropy'),
+                'evedex-arbitrum-one':('evedex-arbitrum-one','evedex'),
                 'hyperliquid-mainnet-native':('hyperliquid-mainnet-native','hyperliquid'),
                 'lighter-core-mainnet':('core','lighter'),'lighter-rh-mainnet':('rh','lighter'),
                 'aster-mainnet':('aster-mainnet-v3','aster'),'extended-mainnet-starknet':('starknet-mainnet','extended')}[dep]
@@ -341,6 +346,10 @@ async def supervise(worker, c, sessions):
 
 
 def setup_secret(identity, masked):
+    if identity.deployment=='evedex-arbitrum-one':
+        return json.dumps(dict(owner=masked('EVEDEX owner address:'),
+                               api_key=masked('EVEDEX API key:'),
+                               oct_private_key=masked('EVEDEX dedicated OCT private key:')))
     if identity.deployment=='extended-mainnet-starknet':
         from .extended_private import ExtendedCredentials
         api_key=masked('Extended API key:')

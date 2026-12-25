@@ -42,6 +42,8 @@ def validate_series(configs, schedule):
             if not points_mode(parsed.intent.get('stepwise')):
                 raise Reject('invalid_points_schedule')
             pair = tuple(s.identity for s in parsed.specs)
+            if any(identity.deployment == 'evedex-arbitrum-one' for identity in pair):
+                raise Reject('exit_adapter_unsupported')
             route = tuple(s.asset_id for s in parsed.specs)
             if (accounts is not None and pair != accounts) or route in routes:
                 raise Reject('invalid_points_schedule')

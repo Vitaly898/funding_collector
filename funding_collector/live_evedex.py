@@ -1,0 +1,197 @@
+"""EVEDEX Arbitrum One: account reads and scoped, base-quantity entry orders."""
+from datetime import date, datetime, timezone
+from decimal import Decimal
+import json
+import re
+import time
+from urllib.request import ProxyHandler, Request, build_opener
+
+from .domain import Reject, number
+from .evedex import LIVE, ORIGIN, REVIEWED
+from .live import OrderLedger
+from .public import NoRedirect
+
+
+def credentials(encoded):
+    from eth_account import Account
+    data = json.loads(encoded)
+    if (set(data) != {'owner', 'api_key', 'oct_private_key'}
+            or not re.fullmatch(r'0x[0-9A-Fa-f]{40}', data['owner'])
+            or not re.fullmatch(r'[\x21-\x7e]{1,512}', data['api_key'])):
+        raise Reject('invalid_credentials')
+    wallet = Account.from_key(data['oct_private_key'])
+    if data['owner'].lower() == wallet.address.lower():
+        raise Reject('dedicated EVEDEX OCT key required')
+    return data, wallet
+
+
+def signed_limit(wallet, ident, instrument, order, leverage):
+    """Wire contract of @evedex/exchange-crypto 1.1.6 signLimitOrder."""
+    from eth_account.messages import encode_typed_data
+    fields = [('id','string'), ('instrument','string'), ('side','string'), ('leverage','uint32'),
+              ('quantity','uint96'), ('limitPrice','uint80'), ('chainId','uint256')]
+    wire = dict(id=ident, instrument=instrument, side=order.side.upper(), leverage=leverage,
+                quantity=format(order.quantity, 'f'), limitPrice=format(order.price, 'f'), chainId='42161')
+    message = dict(wire)
+    for key in ('quantity', 'limitPrice'):
+        scaled = Decimal(wire[key]) * 10**8
+        if scaled != int(scaled):
+            raise Reject('EVEDEX matcher precision exceeded')
+        message[key] = int(scaled)
+    domain = dict(name='EVEDEX', version='2', chainId=42161,
+                  salt='0x5792f7333c35db190e30acc144f049fd15b24f552c0010b8b3e06f9105c37c5a')
+    typed = encode_typed_data(domain, {'new_limit_order':[dict(name=n,type=t) for n,t in fields]}, message)
+    wire['signature'] = '0x' + bytes(wallet.sign_message(typed).signature).hex()
+    if order.kind == 'LIMIT':
+        wire['postOnly'] = 'yes'
+    else:
+        wire['timeInForce'] = 'IOC'
+    return wire
+
+
+class EvedexPrivate:
+    def __init__(self, identity, secret, market, authority, journal, leverage):
+        data, wallet = credentials(secret)
+        authority.require_read(identity)
+        if (identity.deployment != LIVE or wallet.address != identity.signer
+                or market.raw['name'] not in REVIEWED or market.raw['name'] != market.symbol+'USD'
+                or type(leverage) is not int or not 1 <= leverage <= market.raw['maxLeverage']):
+            raise Reject('invalid EVEDEX execution scope')
+        self.market, self.identity, self.authority = market, identity, authority
+        self.owner, self._key, self._wallet = data['owner'], data['api_key'], wallet
+        self.leverage = leverage
+        self.ledger = OrderLedger(journal, identity)
+
+    def _request(self, method, path, body=None):
+        # Only called by typed operations below. No redirects, ambient proxies or retries.
+        request = Request(ORIGIN + '/api/' + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={'X-API-Key':self._key, 'Content-Type':'application/json','Cache-Control':'no-cache'})
+        try:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=8) as response:
+                raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise ValueError()
+                return json.loads(raw, parse_float=Decimal) if raw else None
+        except Exception:
+            raise Reject('EVEDEX private request unavailable') from None
+
+    async def registration(self):
+        self.authority.require_read(self.identity)
+        user = self._request('GET','user/me')
+        delegates = self._request('GET','user/oct/delegate')['list']
+        if (user['id'] != self.identity.account or user['wallet'].lower() != self.owner.lower()
+                or user.get('disabledPFTrading') is not False
+                or sum(r['delegate'].lower() == self.identity.signer.lower() for r in delegates) != 1):
+            raise Reject('EVEDEX user or registered OCT delegate mismatch')
+
+    def _account_rows(self, raw):
+        rows = raw['list'] if isinstance(raw,dict) else raw
+        if (not isinstance(rows,list) or len(rows) >= 1000
+                or isinstance(raw,dict) and raw.get('total',len(rows)) != len(rows)
+                or any(r['user'] != self.identity.account for r in rows)):
+            raise Reject('incomplete EVEDEX account response')
+        return rows
+
+    async def positions(self):
+        rows = self._account_rows(self._request('GET','position'))
+        result = []
+        for row in rows:
+            wire = row['instrument']
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', wire) or row['side'] not in ('BUY','SELL'):
+                raise Reject('invalid EVEDEX position')
+            qty = number(row['quantity'], True)
+            result.append(dict(symbol=REVIEWED[wire][2] if wire in REVIEWED else wire,
+                               quantity=str(qty if row['side']=='BUY' else -qty)))
+        return result
+
+    async def open_orders(self):
+        return self._account_rows(self._request('GET','order/opened'))
+
+    async def leverage_state(self, target):
+        # EVEDEX specifies leverage on each signed order, not an account setter.
+        from .leverage import observation
+        if target != self.leverage:
+            raise Reject('leverage scope mismatch')
+        return observation(self.leverage, self.market.raw['maxLeverage'], 'venue', target)
+
+    def _wire_id(self, client_id, nonce):
+        day = (datetime.fromtimestamp(nonce/1000, timezone.utc).date() - date(2025,7,24)).days
+        return f'{day:05d}:{nonce:016x}{client_id[2:12]}'
+
+    def _owned(self, client_id):
+        row = self.ledger.db.execute('SELECT nonce, request FROM orders WHERE id=?',(client_id,)).fetchone()
+        if not row:
+            raise Reject('unreserved EVEDEX order')
+        return self._wire_id(client_id,row[0]), json.loads(row[1])
+
+    def _match(self, raw, ident, request):
+        if (raw['id'] != ident or raw['instrument'] != self.market.raw['name'] or raw['user'] != self.identity.account
+                or raw['side'] != request['side'].upper() or raw['type'] != 'LIMIT'
+                or number(raw['quantity'], True) != number(request['quantity'], True)
+                or number(raw['limitPrice'], True) != number(request['price'], True)):
+            raise Reject('foreign EVEDEX order')
+
+    async def submit(self, order):
+        self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
+        if order.reduce_only:
+            raise Reject('EVEDEX protected reduce-only exit unavailable')
+        self.market.validate(order.quantity,order.price)
+        await self.registration()
+        self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
+        nonce = self.ledger.reserve(order,int(time.time()*1000),monotonic=True)
+        ident = self._wire_id(order.client_id, nonce)
+        try:
+            wire = signed_limit(self._wallet,ident,self.market.raw['name'],order,self.leverage)
+            raw = self._request('POST','v2/order/limit',wire)
+            self._match(raw,ident,vars(order))
+            status = 'ACK_ONLY'
+        except Exception:
+            status = 'UNKNOWN'
+        self.ledger.status(order.client_id,status)
+        return dict(status=status,filled_base=None)
+
+    async def order_status(self, client_id):
+        ident, request = self._owned(client_id)
+        raw = self._request('GET','order/'+ident)
+        self._match(raw,ident,request)
+        status = {'INTENTION':'pending','NEW':'open','PARTIALLY_FILLED':'partially_filled','FILLED':'filled',
+                  'CANCELLED':'canceled','EXPIRED':'expired','REJECTED':'rejected'}.get(raw['status'])
+        remaining = number(raw['unFilledQuantity'])
+        qty = number(request['quantity'])
+        if not status or not 0 <= remaining <= qty or status=='filled' and remaining != 0:
+            raise Reject('unknown EVEDEX order state')
+        self.ledger.status(client_id,'ACK_ONLY')
+        return dict(order_id=ident,status=status,filled_base=str(qty-remaining))
+
+    async def cancel_maker(self, client_id, order_id):
+        ident, request = self._owned(client_id)
+        if ident != order_id or request['kind'] != 'LIMIT':
+            raise Reject('unowned EVEDEX maker')
+        self._request('DELETE','order/'+ident)
+
+    async def fills(self, order_id):
+        if not isinstance(order_id,str) or not re.fullmatch(r'[0-9]{5}:[0-9a-f]{26}',order_id):
+            raise Reject('invalid EVEDEX order id')
+        nonce = int(order_id[6:22],16)
+        if nonce >= 2**63:
+            raise Reject('unowned EVEDEX fills')
+        row = self.ledger.db.execute('SELECT id FROM orders WHERE nonce=?',(nonce,)).fetchone()
+        if not row or self._wire_id(row[0],nonce) != order_id:
+            raise Reject('unowned EVEDEX fills')
+        rows = self._request('GET','order/'+order_id+'/fill')
+        if not isinstance(rows,list) or len(rows)>=1000 or len({r['id'] for r in rows})!=len(rows):
+            raise Reject('incomplete EVEDEX fills')
+        result = []
+        for r in rows:
+            fees = r['fee']
+            fee = fees[0] if len(fees)==1 else {}
+            coin = {'usd':'USD','usdc':'USDC','usdt':'USDT'}.get(str(fee.get('coin')).lower())
+            result.append(dict(id=r['id'],quantity=str(number(r['fillQuantity'],True)),
+                               price=str(number(r['fillPrice'],True)),fee=str(number(fee['quantity'])) if coin else None,
+                               fee_currency=coin,executed_at=str(datetime.fromisoformat(r['createdAt'].replace('Z','+00:00')).timestamp())))
+        return result
+
+    def close(self):
+        self.ledger.close()
+        self._wallet = self._key = None

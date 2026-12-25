@@ -200,7 +200,7 @@ def validate_pair(entries):
     if (ec.deployment.id != 'hyperliquid-mainnet-io' or not isinstance(em, EntropyInstrument)
             or em.raw.get('underlying_id') != contract_identity(em.symbol)
             or not em.raw.get('units_verified') or em.raw.get('is_delisted')
-            or (oc.deployment.venue,oc.deployment.id) not in (('lighter','core'),('lighter','rh'),('hyperliquid','hyperliquid-mainnet-native'),('aster','aster-mainnet-v3'),('extended','starknet-mainnet'))
+            or (oc.deployment.venue,oc.deployment.id) not in (('lighter','core'),('lighter','rh'),('hyperliquid','hyperliquid-mainnet-native'),('aster','aster-mainnet-v3'),('extended','starknet-mainnet'),('evedex','evedex-arbitrum-one'))
             or om.contract_type!='linear_perpetual' or om.quantity_unit!='base'
             or om.quote_asset != 'USD' or om.multiplier != 1 or not om.units_verified):
         raise Reject('no proven compatible Entropy pair: deployment/underlying/base/price units mismatch')

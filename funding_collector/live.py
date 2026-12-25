@@ -15,6 +15,7 @@ import time
 from .domain import DECIMAL_REPRESENTATION_LIMIT, Reject, number, exact_sum
 
 DEPLOYMENTS = {'hyperliquid-mainnet-native': ('https://api.hyperliquid.xyz', None),
+               'evedex-arbitrum-one': ('https://trading-api.evedex.com', 42161),
                'entropy-mainnet-io': ('https://api.hyperliquid.xyz', None),
                'lighter-core-mainnet': ('https://mainnet.zklighter.elliot.ai', 304),
                'lighter-rh-mainnet': ('https://api.rh.lighter.xyz', 466324),
@@ -23,6 +24,7 @@ DEPLOYMENTS = {'hyperliquid-mainnet-native': ('https://api.hyperliquid.xyz', Non
 
 
 FEE_CURRENCY = {
+    'evedex-arbitrum-one': 'USD',
     'hyperliquid-mainnet-native': 'USDC', 'entropy-mainnet-io': 'USDC',
     'lighter-core-mainnet': 'USDC', 'lighter-rh-mainnet': 'USDC',
     'extended-mainnet-starknet': 'USD', 'aster-mainnet': 'USDT',
@@ -43,6 +45,10 @@ class Identity:
             if (not all(re.fullmatch(r'0x[0-9a-fA-F]{40}', x) for x in (self.account,self.signer))
                     or self.account.lower()==self.signer.lower() or self.api_key_index is not None):
                 raise Reject('dedicated HL agent and separate account required')
+        elif self.deployment=='evedex-arbitrum-one':
+            if (not isinstance(self.account, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', self.account)
+                    or not re.fullmatch(r'0x[0-9a-fA-F]{40}', self.signer) or self.api_key_index is not None):
+                raise Reject('EVEDEX user ID and OCT delegate required')
         elif self.deployment=='extended-mainnet-starknet':
             # API account id, not accountIndex or the signing vault id.
             if (not isinstance(self.account,str) or not re.fullmatch(r'0|[1-9][0-9]*',self.account)

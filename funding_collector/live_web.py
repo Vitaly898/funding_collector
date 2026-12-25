@@ -286,6 +286,7 @@ class Handler(BaseHTTPRequestHandler):
             '/api/live/launch-exit':('launch_exit',{'strategy_id','confirmed'}),
             '/api/live/inspect-leverage':('inspect_leverage',{'strategy_id'}),
             '/api/live/delete-connection':('delete_connection',{'identity','confirmed'}),
+            '/api/live/connection-positions':('connection_positions',{'identity'}),
             '/api/live/update-connection':('update_connection',{'identity','deployment','account','api_key_index','secret','passphrase'}),
             '/api/live/delete-strategy':('delete_strategy',{'strategy_id','confirmed'})}
         if self.command=='POST' and path=='/api/live/stop-strategy':

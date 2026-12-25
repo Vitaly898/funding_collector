@@ -65,9 +65,23 @@ function createPriceStream({client,onChange,depth=false,WebSocket:Socket=root.We
  const eligible=l=>active&&visible&&client.authenticated&&l.row?.supported===true;
  function emit(n,state){onChange(n,state);}
  function cancel(l){l.version=(l.version||0)+1;for(const k of ['retry','stale','ping']){clearTimer(l[k]);l[k]=null;}const s=l.socket;l.socket=null;if(s){try{if(s.readyState===1&&l.protocol.unsubscribe)s.send(JSON.stringify(l.protocol.unsubscribe));}catch{}s.onopen=s.onmessage=s.onclose=s.onerror=null;s.close();}}
- function connect(n){
-  const l=legs[n];if(!eligible(l))return;
-  const version=l.version,epoch=client.generation;let s;
+  function connect(n){
+   const l=legs[n];if(!eligible(l))return;
+   const version=l.version,epoch=client.generation;let s;
+   if(l.deployment==='evedex-arbitrum-one'){
+    const current=()=>l.version===version&&client.generation===epoch&&eligible(l);
+    const refresh=async()=>{
+     try{
+      const row=await client.price(l.deployment,l.row.symbol);
+      if(!current())return;
+      const data={bid:Number(row.bid),ask:Number(row.ask),observed:row.observed_at*1000};
+      if(row.deployment!==l.deployment||row.symbol!==l.row.symbol||String(row.asset_id)!==String(l.row.asset_id)||!validBook(data,now()))throw Error('invalid quote');
+      emit(n,{status:'ready',data});
+     }catch{if(current())emit(n,{status:'error'});}
+     if(current())l.retry=setTimer(refresh,10000);
+    };
+    emit(n,{status:'pending'});refresh();return;
+   }
   const current=()=>{if(l.socket!==s||l.version!==version)return false;if(client.generation!==epoch||!eligible(l)){cancel(l);emit(n,{status:'idle'});return false;}return true;};
   const failed=()=>{if(!current())return;cancel(l);emit(n,{status:'error'});if(eligible(l)&&epoch===client.generation){const delay=Math.min(30000,1000*2**Math.min(l.attempt||0,5));l.attempt=(l.attempt||0)+1;l.retry=setTimer(()=>{l.retry=null;if(epoch===client.generation&&eligible(l))connect(n);},delay);}};
   emit(n,{status:'pending'});

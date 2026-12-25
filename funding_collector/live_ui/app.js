@@ -155,7 +155,7 @@ function createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onR
 }
 function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
  let authenticated=false,csrf='',generation=0,boot=null,poll=null,sourceFlight=null;
-  const allowed=new Set(['configure','prepare','setup','check','start','lock','stop-strategy','markets','quote','unlock-runtime','launch','launch-points','save-restart','launch-exit','entry-decision','delete-strategy','inspect-leverage','delete-connection','update-connection']);
+   const allowed=new Set(['configure','prepare','setup','check','start','lock','stop-strategy','markets','quote','unlock-runtime','launch','launch-points','save-restart','launch-exit','entry-decision','delete-strategy','inspect-leverage','delete-connection','update-connection','connection-positions']);
  function reset(){authenticated=false;csrf='';boot=null;poll=null;sourceFlight=null;onAuth(false);}
  async function request(path,body,epoch=generation,token=csrf,{signal,isCurrent=()=>true}={}){
   const options={credentials:'same-origin',redirect:'error',cache:'no-store',headers:{}};
@@ -265,10 +265,11 @@ function validateConnection(data,leg=0){
  const fail=(code,field)=>{const error=Error(code);error.leg=leg;error.field=field;throw error;};
  const {deployment,account,signer}=data;
  const lighter=['lighter-core-mainnet','lighter-rh-mainnet'].includes(deployment);
- const extended=deployment==='extended-mainnet-starknet';
+  const extended=deployment==='extended-mainnet-starknet';
+  const evedex=deployment==='evedex-arbitrum-one';
  const native=['hyperliquid-mainnet-native','entropy-mainnet-io','aster-mainnet'].includes(deployment);
- if(!lighter&&!extended&&!native)fail('CONNECTION_DEPLOYMENT','account');
- if(typeof account!=='string'||!(native?/^0x[0-9a-fA-F]{40}$/:/^(0|[1-9][0-9]*)$/).test(account))fail('CONNECTION_ACCOUNT','account');
+  if(!lighter&&!extended&&!native&&!evedex)fail('CONNECTION_DEPLOYMENT','account');
+  if(typeof account!=='string'||!(evedex?/^[A-Za-z0-9_-]{1,80}$/:native?/^0x[0-9a-fA-F]{40}$/:/^(0|[1-9][0-9]*)$/).test(account))fail('CONNECTION_ACCOUNT','account');
  let api_key_index=null;
  if(lighter){
   try{api_key_index=safeInteger(String(data.api_key_index));}catch(_){fail('CONNECTION_API_INDEX','api_key_index');}
@@ -767,6 +768,7 @@ function chooseConnectionSlot(n){
   }finally{deletingConnection=false;}
  }
  function renderConnections(identities,known=true,catalog=identities.filter(Boolean),{running=false,used=[]}={}){
+  if(!known)connectionStatus.textContent='';
  connectionsKnown=known;
  savedConnections=[identities?.[0]||null,identities?.[1]||null];
  const out=$('connection-list');out.replaceChildren();
@@ -784,7 +786,19 @@ function chooseConnectionSlot(n){
    edit.disabled=remove.disabled=running||inUse||deletingConnection;
    edit.addEventListener('click',()=>openConnection(null,null,identity));
    remove.addEventListener('click',()=>deleteConnection(identity));
-   card.append(title,account,status,actions);
+    card.append(title,account,status,actions);
+    if(identity.deployment==='evedex-arbitrum-one'){
+     const positions=cardText(actions,'button','Показать позиции','secondary');
+     positions.addEventListener('click',async()=>{
+      const version=++positionRequest;
+      connectionStatus.textContent='Запрашиваю позиции EVEDEX…';
+      try{
+       const row=await client.mutate('connection-positions',{identity});
+       if(version===positionRequest&&client.authenticated)connectionStatus.textContent=`EVEDEX · ${identity.account}: `+
+        (row.positions.map(p=>`${p.symbol}: ${p.quantity}`).join('; ')||'открытых позиций нет');
+      }catch(error){if(version===positionRequest&&client.authenticated)connectionStatus.textContent='Не удалось получить позиции EVEDEX.';}
+     });
+    }
    if(inUse)cardText(card,'small','Используется сохранённой стратегией.');
    out.append(card);
  });
@@ -857,7 +871,8 @@ $('delete-form').addEventListener('submit',event=>{event.preventDefault();delete
 $('exit-form').addEventListener('submit',event=>{event.preventDefault();exitFlow.submit();});
 $('launch-connections').addEventListener('click',event=>{event.preventDefault();launchFlow.reset();openTab('connections');if(needsMigration())openMigration();else openConnection();});
 $('refresh-entry-sources').addEventListener('click',()=>entrySourcePanel.refresh());
-const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet']];
+let positionRequest=0;
+const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet'],['evedex-arbitrum-one','EVEDEX · Arbitrum One']];
 const fields=[['account','Адрес аккаунта'],['api_key_index','API key index · зарегистрированный слот Lighter']];
 function connectionInfo(n){$('connection-info-'+n).textContent=$('leg-'+n).querySelector('[name=signer]').value||'Подключение ещё не сохранено.';}
 // Help lives outside labels; popovers enter the top layer above scrolling dialogs.
@@ -1274,7 +1289,15 @@ function labelLegs(){
   const leg=role==='buy'?'Лонг':'Шорт';
   side.querySelector(`[value="${role}"]`).textContent=[leg,name,'post-only'].filter(Boolean).join(' · ');
  }
- $('extended-cap-note').hidden=!connectionSelects.some(el=>el.value==='extended-mainnet-starknet');
+  $('extended-cap-note').hidden=!connectionSelects.some(el=>el.value==='extended-mainnet-starknet');
+  const manualOnly=connectionSelects.some(el=>el.value==='evedex-arbitrum-one');
+  $('evedex-note').hidden=!manualOnly;
+  $('points-auto').disabled=!points||manualOnly;
+  $('points-auto').hidden=!points||manualOnly;
+  targetFields.exit_mode.options[0].textContent=manualOnly?'Вручную на биржах':'По моей команде';
+  if(manualOnly&&targetFields.exit_mode.value==='cycles'){
+   targetFields.exit_mode.value='manual';updatePointsSchedule();
+  }
 }
 function changeMaker(){
  const side=$('config').elements.side.value;
@@ -1320,19 +1343,23 @@ for(let n=0;n<2;n++){
  const technical=document.createElement('details');technical.id='connection-details-'+n;
  const technicalTitle=document.createElement('summary');technicalTitle.textContent='Сохранённая техническая информация';
  const info=document.createElement('p');info.id='connection-info-'+n;technical.append(technicalTitle,info);box.append(technical);connectionInfo(n);
- setup.append(input('Выделенный торговый ключ · не ключ основного кошелька','secret',{password:true}));
+  setup.append(input('Выделенный торговый ключ · не ключ основного кошелька','secret',{password:true}));
+  setup.append(input('Адрес кошелька владельца EVEDEX','owner',{}));
  for(const [name,label,password] of [['api_key','API-ключ Extended',true],['stark_private_key','Закрытый Stark-ключ Extended',true],['stark_public_key','Публичный Stark-ключ Extended',false],['vault','Номер vault Extended · точное целое',false]])setup.append(input(label,name,{password}));
  setup.append(input('Новый пароль шифрования ключа · минимум 16 символов','passphrase',{password:true}));
  const button=document.createElement('button');button.type='submit';button.textContent='Сохранить подключение и зашифровать ключ';setup.append(button);
  function conditional(){
   title.textContent=connectionSelect.selectedOptions[0].textContent;
   const extended=connectionSelect.value==='extended-mainnet-starknet',lighter=connectionSelect.value.startsWith('lighter-');
-  const account=box.querySelector('[name=account]');account.parentElement.firstChild.textContent=lighter?'Account Index · числовой индекс аккаунта Lighter':extended?'Номер аккаунта Extended':'Адрес аккаунта';account.inputMode=lighter||extended?'numeric':'text';
-  setup.querySelector('[name=secret]').parentElement.firstChild.textContent=lighter?'Приватный API-ключ Lighter':'Выделенный торговый ключ · не ключ основного кошелька';
+   const evedex=connectionSelect.value==='evedex-arbitrum-one';
+   const account=box.querySelector('[name=account]');account.parentElement.firstChild.textContent=lighter?'Account Index · числовой индекс аккаунта Lighter':extended?'Номер аккаунта Extended':evedex?'User ID аккаунта EVEDEX':'Адрес аккаунта';account.inputMode=lighter||extended?'numeric':'text';
+   setup.querySelector('[name=secret]').parentElement.firstChild.textContent=lighter?'Приватный API-ключ Lighter':evedex?'Ключ зарегистрированного OCT-делегата EVEDEX':'Выделенный торговый ключ · не ключ основного кошелька';
+   setup.querySelector('[name=api_key]').parentElement.firstChild.textContent=evedex?'API-ключ EVEDEX':'API-ключ Extended';
   hint.hidden=!lighter;connectionInfo(n);
   const index=box.querySelector('[name=api_key_index]');
   index.closest('.field-help').hidden=!lighter;index.disabled=!lighter;index.required=lighter;
-  for(const name of ['api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=name==='secret'?!extended:extended;el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
+   const visibleFields=extended?['api_key','stark_private_key','stark_public_key','vault']:evedex?['owner','api_key','secret']:['secret'];
+   for(const name of ['owner','api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=visibleFields.includes(name);el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
    clearSecrets();
  }
  select.addEventListener('change',()=>{
@@ -1879,7 +1906,9 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
     if(exit.entry_basis&&exit.status!=='COMPLETED_CONFIRMED')progress.textContent+=` · порог вход + выход: ${spreadPercent(exit.active_min_spread_bps??exit.min_spread_bps)}`;
     card.append(progress);
    }
-    if(!managed&&!run.running&&canExit(row,strategy.id)){
+    if(run.connections?.some(id=>id?.deployment==='evedex-arbitrum-one')){
+     cardText(card,'p','Выход из этой пары — вручную на обеих биржах.');
+    }else if(!managed&&!run.running&&canExit(row,strategy.id)){
      const button=document.createElement('button');
      button.textContent=exit?'Продолжить закрытие':run.state.funding_monitor?.warnings?.length?'Начать выход':'Выйти из стратегии';button.type='button';
      button.addEventListener('click',()=>{clearSecrets();exitFlow.open(strategy.id);});
@@ -2293,7 +2322,8 @@ for(let n=0;n<2;n++)$('setup-'+n).addEventListener('submit',async event=>{
  form.dataset.pending='true';const button=form.querySelector('button');button.disabled=true;
  $('connection-message').textContent='Сохранение…';
  try{
-    const credentials={deployment,account:box.querySelector('[name=account]').value,api_key_index:deployment.startsWith('lighter-')?safeInteger(box.querySelector('[name=api_key_index]').value):null,secret:serializeSetupSecret(data,deployment==='extended-mainnet-starknet'),passphrase:data.passphrase};
+     const secret=deployment==='evedex-arbitrum-one'?{owner:data.owner,api_key:data.api_key,oct_private_key:data.secret}:serializeSetupSecret(data,deployment==='extended-mainnet-starknet');
+     const credentials={deployment,account:box.querySelector('[name=account]').value,api_key_index:deployment.startsWith('lighter-')?safeInteger(box.querySelector('[name=api_key_index]').value):null,secret,passphrase:data.passphrase};
     const row=await (editedConnection
       ?client.mutate('update-connection',{identity:editedConnection,...credentials})
       :client.mutate('prepare',{leg:null,...credentials}));

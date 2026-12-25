@@ -8,20 +8,21 @@ import math
 import re
 import time
 from .domain import Reject
+from .evedex import LIVE as EVEDEX
 
 HL='hyperliquid-mainnet-native'
 ENT='entropy-mainnet-io'
 ASTER='aster-mainnet'
 EXT='extended-mainnet-starknet'
 LIGHTER={'lighter-core-mainnet':'core','lighter-rh-mainnet':'rh'}
-SUPPORTED=(HL,ENT,ASTER,EXT,*LIGHTER)
+SUPPORTED=(HL,ENT,ASTER,EXT,EVEDEX,*LIGHTER)
 MAX_AGE=60
 PREVIEW_BOOK_AGE=3
 
 
 def public_symbol(deployment, private_symbol):
     """Public wire name corresponding to the adapter's validated private scope."""
-    return private_symbol + {ASTER:'USDT', EXT:'-USD'}.get(deployment, '')
+    return private_symbol + {ASTER:'USDT', EXT:'-USD', EVEDEX:'USD'}.get(deployment, '')
 
 
 def _preview_amount(value):
@@ -86,6 +87,9 @@ def _dollar_sizing(total_usd, order_usd, markets, legs):
 
 
 def public_adapter(root, deployment):
+    if deployment==EVEDEX:
+        from .evedex import EvedexLivePublic
+        return EvedexLivePublic(root)
     if deployment==HL:
         from .hyperliquid import HyperliquidPublicAdapter
         return HyperliquidPublicAdapter(root)
@@ -142,6 +146,9 @@ class MarketDirectory:
 
     @staticmethod
     def _market(deployment,row):
+        if deployment==EVEDEX:
+            from .evedex import live_market
+            return live_market(row)
         if deployment==HL:
             from .hyperliquid import HyperliquidInstrument
             return HyperliquidInstrument(row)
@@ -160,11 +167,11 @@ class MarketDirectory:
     @staticmethod
     def _listings(deployment,data):
         if deployment in LIGHTER and data.get('code')!=200:raise Reject('metadata API error')
-        source=(data['markets'] if deployment in (HL,ENT) else data['symbols'] if deployment==ASTER
+        source=(data['markets'] if deployment in (HL,ENT,EVEDEX) else data['symbols'] if deployment==ASTER
                 else data['data'] if deployment==EXT else data['order_book_details'])
         rows=[]
         for row in source:
-            symbol=row.get('coin','') if deployment in (HL,ENT) else row.get('name','') if deployment==EXT else row.get('symbol','')
+            symbol=row.get('coin','') if deployment in (HL,ENT) else row.get('name','') if deployment in (EXT,EVEDEX) else row.get('symbol','')
             result=dict(symbol=symbol,label=symbol,base=symbol.removeprefix('io:'),
                         units='непроверенные единицы',supported=False,
                         reason='Снят биржей с торгов' if row.get('is_delisted') else 'Не поддерживается приложением: инструмент не проверен')
@@ -186,7 +193,7 @@ class MarketDirectory:
         if deployment not in SUPPORTED:raise Reject('unsupported directory deployment')
         try:
             adapter=self._adapter(deployment)
-            if deployment in (HL,ENT):
+            if deployment in (HL,ENT,EVEDEX):
                 data=adapter.catalog();at=data['observed_at_unix_s']
             else:
                 route='fapi/v3/exchangeInfo' if deployment==ASTER else 'info/markets' if deployment==EXT else 'orderBookDetails'
@@ -303,7 +310,7 @@ class MarketDirectory:
             for (dep,leg),(market,book,_) in zip(scopes,samples):
                 # Verify wire identity BEFORE converting to private base-symbol scope.
                 if market.symbol!=leg['symbol']:raise Reject('metadata symbol changed')
-                if dep==ASTER:market.symbol=market.base_asset
+                if dep in (ASTER,EVEDEX):market.symbol=market.base_asset
                 if dep==EXT:
                     from .extended import private_market
                     market=private_market(market.raw)

@@ -11,13 +11,19 @@ import subprocess
 import time
 
 from .domain import Book, Instrument, Reject, number
+from .public import Deployment, PublicClient
 
 BRIDGE = Path(__file__).resolve().parent.parent / 'optional' / 'evedex' / 'bridge.cjs'
 REVIEWED = {'ETHUSD': ('eth-usd', 'eth', 'ETH'), 'BTCUSD': ('btc-usd', 'btc', 'BTC')}
 ORIGIN = 'https://trading-api.evedex.com'
+LIVE = 'evedex-arbitrum-one'
 
 
 class EvedexInstrument(Instrument):
+    def market_ioc_price(self, quantity, side, executable_price):
+        self.validate(quantity, executable_price)
+        return number(executable_price, True)
+
     def validate(self, qty, price):
         super().validate(qty, price)
         if (number(qty) > number(self.raw['maxQuantity'], True)
@@ -46,7 +52,49 @@ def normalize_book(raw, receipt_at):
     if any(not isinstance(raw.get(side), list) or not 1 <= len(raw[side]) <= 100 for side in ('asks', 'bids')):
         raise Reject('EVEDEX book depth outside bounds')
     return Book({side: [dict(price=r['price'], remaining_base_amount=r['quantity'])
-                       for r in raw[side]] for side in ('asks', 'bids')}, min(receipt_at, event / 1000))
+                        for r in raw[side]] for side in ('asks', 'bids')}, min(receipt_at, event / 1000))
+
+
+def live_market(raw):
+    market = normalize_market(raw)
+    # Reversible representation of the exact exchange market ID in SessionSpec.
+    market.market_id = int.from_bytes(raw['id'].encode('ascii'), 'big')
+    return market
+
+
+class LivePublicClient(PublicClient):
+    def __init__(self, artifacts):
+        self.deployment = Deployment(LIVE, ORIGIN + '/api', 42161)
+        self.artifacts = Path(artifacts)
+        self.artifacts.mkdir(parents=True, exist_ok=True)
+
+    def valid_route(self, route, params):
+        return ((route == 'market/instrument' and not params)
+                or (route in {f'market/{s}/deep' for s in REVIEWED}
+                    and params == {'maxLevel': 100, 'roundPrice': '0.1'}))
+
+    def success(self, raw):
+        return isinstance(raw, (list, dict))
+
+
+class EvedexLivePublic:
+    def __init__(self, artifacts):
+        self.client = LivePublicClient(artifacts)
+
+    def catalog(self):
+        markets, at = self.client.get('market/instrument')
+        return dict(markets=markets, observed_at_unix_s=at)
+
+    def snapshot(self, symbol):
+        if symbol not in REVIEWED:
+            raise Reject('unsupported EVEDEX contract')
+        data = self.catalog()
+        rows = [r for r in data['markets'] if r.get('name') == symbol]
+        if len(rows) != 1:
+            raise Reject('ambiguous EVEDEX instrument')
+        market = live_market(rows[0])
+        depth, at = self.client.get(f'market/{symbol}/deep', maxLevel=100, roundPrice='0.1')
+        return market, normalize_book(depth, at), dict(base_url=ORIGIN, chain_id=42161)
 
 
 def validate_pair(entries):

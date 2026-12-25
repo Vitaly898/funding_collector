@@ -75,6 +75,16 @@ def aster_snapshot(public, spec):
     return market,book,meta
 
 
+def evedex_snapshot(public, spec):
+    from .evedex import EvedexInstrument
+    market,book,meta=public.snapshot(spec.symbol+'USD')
+    if not isinstance(market,EvedexInstrument) or market.symbol!=spec.symbol+'USD':
+        raise Reject('EVEDEX wire market mismatch')
+    market.symbol=market.base_asset
+    _scope(spec,market)
+    return market,book,meta
+
+
 def extended_snapshot(public, spec):
     """Exact reviewed base->wire mapping; retain the original settlement metadata."""
     from .extended import private_market
@@ -157,6 +167,13 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
                 nonce_management_type=lighter.nonce_manager.NonceManagerType.NONE,chain_id=DEPLOYMENTS[identity.deployment][1])
             accounts=(account_factory or lighter.AccountApi)(signer.api_client)
             bridge=_CorePrivate(signer,accounts,identity,market,authority,spec.journal)
+        elif identity.deployment=='evedex-arbitrum-one':
+            from .evedex import EvedexLivePublic
+            from .live_evedex import EvedexPrivate
+            public=(public_factory or EvedexLivePublic)(spec.artifacts)
+            market=evedex_snapshot(public,spec)[0]
+            leverage=(spec.stepwise or {}).get('policy',{}).get('leverage',1)
+            bridge=EvedexPrivate(identity,secret,market,authority,spec.journal,leverage)
         elif identity.deployment=='aster-mainnet':
             from .aster import AsterPublicAdapter
             from .live_aster import AsterPrivate
@@ -179,6 +196,7 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
             from .operation_history import account_history_root
             bridge.ledger.bind_nonce_history(account_history_root(spec.journal))
         def snapshot():
+            if identity.deployment=='evedex-arbitrum-one':return evedex_snapshot(public,spec)
             if identity.deployment=='aster-mainnet':return aster_snapshot(public,spec)
             if identity.deployment=='extended-mainnet-starknet':return extended_snapshot(public,spec)
             return_value=public.snapshot(spec.symbol)

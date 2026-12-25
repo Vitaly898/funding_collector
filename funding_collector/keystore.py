@@ -27,6 +27,10 @@ EXTENDED_SECRET_VERSION='extended-credentials-v1'
 
 def _binding(deployment, account, key_index, secret):
     try:
+        if deployment=='evedex-arbitrum-one':
+            from .live_evedex import credentials
+            _, wallet = credentials(secret)
+            return Identity(deployment, account, wallet.address, key_index)
         if deployment=='extended-mainnet-starknet':
             from .extended_private import ExtendedCredentials
             if not isinstance(secret,ExtendedCredentials):raise ValueError()
