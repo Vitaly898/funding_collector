@@ -1301,8 +1301,9 @@ function changeMaker(){
   else syncPrice(n);
  }
 }
- const tabs=['trade','history','connections','diagnostics'];
- function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});if(name==='history')loadTradeHistory();}
+ const tabs=['trade','portfolio','connections','diagnostics'];
+ function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});if(name==='portfolio')loadTradeHistory();}
+ $('tab-history').addEventListener('click',loadTradeHistory);
  tabs.forEach((name,n)=>{const button=$('tab-'+name);button.addEventListener('click',()=>openTab(name));button.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(n+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length;openTab(tabs[next]);$('tab-'+tabs[next]).focus();}});});
 for(let n=0;n<2;n++){
  const box=$('leg-'+n),select=$(n?'hedge-deployment':'primary-deployment');

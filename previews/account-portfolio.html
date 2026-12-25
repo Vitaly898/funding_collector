@@ -13,6 +13,10 @@
   small,.muted,th { color:#adbeb6; }
   h1 { margin:28px 0 0; font-size:clamp(28px,5vw,44px); }
   h2 { font-size:20px; margin:0; }
+  nav { display:flex; gap:18px; margin:14px 0; }
+  nav a { color:#adbeb6; text-decoration:none; padding:6px 0; }
+  main:not(:has(#history:target)) a[href="#overview"], main:has(#history:target) a[href="#history"] { color:#97e1ba; border-bottom:2px solid; }
+  #history:not(:target), main:has(#history:target) #overview { display:none; }
   section { background:#151f1c; border:1px solid #324239; border-radius:14px; padding:20px; margin-top:16px; }
   .metrics { margin:16px 0; }
   .metrics strong { display:block; font-size:26px; }
@@ -31,6 +35,8 @@
 <header><b>Funding Collector</b><span>Личный кабинет</span><small>Макет · все суммы и позиции вымышлены</small></header>
 <main>
   <h1>Личный кабинет</h1>
+  <nav aria-label="Разделы личного кабинета"><a href="#overview">Обзор</a><a href="#history">История стратегий</a></nav>
+  <div id="overview">
   <p class="muted">Позиции на всех подключённых биржах, включая открытые вручную.</p>
   <section>
     <div class="heading"><h2>Общий баланс</h2><small>Все подключённые биржи · снимок на 12:45</small></div>
@@ -59,6 +65,15 @@
     </table></div>
     <p id="empty" hidden>По последнему успешному ответу открытых позиций нет.</p>
     <small>Биржа указана по рынку исполнения. Нативная позиция Hyperliquid остаётся одной строкой, даже если видна в другом интерфейсе.</small>
+  </section>
+  </div>
+  <section id="history">
+    <h2>История стратегий</h2>
+    <p class="muted">Пример завершённого прогона</p>
+    <details>
+      <summary>STABLE · Hyperliquid Native / Lighter Core · Завершена</summary>
+      <p>Hyperliquid Native — шорт. Lighter Core — лонг. Обе позиции закрыты.</p>
+    </details>
   </section>
 </main>
 <script>
