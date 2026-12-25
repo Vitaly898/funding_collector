@@ -574,37 +574,43 @@ class LiveService:
         return secret
 
     def connection_positions(self, identity, *, epoch, authority_id):
+        from .live import Identity
+        self._fence(epoch)
+        with self._operation:
+            result = self._evedex_account_read(Identity(**identity), epoch=epoch)
+        self._fence(epoch)
+        return dict(positions=result)
+
+    def _evedex_account_read(self, identity, *, epoch=None):
         import asyncio
         from tempfile import TemporaryDirectory
         from .connection_catalog import locate
         from .evedex import LIVE, REVIEWED
         from .keystore import KeyStore
-        from .live import Identity
+        from .live_evedex import portfolio_factory
         from .managed_custody import ManagedCustody
         from .signer_session import SessionSpec, SignerSession
 
-        self._fence(epoch)
-        identity = Identity(**identity)
         if identity.deployment != LIVE:
             raise Reject('unsupported connection')
-        with self._operation:
-            found = locate(self._root, identity)
-            if not found:
-                raise Reject('connection_not_found')
-            directory, slot = found
-            vault = KeyStore(directory / f'vault-{slot}')
-            with TemporaryDirectory() as folder:
-                market_id, _, base = REVIEWED['ETHUSD']
-                spec = SessionSpec(identity,base,int.from_bytes(market_id.encode(),'big'),'1','1','1',
-                                   folder+'/journal',folder+'/public')
-                with SignerSession(vault,spec) as session:
+        found = locate(self._root, identity)
+        if not found:
+            raise Reject('connection_not_found')
+        directory, slot = found
+        vault = KeyStore(directory / f'vault-{slot}')
+        with TemporaryDirectory() as folder:
+            market_id, _, base = REVIEWED['ETHUSD']
+            spec = SessionSpec(identity,base,int.from_bytes(market_id.encode(),'big'),'1','1','1',
+                               folder+'/journal',folder+'/public')
+            with SignerSession(vault,spec,factory=portfolio_factory if epoch is None else None) as session:
+                if epoch is not None:
                     self._fence(epoch)
-                    session.unlock_readonly(ManagedCustody(directory).password(slot))
-                    asyncio.run(session.registration())
-                    self._fence(epoch)
-                    rows = asyncio.run(session.positions())
-        self._fence(epoch)
-        return dict(positions=rows)
+                session.unlock_readonly(ManagedCustody(directory).password(slot))
+                if epoch is None:
+                    return asyncio.run(session.portfolio())
+                asyncio.run(session.registration())
+                self._fence(epoch)
+                return asyncio.run(session.positions())
 
     def prepare(self,leg,deployment,account,api_key_index,secret,passphrase):
         """Encrypt a dedicated execution key BEFORE a strategy exists; never unlock."""

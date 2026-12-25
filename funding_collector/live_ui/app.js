@@ -224,6 +224,10 @@ function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
   if(deployment)query.set('deployment',deployment);
   return request('/api/live/history/stats?'+query);
  }
+ function portfolio(days,signal){
+  if(!authenticated)return Promise.reject(Error('AUTH_REQUIRED'));
+  return request('/api/live/portfolio?days='+days,undefined,generation,csrf,{signal});
+ }
  function captureHistoryBalances(deployment){
   if(!authenticated)return Promise.reject(Error('AUTH_REQUIRED'));
   return request('/api/live/history/snapshot',deployment?{deployment}:{});
@@ -233,7 +237,7 @@ function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
   return request('/api/live/history/delete',{strategy_id:id,confirmed:true});
  }
   function positionFunding(id){return request('/api/live/position-funding'+(id?'?strategy_id='+encodeURIComponent(id):''));}
-  return {bootstrap,login,logout,status,mutate,markets,price,spreadHistory,entrySources,tradeHistory,historyStats,captureHistoryBalances,deleteTradeHistory,positionFunding,get authenticated(){return authenticated;},get generation(){return generation;}};
+  return {bootstrap,login,logout,status,mutate,markets,price,spreadHistory,entrySources,tradeHistory,historyStats,captureHistoryBalances,deleteTradeHistory,positionFunding,portfolio,get authenticated(){return authenticated;},get generation(){return generation;}};
 }
 function createMarketLoader({client,onChange}){
  const flights=new Map(),versions=[0,0];let epoch=0;
@@ -835,6 +839,8 @@ $('connection-modal').addEventListener('cancel',event=>{event.preventDefault();c
 $('connection-slot').addEventListener('change',()=>{connectionModalVersion++;clearSecrets();chooseConnectionSlot(Number($('connection-slot').value));$('connection-message').textContent='';});
 
 function gate(auth){
+ if(!auth)resetPortfolio();
+ else if(!$('portfolio').hidden)showPortfolioPanel(portfolioPanel);
  if(!auth){monitoredId=null;acknowledgedFunding.clear();syncPositionBooks(null);resetTradeHistory();}
  uiEpoch++;clearSecrets();$('message').textContent='';$('login-panel').hidden=auth;$('workspace').hidden=!auth;$('logout').hidden=!auth;
  clearTimeout(timer);
@@ -1325,8 +1331,7 @@ function changeMaker(){
  }
 }
  const tabs=['trade','portfolio','connections','diagnostics'];
- function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});if(name==='portfolio')loadTradeHistory();}
- $('tab-history').addEventListener('click',loadTradeHistory);
+ function openTab(name){if($('connection-migration-modal').open)closeMigration();if($('connection-modal').open)closeConnection();clearSecrets();tabs.forEach(t=>{const active=t===name;$('tab-'+t).setAttribute('aria-selected',String(active));$('tab-'+t).tabIndex=active?0:-1;$(t).hidden=!active;});if(name==='portfolio')showPortfolioPanel(portfolioPanel);else stopPortfolio();}
  tabs.forEach((name,n)=>{const button=$('tab-'+name);button.addEventListener('click',()=>openTab(name));button.addEventListener('keydown',event=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?0:event.key==='End'?tabs.length-1:(n+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length;openTab(tabs[next]);$('tab-'+tabs[next]).focus();}});});
 for(let n=0;n<2;n++){
  const box=$('leg-'+n),select=$(n?'hedge-deployment':'primary-deployment');
@@ -1503,6 +1508,129 @@ const historyFilter=$('trade-history-filter'),historyRefresh=$('refresh-trade-hi
 const historyCapture=$('capture-history-balances'),historyCaptureStatus=$('history-capture-status');
 const historyModal=$('history-modal'),historyCard=$('history-card');
 const historyPageSize=10;
+let portfolioPanel='overview',portfolioData=null,portfolioFlight=null,portfolioTimer;
+const portfolioDays=$('portfolio-days'),portfolioVenue=$('portfolio-venue');
+const portfolioMoney=new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2});
+const portfolioPrice=new Intl.NumberFormat('ru-RU',{maximumSignificantDigits:10});
+const venueName=id=>venues.find(([key])=>key===id)?.[1]||id;
+function stopPortfolio(){
+ clearTimeout(portfolioTimer);
+ portfolioFlight?.abort();
+ portfolioFlight=null;
+}
+function resetPortfolio(){
+ stopPortfolio();
+ portfolioData=null;
+ $('portfolio-total').textContent='—';
+ for(const id of ['portfolio-positions','portfolio-status','portfolio-empty','portfolio-change','portfolio-chart','portfolio-chart-caption'])$(id).replaceChildren();
+ $('portfolio-chart').setAttribute('hidden','');
+ portfolioVenue.replaceChildren(new Option('Все биржи',''));
+}
+function showPortfolioPanel(name){
+ portfolioPanel=name;
+ for(const panel of ['overview','history']){
+  const active=panel===name,button=$('tab-'+panel);
+  button.setAttribute('aria-selected',String(active));button.tabIndex=active?0:-1;
+  $(panel).hidden=!active;
+ }
+ stopPortfolio();
+ if(name==='history')loadTradeHistory();
+ else refreshPortfolio();
+}
+for(const name of ['overview','history']){
+ const button=$('tab-'+name);
+ button.addEventListener('click',()=>showPortfolioPanel(name));
+ button.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+  event.preventDefault();
+  const next=event.key==='Home'?'overview':event.key==='End'?'history':name==='overview'?'history':'overview';
+  showPortfolioPanel(next);$('tab-'+next).focus();
+ });
+}
+function renderPortfolioPositions(){
+ const body=$('portfolio-positions');body.replaceChildren();
+ if(!portfolioData)return;
+ const matches=p=>!portfolioVenue.value||p.venue===portfolioVenue.value;
+ for(const p of portfolioData.positions.filter(matches)){
+  const row=body.insertRow();
+  row.insertCell().textContent=venueName(p.venue);
+  if(p.stale)cardText(row.cells[0],'small','Устарело · '+historyDate(p.at));
+  row.insertCell().textContent=p.symbol;
+  const size=row.insertCell();
+  cardText(size,'strong',p.size_usd==null?'—':'$'+portfolioMoney.format(p.size_usd));
+  cardText(size,'small',p.side==='long'?'Лонг':'Шорт');
+  for(const price of [p.price,p.liquidation])row.insertCell().textContent=price==null?'—':portfolioPrice.format(price);
+  const pnl=row.insertCell();
+  pnl.title=p.venue==='evedex-arbitrum-one'?'USDT':'USDC';
+  pnl.textContent=p.pnl==null?'—':(Number(p.pnl)>0?'+':'')+portfolioMoney.format(p.pnl);
+  pnl.className=Number(p.pnl)>0?'portfolio-gain':Number(p.pnl)<0?'portfolio-loss':'';
+ }
+ const accounts=portfolioData.accounts.filter(matches);
+ $('portfolio-empty').textContent=body.rows.length?'':!accounts.length?'Нет подключённых счетов.':
+  accounts.some(a=>a.stale)?'Нет свежих данных по всем выбранным биржам.':'Открытых позиций нет.';
+}
+function renderPortfolioChart(data,days){
+ const svg=$('portfolio-chart'),caption=$('portfolio-chart-caption'),change=$('portfolio-change');
+ svg.replaceChildren();change.textContent='';
+ const start=data.at-days*86400;
+ const points=data.history.filter(([at])=>at>=start);
+ points.push([data.at,data.scope,data.complete?data.total:null]);
+ const valid=points.filter(point=>point[2]!=null);
+ svg.setAttribute('aria-label',`Общий баланс в USDT за ${portfolioDays.selectedOptions[0].textContent}`);
+ const enough=new Set(valid.map(p=>Math.floor(p[0]))).size>=2;
+ svg.toggleAttribute('hidden',!enough);
+ caption.textContent=!enough?'История накапливается. Снимки сохраняются каждые 5 минут, пока работает бот.':
+  `${historyDate(start)} — ${historyDate(data.at)} · USDT. Пропуски показаны разрывами.`;
+ if(!enough)return;
+ const values=valid.map(p=>Number(p[2])),low=Math.min(...values),high=Math.max(...values);
+ caption.textContent+=` Диапазон: ${portfolioMoney.format(low)} – ${portfolioMoney.format(high)} USDT.`;
+ let path='',previous=null,previousScope=null;
+ for(const [at,scope,value] of points){
+  if(value==null){previous=null;continue;}
+  const x=900*(at-start)/(days*86400),y=high===low?55:102-94*(Number(value)-low)/(high-low);
+  const join=previous!==null&&scope===previousScope&&at-previous<=600;
+  path+=`${join?'L':'M'}${x.toFixed(2)} ${y.toFixed(2)} `;
+  if(!join)path+='h0.1 ';
+  previous=at;previousScope=scope;
+ }
+ const line=document.createElementNS('http://www.w3.org/2000/svg','path');
+ line.setAttribute('d',path);svg.append(line);
+ const first=data.history.find(([at])=>Math.abs(at-start)<=300);
+ if(first&&data.complete&&data.history.every(([,scope,value])=>scope===data.scope&&value!=null)){
+  const delta=Number(data.total)-Number(first[2]);
+  change.textContent=`${delta>0?'+':''}${portfolioMoney.format(delta)} USDT за ${portfolioDays.selectedOptions[0].textContent}`;
+ }
+}
+async function refreshPortfolio(){
+ if(portfolioFlight||!client.authenticated||$('portfolio').hidden||portfolioPanel!=='overview'||document.hidden)return;
+ const request=new AbortController();portfolioFlight=request;
+ const days=Number(portfolioDays.value);
+ if(!portfolioData)$('portfolio-status').textContent='Загружаем данные бирж…';
+ try{
+  const data=await client.portfolio(days,request.signal);
+  if(request!==portfolioFlight)return;
+  portfolioData=data;
+  const filter=portfolioVenue.value;
+  const connected=[...new Set(data.accounts.map(a=>a.venue))];
+  portfolioVenue.replaceChildren(new Option('Все биржи',''),...connected.map(id=>new Option(venueName(id),id)));
+  if(connected.includes(filter))portfolioVenue.value=filter;
+  $('portfolio-total').textContent=data.total==null?'—':portfolioMoney.format(data.total)+' USDT';
+  const messages=[`Снимок: ${historyDate(data.at)}`];
+  if(!data.complete&&data.accounts.length)messages.push('Неполный баланс');
+  if(data.fx_missing)messages.push('Нет свежего курса к USDT');
+  if(data.missing_balances.length)messages.push('Нет оценки счёта: '+data.missing_balances.map(venueName).join(', '));
+  for(const a of data.accounts.filter(a=>a.stale))messages.push(`${venueName(a.venue)}: ${a.at?'последний ответ '+historyDate(a.at):'нет данных'}`);
+  $('portfolio-status').textContent=messages.join(' · ');
+  renderPortfolioChart(data,days);renderPortfolioPositions();
+ }catch(error){
+  if(request===portfolioFlight)$('portfolio-status').textContent='Не удалось обновить кабинет.'+(portfolioData?' Последний снимок: '+historyDate(portfolioData.at):'');
+ }finally{
+  if(request===portfolioFlight){portfolioFlight=null;portfolioTimer=setTimeout(refreshPortfolio,15000);}
+ }
+}
+portfolioDays.addEventListener('change',()=>{stopPortfolio();refreshPortfolio();});
+portfolioVenue.addEventListener('change',renderPortfolioPositions);
+document.addEventListener('visibilitychange',()=>{stopPortfolio();if(!document.hidden)refreshPortfolio();});
 let historyRows=[],historyPage=0,historyDetailVersion=0;
 const deletedHistoryIds=new Set();
 for(const [deployment,name] of venues)$('history-venue').append(new Option(name,deployment));

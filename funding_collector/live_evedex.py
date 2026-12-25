@@ -49,19 +49,7 @@ def signed_limit(wallet, ident, instrument, order, leverage):
     return wire
 
 
-class EvedexPrivate:
-    def __init__(self, identity, secret, market, authority, journal, leverage):
-        data, wallet = credentials(secret)
-        authority.require_read(identity)
-        if (identity.deployment != LIVE or wallet.address != identity.signer
-                or market.raw['name'] not in REVIEWED or market.raw['name'] != market.symbol+'USD'
-                or type(leverage) is not int or not 1 <= leverage <= market.raw['maxLeverage']):
-            raise Reject('invalid EVEDEX execution scope')
-        self.market, self.identity, self.authority = market, identity, authority
-        self.owner, self._key, self._wallet = data['owner'], data['api_key'], wallet
-        self.leverage = leverage
-        self.ledger = OrderLedger(journal, identity)
-
+class EvedexAccount:
     def _request(self, method, path, body=None):
         # Only called by typed operations below. No redirects, ambient proxies or retries.
         request = Request(ORIGIN + '/api/' + path, method=method,
@@ -76,6 +64,69 @@ class EvedexPrivate:
         except Exception:
             raise Reject('EVEDEX private request unavailable') from None
 
+    def _account_rows(self, raw):
+        rows = raw['list'] if isinstance(raw,dict) else raw
+        if (not isinstance(rows,list) or len(rows) >= 1000
+                or isinstance(raw,dict) and raw.get('total',len(rows)) != len(rows)
+                or any(r['user'] != self.identity.account for r in rows)):
+            raise Reject('incomplete EVEDEX account response')
+        return rows
+
+    async def portfolio(self):
+        self.authority.require_read(self.identity)
+        user = self._request('GET', 'user/me')
+        if user['id'] != self.identity.account or user['wallet'].lower() != self.owner.lower():
+            raise Reject('EVEDEX portfolio identity mismatch')
+        positions = []
+        for row in self._account_rows(self._request('GET', 'position')):
+            qty = number(row['quantity'], True)
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', row['instrument']) or row['side'] not in ('BUY', 'SELL'):
+                raise Reject('unknown position side')
+            positions.append(dict(symbol=row['instrument'], quantity=str(qty if row['side'] == 'BUY' else -qty),
+                                  pnl=str(number(row['unRealizedPnL']))))
+        equity = None
+        try:
+            balance = self._request('GET', 'market/available-balance')
+            funding = balance['funding']
+            if funding['currency'] == 'usdt':
+                # Funding is settled trading cash; open PnL is not yet realized.
+                equity = str(number(funding['balance']) + sum(number(p['pnl']) for p in positions))
+            volumes = {(p['instrument'], p['side']): str(number(p['volume'])) for p in balance['position']}
+            for p in positions:
+                side = 'BUY' if number(p['quantity']) > 0 else 'SELL'
+                p['volume'] = volumes.get((p['symbol'], side))
+        except (ValueError, KeyError, TypeError):
+            pass
+        return dict(positions=positions, equity=equity)
+
+
+def portfolio_factory(spec, secret):
+    """Child-only account reader, independent of any tradable instrument or order ledger."""
+    from types import SimpleNamespace
+    data, wallet = credentials(secret)
+    if spec.identity.deployment != LIVE or spec.identity.signer != wallet.address:
+        raise Reject('EVEDEX portfolio scope mismatch')
+    reader = EvedexAccount()
+    reader.identity, reader.authority = spec.identity, spec.authority()
+    reader.owner, reader._key = data['owner'], data['api_key']
+    # Metadata handshake required by the existing isolated session protocol.
+    reader.market = SimpleNamespace(symbol=spec.symbol, market_id=spec.asset_id, size_step='1')
+    return reader, None
+
+
+class EvedexPrivate(EvedexAccount):
+    def __init__(self, identity, secret, market, authority, journal, leverage):
+        data, wallet = credentials(secret)
+        authority.require_read(identity)
+        if (identity.deployment != LIVE or wallet.address != identity.signer
+                or market.raw['name'] not in REVIEWED or market.raw['name'] != market.symbol+'USD'
+                or type(leverage) is not int or not 1 <= leverage <= market.raw['maxLeverage']):
+            raise Reject('invalid EVEDEX execution scope')
+        self.market, self.identity, self.authority = market, identity, authority
+        self.owner, self._key, self._wallet = data['owner'], data['api_key'], wallet
+        self.leverage = leverage
+        self.ledger = OrderLedger(journal, identity)
+
     async def registration(self):
         self.authority.require_read(self.identity)
         user = self._request('GET','user/me')
@@ -84,14 +135,6 @@ class EvedexPrivate:
                 or user.get('disabledPFTrading') is not False
                 or sum(r['delegate'].lower() == self.identity.signer.lower() for r in delegates) != 1):
             raise Reject('EVEDEX user or registered OCT delegate mismatch')
-
-    def _account_rows(self, raw):
-        rows = raw['list'] if isinstance(raw,dict) else raw
-        if (not isinstance(rows,list) or len(rows) >= 1000
-                or isinstance(raw,dict) and raw.get('total',len(rows)) != len(rows)
-                or any(r['user'] != self.identity.account for r in rows)):
-            raise Reject('incomplete EVEDEX account response')
-        return rows
 
     async def positions(self):
         rows = self._account_rows(self._request('GET','position'))

@@ -193,6 +193,18 @@ body:has(#strategy-modal[open]) { overflow:hidden }
 .strategy-feedback p { margin:0 }
 .strategy-footer .consent { flex:1 1 200px }
 .strategy-timing { max-width:40ch; color:var(--muted) }
+.portfolio-heading { display:flex; align-items:center; justify-content:space-between; gap:1rem }
+.portfolio-heading label { margin:0 }
+#portfolio-total { font-size:clamp(1.6rem,4vw,2.4rem); font-variant-numeric:tabular-nums }
+#portfolio-chart { width:100%; height:110px; margin-top:1rem }
+#portfolio-chart path { stroke:var(--accent); stroke-width:2; fill:none; vector-effect:non-scaling-stroke; stroke-linecap:round }
+#portfolio-chart[hidden] { display:none }
+.portfolio-scroll { overflow-x:auto; margin-top:1rem }
+.portfolio-scroll table { width:100%; white-space:nowrap; font-variant-numeric:tabular-nums }
+.portfolio-scroll small { display:block }
+.portfolio-scroll :is(th,td):nth-child(n+3) { text-align:right }
+.portfolio-gain { color:var(--accent) }
+.portfolio-loss { color:var(--danger) }
 .strategy-buttons { display:flex; flex:none; gap:8px }
 .strategy-buttons button { margin:0 }
 @media(max-width:850px) {

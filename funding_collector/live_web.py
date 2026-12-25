@@ -34,6 +34,9 @@ class Server(ThreadingHTTPServer):
     block_on_close=False
     def handle_error(self,request,address):pass
     def server_close(self):
+        if hasattr(self, 'portfolio'):
+            self.portfolio.stop.set()
+            self.portfolio.worker.join()
         if hasattr(self,'sessions'):self.sessions.close()
         if hasattr(self,'service'):self.service.close()
         super().server_close()
@@ -223,12 +226,20 @@ class Handler(BaseHTTPRequestHandler):
         history_stats=self.command=='GET' and history=='/api/live/history/stats'
         history_capture=self.command=='POST' and path=='/api/live/history/snapshot'
         spread_history=self.command=='GET' and history=='/api/live/spread-history'
-        if spread_history or history_stats or history_capture or (self.command=='GET' and
+        portfolio = self.command == 'GET' and history == '/api/live/portfolio'
+        if portfolio or spread_history or history_stats or history_capture or (self.command=='GET' and
                 (history in ('/api/live/history','/api/live/position-funding') or path=='/api/live/entry-sources')):
             token=self.token('fc_session')
             status,result=200,None
             try:
-                if history_capture:
+                if portfolio:
+                    from urllib.parse import parse_qsl
+                    fields = unique(parse_qsl(urlsplit(path).query, keep_blank_values=True, strict_parsing=True, max_num_fields=1))
+                    if set(fields) - {'days'}:
+                        raise ValueError()
+                    if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    else:result=s.portfolio.overview(int(fields.get('days', 1)))
+                elif history_capture:
                     fields=self.body(set(),('deployment',))
                     if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
                     else:result=s.service.capture_history_balances(**fields)
@@ -370,6 +381,10 @@ def make_server(root,*,host='127.0.0.1',port=8765,origin=None,service_factory=No
         server.login_limit=RateLimit(5,60);server.mutation_limit=RateLimit(12,60)
         server.public_read_limit=RateLimit(60,60)
         server.kdf=threading.BoundedSemaphore(1)
+        if isinstance(server.service, StrategyService):
+            from .portfolio import Portfolio
+            server.portfolio = Portfolio(root, server.service._history_accounts, server.service._evedex_account_read)
+            server.portfolio.worker.start()
         return server
     except BaseException:server.server_close();raise
 

@@ -598,7 +598,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                 try:
                     if not isinstance(request,dict) or set(request)!={'method','arg'}:raise Reject('typed RPC required')
                     method,arg=request['method'],request['arg']
-                    if read_only and method not in ('positions','open_orders','registration','account_fees','leverage_state'):
+                    if read_only and method not in ('positions','open_orders','registration','account_fees','leverage_state','portfolio'):
                         raise Reject('read-only signer forbids execution')
                     if method=='submit':
                         if reconciled_exit(spec.stepwise) and not supports_target_exit:
@@ -664,6 +664,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                             result=False
                     elif method=='close_quote':
                         result=make_close_quote(bridge,snapshot(),arg)
+                    elif method=='portfolio' and read_only and arg is None and spec.identity.deployment=='evedex-arbitrum-one':
+                        result=await bridge.portfolio()
                     elif method=='registration' and arg is None:
                         await bridge.registration()
                         result=True
@@ -1182,6 +1184,7 @@ class SignerSession:
         return self._rpc('submit',{k:v if type(v) is bool else str(v) for k,v in order.__dict__.items()})
     async def close_quote(self,side,quantity):return self._rpc('close_quote',dict(side=side,quantity=quantity))
     async def positions(self):return self._rpc('positions')
+    async def portfolio(self):return self._rpc('portfolio')
     async def registration(self):return self._rpc('registration')
     async def account_fees(self):
         from .entry_cost_policy import validate_fee_snapshot

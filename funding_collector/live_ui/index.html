@@ -143,9 +143,24 @@
 <div id="portfolio" role="tabpanel" aria-labelledby="tab-portfolio" hidden>
  <h1>Личный кабинет</h1>
  <nav role="tablist" aria-label="Личный кабинет">
-  <button id="tab-history" role="tab" aria-controls="history" aria-selected="true" type="button">История стратегий</button>
+  <button id="tab-overview" role="tab" aria-controls="overview" aria-selected="true" type="button">Обзор</button>
+  <button id="tab-history" role="tab" aria-controls="history" aria-selected="false" tabindex="-1" type="button">История стратегий</button>
  </nav>
- <div id="history" role="tabpanel" aria-labelledby="tab-history">
+ <div id="overview" role="tabpanel" aria-labelledby="tab-overview">
+  <section>
+   <div class="portfolio-heading"><h2>Общий баланс</h2><label>Период<select id="portfolio-days"><option value="1">24 часа</option><option value="7">7 дней</option><option value="30">30 дней</option></select></label></div>
+   <strong id="portfolio-total">—</strong> <span id="portfolio-change"></span>
+   <svg id="portfolio-chart" viewBox="0 0 900 110" preserveAspectRatio="none" role="img" aria-label="История общего баланса в USDT" hidden></svg>
+   <p class="muted" id="portfolio-chart-caption"></p>
+   <p role="status" id="portfolio-status"></p>
+  </section>
+  <section>
+   <div class="portfolio-heading"><h2>Открытые позиции</h2><label>Биржа<select id="portfolio-venue"><option value="">Все биржи</option></select></label></div>
+   <div class="portfolio-scroll"><table><thead><tr><th>Биржа</th><th aria-sort="ascending">Контракт ↑</th><th>Размер позиции, USD</th><th>Текущая цена</th><th>Ликвидация</th><th>Нереал. PnL</th></tr></thead><tbody id="portfolio-positions"></tbody></table></div>
+   <p id="portfolio-empty" class="muted"></p>
+  </section>
+ </div>
+ <div id="history" role="tabpanel" aria-labelledby="tab-history" hidden>
  <section>
   <form id="trade-history-filter">
    <div class="grid">
