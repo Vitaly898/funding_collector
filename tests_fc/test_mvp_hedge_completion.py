@@ -80,6 +80,41 @@ class Entry:
 TIMED = dict(mode=INDEPENDENT, total_target='.2', per_order_step='.1', maker_timeout_seconds=60)
 
 
+def test_rate_limit_backs_off_without_resubmitting_or_hedging_unconfirmed_fills(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from funding_collector import stepwise_worker
+    from funding_collector.execution_failure import ExecutionRefusal
+    entry = Entry(tmp_path, TIMED)
+    now = time.time()
+    monkeypatch.setattr(stepwise_worker, 'time', SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    reads = []
+    async def limited(oid):
+        reads.append(oid)
+        if len(reads) <= 4:
+            raise ExecutionRefusal('lighter_trade_history', 'read_rate_limited')
+        return await entry.maker.fills(oid)
+    entry.p.fills = limited
+    async def run():
+        nonlocal now
+        with entry.worker() as worker:
+            await worker.tick('entry')
+            maker, = entry.p.calls
+            entry.maker.record(maker, 'filled', '.1')
+        for attempt, delay in enumerate((15, 30, 60, 60), 1):
+            with entry.worker() as worker:
+                state = await worker.tick('entry')
+                assert state['recheck_at'] == now + delay
+                now += delay - 1
+                await worker.tick('entry')
+                assert reads == [maker.client_id] * attempt and not entry.h.calls
+                now += 1
+        with entry.worker() as worker:
+            await worker.tick('entry')
+            assert len(entry.p.calls) == 1 and [o.quantity for o in entry.h.calls] == [D('.1')]
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('manual', [False, True])
 def test_trade_read_retry_survives_restart_and_checks_positions(tmp_path, monkeypatch, manual):
     import time

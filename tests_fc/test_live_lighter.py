@@ -12,6 +12,33 @@ from funding_collector.domain import Reject
 
 
 class LighterPrivateTests(unittest.TestCase):
+    def test_status_uses_owned_active_order_before_reading_history(self):
+        from funding_collector.live_lighter import LighterPrivate
+        async def run():
+            bridge=object.__new__(LighterPrivate)
+            bridge.identity=NS(account='123')
+            bridge.market=NS(market_id=7)
+            bridge._order_stream=None
+            bridge._mapped=Mock(return_value=4)
+            bridge._auth=Mock(return_value='offline')
+            order=NS(client_order_index=4,order_index=8,owner_account_index=123,market_index=7,
+                     status='open',filled_base_amount='0')
+            active=AsyncMock(return_value=NS(code=200,orders=[order]))
+            inactive=AsyncMock(return_value=NS(code=200,orders=[order],next_cursor=None))
+            bridge.signer=NS(order_api=NS(account_active_orders=active,account_inactive_orders=inactive))
+            self.assertEqual(await bridge.order_status('owned'),dict(status='open',order_id=8,filled_base='0'))
+            order.owner_account_index=999
+            with self.assertRaises(Reject):
+                await bridge.order_status('owned')
+            inactive.assert_not_awaited()
+            order.owner_account_index=123
+            order.status='filled'
+            order.filled_base_amount='0.5'
+            active.return_value.orders=[NS(client_order_index=5)]
+            self.assertEqual(await bridge.order_status('owned'),dict(status='filled',order_id=8,filled_base='0.5'))
+            inactive.assert_awaited_once()
+        asyncio.run(run())
+
     def test_market_ioc_bounds_round_inside_venue_notional_and_wire_limits(self):
         from funding_collector.lighter import normalize_market, market_ioc_bound
         market=normalize_market(dict(symbol='SNDK',market_id=4110,market_type='perp',status='active',

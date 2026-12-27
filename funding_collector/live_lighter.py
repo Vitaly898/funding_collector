@@ -163,17 +163,18 @@ class LighterPrivate:
             active=self._ok(await self._call(self.signer.order_api.account_active_orders(
                 authorization=self._auth(),account_index=int(self.identity.account),market_id=self.market.market_id)))
         with refusal_stage('order_status_validation'):
-            active_rows=list(active.orders)
-        with refusal_stage('lighter_inactive_orders'):
-            inactive=await self._pages(self.signer.order_api.account_inactive_orders,'orders',market_id=self.market.market_id)
+            matches=[o for o in active.orders if o.client_order_index==n]
+        if not matches:
+            with refusal_stage('lighter_inactive_orders'):
+                inactive=await self._pages(self.signer.order_api.account_inactive_orders,'orders',market_id=self.market.market_id)
+            with refusal_stage('order_status_validation'):
+                matches=[o for o in inactive if o.client_order_index==n]
         with refusal_stage('order_status_validation'):
-            rows=active_rows+inactive
-            found={o.order_index:o for o in rows if o.client_order_index==n}
-            if not found:return dict(status='UNKNOWN',filled_base=None)
-            if len(found)!=1:raise Reject('ambiguous Core client order index')
-            o=next(iter(found.values()))
-            if o.owner_account_index!=int(self.identity.account) or o.market_index!=self.market.market_id:
+            if not matches:return dict(status='UNKNOWN',filled_base=None)
+            if any(o.owner_account_index!=int(self.identity.account) or o.market_index!=self.market.market_id for o in matches):
                 raise Reject('Core order account/market mismatch')
+            if len({o.order_index for o in matches})!=1:raise Reject('ambiguous Core client order index')
+            o=matches[-1]
             return dict(status=o.status,order_id=o.order_index,filled_base=str(number(o.filled_base_amount)))
 
     async def cancel_maker(self, client_id, order_id):

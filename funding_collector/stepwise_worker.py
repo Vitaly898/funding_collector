@@ -26,11 +26,13 @@ CHILD_MODE = 'STEP_CHILD_V2'
 EXIT_CANCEL_ATTEMPTS = 3
 EXIT_CANCEL_RECHECK_SECONDS = 60
 READ_RETRY_DELAYS = (5, 10)
+RATE_LIMIT_RETRY_DELAYS = (15, 30, 60)
 POSITION_MISMATCH_RECHECKS = 3
 
 
-def _read_recheck_at(failures):
-    return time.time() + READ_RETRY_DELAYS[min(failures - 1, len(READ_RETRY_DELAYS) - 1)]
+def _read_recheck_at(failures, failure=None):
+    delays = RATE_LIMIT_RETRY_DELAYS if failure and failure['code'] == 'read_rate_limited' else READ_RETRY_DELAYS
+    return time.time() + delays[min(failures - 1, len(delays) - 1)]
 
 
 def _entry_expired(state):
@@ -168,7 +170,7 @@ class StepwiseWorker(Worker):
             if ('min_spread_bps' not in state and independent(state['intent']['stepwise'])
                     and retryable_order_read('positions', failure)):
                 state['position_read_failures'] = state.get('position_read_failures', 0) + 1
-                state['recheck_at'] = _read_recheck_at(state['position_read_failures'])
+                state['recheck_at'] = _read_recheck_at(state['position_read_failures'], failure)
                 self._save(state, 'position_read_retry')
                 return state
             if failure is not None:
@@ -417,7 +419,7 @@ class StepwiseWorker(Worker):
             order['read_failures'] = order.get('read_failures', 0) + 1
             order['read_failure'] = failure
             child['recheck_positions'] = True
-            self._parent['recheck_at'] = _read_recheck_at(order['read_failures'])
+            self._parent['recheck_at'] = _read_recheck_at(order['read_failures'], failure)
             self._save(child, label + '_read_retry')
             return False
         if order.pop('read_failures', None):
