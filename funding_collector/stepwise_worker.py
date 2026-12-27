@@ -27,6 +27,7 @@ EXIT_CANCEL_ATTEMPTS = 3
 EXIT_CANCEL_RECHECK_SECONDS = 60
 READ_RETRY_DELAYS = (5, 10)
 RATE_LIMIT_RETRY_DELAYS = (15, 30, 60)
+LIGHTER_OPEN_ORDER_POLL_SECONDS = 30
 POSITION_MISMATCH_RECHECKS = 3
 
 
@@ -542,6 +543,19 @@ class StepwiseWorker(Worker):
             if not self._refresh_hedge(state, child, read_book):
                 return
             await self._submit(child, 'hedge')
+
+        elif (not cancel_event and state['phase'] == 'PRIMARY_PENDING'
+              and self.primary.identity.deployment in ('lighter-core-mainnet', 'lighter-rh-mainnet')
+              and order.get('last_status') in ('new', 'open') and not child['fills']['primary']
+              and 'cancel_sent_at' not in order):
+            next_check = time.time() + LIGHTER_OPEN_ORDER_POLL_SECONDS
+            deadline = state.get('exit_deadline', state.get('entry_deadline'))
+            if deadline is not None:
+                next_check = min(next_check, deadline)
+            if 'accepted_at' in order and 'entry_target_bps' not in state['intent']['stepwise']:
+                next_check = min(next_check, order['accepted_at'] + 60)
+            state['recheck_at'] = next_check
+            self._save(state)
 
     def _exit_cancel_attention(self, child):
         child.update(status='ATTENTION', reason='Exit maker cancellation unconfirmed; '

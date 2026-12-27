@@ -80,6 +80,36 @@ class Entry:
 TIMED = dict(mode=INDEPENDENT, total_target='.2', per_order_step='.1', maker_timeout_seconds=60)
 
 
+def test_open_lighter_limit_is_checked_again_after_30_seconds(tmp_path, monkeypatch):
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from funding_collector import stepwise_worker
+    entry = Entry(tmp_path, TIMED)
+    entry.p.identity = entry.p.authority.identity = replace(entry.h.identity, deployment='lighter-rh-mainnet',
+                                                            signer='independent-test-key')
+    entry.p.order_status = AsyncMock(wraps=entry.p.order_status)
+    now = time.time()
+    monkeypatch.setattr(stepwise_worker, 'time', SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    async def run():
+        nonlocal now
+        with entry.worker() as worker:
+            await worker.tick('entry')
+            maker, = entry.p.calls
+            entry.maker.record(maker, 'open')
+            state = await worker.tick('entry')
+            assert state['recheck_at'] == now + 30
+            entry.maker.record(maker, 'filled', '.1')
+            now += 29
+            await worker.tick('entry')
+            assert entry.p.order_status.await_count == 1 and not entry.h.calls
+            now += 1
+            await worker.tick('entry')
+            assert entry.p.order_status.await_count == 2 and len(entry.h.calls) == 1
+    asyncio.run(run())
+
+
 def test_rate_limit_backs_off_without_resubmitting_or_hedging_unconfirmed_fills(tmp_path, monkeypatch):
     import time
     from types import SimpleNamespace
