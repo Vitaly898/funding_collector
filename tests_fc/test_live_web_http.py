@@ -78,13 +78,17 @@ def test_trade_history_reads_are_private_and_balance_snapshots_require_csrf(serv
     s.sessions.ttl=30
     monkeypatch.setattr(s.service,'trade_history',lambda ident:{'id':ident},raising=False)
     monkeypatch.setattr(s.service,'position_funding',lambda ident:{'id':ident},raising=False)
+    monkeypatch.setattr(s.service,'points_cost',lambda ident:{'series':ident},raising=False)
     monkeypatch.setattr(s.service,'history_stats',lambda start,end,dep:{'range':[start,end,dep]},raising=False)
     monkeypatch.setattr(s.service,'capture_history_balances',lambda deployment=None:{'deployment':deployment},raising=False)
     monkeypatch.setattr(s.service,'delete_trade_history',lambda **body:body,raising=False)
     assert request(s,'/api/live/history')[0]==401
+    assert request(s,'/api/live/points-cost?strategy_id=night')[0]==401
     cookie,csrf=login(s)
     assert request(s,'/api/live/history?strategy_id=trade-1',cookie=cookie)[2]=={'id':'trade-1'}
     assert request(s,'/api/live/position-funding?strategy_id=pair',cookie=cookie)[2]=={'id':'pair'}
+    assert request(s,'/api/live/points-cost?strategy_id=night',cookie=cookie)[2]=={'series':'night'}
+    assert request(s,'/api/live/points-cost',cookie=cookie)[0]==400
     assert request(s,'/api/live/history?strategy_id=trade-1&strategy_id=trade-2',cookie=cookie)[0]==400
     assert request(s,'/api/live/history/stats?start=100&end=200',cookie=cookie)[2]=={'range':[100,200,None]}
     body={'deployment':'lighter-core-mainnet'}

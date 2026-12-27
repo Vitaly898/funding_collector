@@ -20,6 +20,8 @@ class StrategyService(LiveService):
         self._additional = {}
         self._strategy_writes = threading.RLock()
         self._run_links = {}
+        self._points_cost_lock = threading.Lock()
+        self._closed_cycle_costs = {}
         super().__init__(root, **kwargs)
         try:
             from .points_series import PointsSeries
@@ -395,6 +397,85 @@ class StrategyService(LiveService):
     def position_funding(self, strategy_id=None):
         runtime = self if strategy_id is None else self._runtime(strategy_id)
         return LiveService.position_funding(runtime, strategy_id)
+
+    def _cost_observation(self, ident):
+        """Read an active or archived run even when hidden from the history list."""
+        from .points_cost import cycle_cost
+        from .strategy_archive import manifests
+        from .supervised import load_config
+        from .trade_history import archived_trade
+        with self._strategies_lock:
+            runtime = self._additional.get(ident, self)
+        with runtime._meta:
+            config, state = runtime._config, runtime._state
+        if config is None or config.intent['id'] != ident:
+            archives = [p for p, m in manifests(runtime.root) if m['strategy_id'] == ident and (p/'complete.json').is_file()]
+            if len(archives) != 1:
+                raise Reject('missing points run')
+            directory, = archives
+            config = load_config(directory/'config.json', directory)
+            if not points_mode(config.intent.get('stepwise')):
+                return None
+            archived = archived_trade(directory, ident)
+            if archived is None:
+                raise Reject('incomplete archived points run')
+            _, state = archived
+        if not points_mode(config.intent.get('stepwise')):
+            return None
+        legs = [dict(identity={'deployment':s.identity.deployment}, symbol=s.symbol) for s in config.specs]
+        return cycle_cost(legs, state), config, state
+
+    def points_cost(self, strategy_id):
+        """Include every started points cycle on this card, independent of history filters."""
+        import sqlite3
+        from concurrent.futures import ThreadPoolExecutor
+        from .points_cost import summarize
+        if not self._valid_id(strategy_id):
+            raise Reject('strategy_mismatch')
+        progress = self.points_series.card_progress(strategy_id)
+        selected = progress['series_id'] if progress else strategy_id
+        links = self._run_links
+        card = links.get(selected, {}).get('card_id', selected)
+        runs = [card, *(run for run, link in links.items() if link['card_id'] == card and run != card)]
+        all_rows, selected_rows = [], []
+        with self._points_cost_lock:
+            todo = []
+            now = time.monotonic()
+            for run in runs:
+                cycles = self.points_series.started_cycles(run)
+                for ident in [run] if cycles is None else cycles:
+                    after, cached = self._closed_cycle_costs.get(ident, (0, None))
+                    try:
+                        observation = (cached, None, None) if after > now else self._cost_observation(ident)
+                    except (ValueError, KeyError, TypeError, OSError, sqlite3.DatabaseError):
+                        if cycles is None and run == selected and len(runs) == 1:
+                            raise Reject('points run unavailable') from None
+                        row = None
+                    else:
+                        if observation is None:
+                            continue
+                        row, config, state = observation
+                        if row['closed'] and after <= now:
+                            if row['funding'] is None:
+                                if cached:
+                                    row['funding'] = cached['funding']
+                                todo.append((after, ident, row, config, state))
+                            else:
+                                self._closed_cycle_costs[ident] = (float('inf'), row)
+                    all_rows.append(row)
+                    if run == selected:
+                        selected_rows.append(row)
+            # Bound remote account reads per refresh; prioritize never-read cycles.
+            def settle(item):
+                _, ident, row, config, state = item
+                return ident, row, self._settled_amount(config, state)
+            if todo:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    for ident, row, funding in pool.map(settle, sorted(todo, key=lambda x:x[0])[:2]):
+                        row['funding'] = funding
+                        self._closed_cycle_costs[ident] = (time.monotonic() + (3600 if funding is not None else 300), row)
+            return dict(series=summarize(selected_rows), all_runs=summarize(all_rows),
+                        has_other_runs=len(all_rows) != len(selected_rows))
 
     def delete_trade_history(self, strategy_id, confirmed):
         with self._strategies_lock:

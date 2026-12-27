@@ -76,6 +76,15 @@ class PointsSeries:
         with self.lock:
             return _cycle_prefix(ident) in self._by_prefix or (self.state or {}).get('id') == ident
 
+    def started_cycles(self, ident):
+        """None distinguishes a manual run from an automatic series with no cycles yet."""
+        with self.lock:
+            series = self._by_prefix.get(_cycle_prefix(ident))
+            if series is None and (self.state or {}).get('id') == ident:
+                series = self.state
+            if series is not None:
+                return [cycle_id(ident, n) for n in range(1, series['cycle'] + 1)]
+
     def card_progress(self, strategy_id, deployments=()):
         prefix, _, suffix = strategy_id.rpartition('-')
         with self.lock:

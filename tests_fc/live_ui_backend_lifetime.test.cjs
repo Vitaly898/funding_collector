@@ -6,5 +6,5 @@ test('logout copy explains execution continues outside the browser',()=>{
  assert.equal(/Authority ограничена TTL/.test(js),false,'no obsolete runtime expiry promise');
  assert.equal(/Backend может продолжать работу/.test(js),true,'logout failure explains backend continuity');
  assert.equal(/выход и блокировка прекращают действия/.test(html),false,'no logout stop promise');
- assert.match(html,/Выход из браузера не останавливает исполнение/);
+ assert.match(html,/Выход не останавливает запущенную стратегию/);
 });

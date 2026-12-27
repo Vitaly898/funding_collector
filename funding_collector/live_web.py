@@ -228,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         spread_history=self.command=='GET' and history=='/api/live/spread-history'
         portfolio = self.command == 'GET' and history == '/api/live/portfolio'
         if portfolio or spread_history or history_stats or history_capture or (self.command=='GET' and
-                (history in ('/api/live/history','/api/live/position-funding') or path=='/api/live/entry-sources')):
+                (history in ('/api/live/history','/api/live/position-funding','/api/live/points-cost') or path=='/api/live/entry-sources')):
             token=self.token('fc_session')
             status,result=200,None
             try:
@@ -259,7 +259,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError()
                     if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
                     else:result=s.service.history_stats(int(fields['start']),int(fields['end']),fields.get('deployment'))
-                elif history in ('/api/live/history','/api/live/position-funding'):
+                elif history in ('/api/live/history','/api/live/position-funding','/api/live/points-cost'):
                     import re
                     from urllib.parse import parse_qsl
                     fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=1))
@@ -267,7 +267,9 @@ class Handler(BaseHTTPRequestHandler):
                     if fields and (ident is None or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',ident)):
                         raise ValueError()
                     funding=history=='/api/live/position-funding'
+                    if history=='/api/live/points-cost' and ident is None:raise ValueError()
                     if (funding or ident is not None) and not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
+                    elif history=='/api/live/points-cost':result=s.service.points_cost(ident)
                     elif funding:result=s.service.position_funding(ident)
                     else:result=s.service.trade_history(ident)
                 else:result=s.service.entry_sources()

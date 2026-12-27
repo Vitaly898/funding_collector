@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Funding Collector · LIVE</title><link rel="stylesheet" href="/style.css"><script src="/ws-prices.js" defer></script><script src="/app.js" defer></script></head>
 <body><header><div><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#203932"/><path d="M7 21h5l4-11 2 12 3-8h4" fill="none" stroke="#82e7bf" stroke-width="2.4" stroke-linejoin="round"/></svg><strong>Funding Collector</strong><span class="badge">LIVE</span></div><button id="logout" hidden>Выйти</button></header>
-<main><aside class="risk"><strong>Реальные средства · LIMIT → подтверждённые сделки → встречный IOC</strong> После подтверждённой отмены остатка хеджируется только исполненное количество. Стоп не отменяет ордера и не закрывает позиции. Выход из браузера не останавливает исполнение. Неизвестный результат требует сверки.</aside><p id="message" role="status" aria-live="polite"></p>
+<main><p id="message" role="status" aria-live="polite"></p>
 <section id="login-panel" class="login"><h1>Вход владельца</h1><p>Пароль создаётся оператором через локальный <code>init</code>. Веб-сессия — 60 минут. Выход не останавливает запущенную стратегию.</p><form id="login"><label>Пароль владельца<input type="password" name="password" required autocomplete="current-password" maxlength="1024"></label><button type="submit">Войти</button></form></section>
 <div id="workspace" hidden>
 <nav role="tablist" aria-label="Рабочее пространство"><button id="tab-trade" role="tab" aria-controls="trade" aria-selected="true" type="button">Торговля</button><button id="tab-portfolio" role="tab" aria-controls="portfolio" aria-selected="false" tabindex="-1" type="button">Личный кабинет</button><button id="tab-connections" role="tab" aria-controls="connections" aria-selected="false" tabindex="-1" type="button">Подключения</button><button id="tab-diagnostics" role="tab" aria-controls="diagnostics" aria-selected="false" tabindex="-1" type="button">Диагностика</button></nav>
@@ -14,6 +14,7 @@
  <div class="strategy-heading"><strong>Funding Collector</strong><h1 id="strategy-title">Новая стратегия</h1><button id="close-strategy" class="secondary" type="button" aria-label="Закрыть форму">Закрыть ×</button></div>
   <div id="configuration" class="strategy-body">
   <label>Режим стратегии<select name="farm_mode"><option value="funding">Фарм фандинга</option><option value="points">Фарм поинтов</option></select></label>
+  <div id="points-form-cost" class="points-cost" hidden></div>
   <div class="strategy-venues">
    <div class="strategy-venue" id="strategy-leg-0" role="group" aria-labelledby="leg-title-0">
     <h2 id="leg-title-0">Лонг</h2>
@@ -150,7 +151,11 @@
   <section>
    <div class="portfolio-heading"><h2>Общий баланс</h2><label>Период<select id="portfolio-days"><option value="1">24 часа</option><option value="7">7 дней</option><option value="30">30 дней</option></select></label></div>
    <strong id="portfolio-total">—</strong> <span id="portfolio-change"></span>
-   <svg id="portfolio-chart" viewBox="0 0 900 110" preserveAspectRatio="none" role="img" aria-label="История общего баланса в USDT" hidden></svg>
+   <div id="portfolio-plot" hidden>
+    <div class="portfolio-scale" aria-label="Баланс в USDT"><small id="portfolio-high"></small><small id="portfolio-low"></small></div>
+    <svg id="portfolio-chart" viewBox="0 0 900 110" preserveAspectRatio="none" role="img" aria-label="История общего баланса в USDT"></svg>
+    <div class="portfolio-times"><small id="portfolio-from"></small><small id="portfolio-to"></small></div>
+   </div>
    <p class="muted" id="portfolio-chart-caption"></p>
    <p role="status" id="portfolio-status"></p>
   </section>

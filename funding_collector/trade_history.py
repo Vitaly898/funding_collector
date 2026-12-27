@@ -5,6 +5,7 @@ import sqlite3
 
 from .domain import Reject, exact_sum, number
 from .strategy_archive import read_private, sync, write_private
+from .stepwise import points_mode
 
 
 LEGS = ('primary', 'hedge')
@@ -57,6 +58,7 @@ def trade_summary(legs, state, *, detail=False):
         journal = state.get('journal') or []
         intent = state['intent']
         return dict(id=intent['id'], side=intent['side'], quantity='0', original_target=intent['quantity'],
+                    points=points_mode(intent.get('stepwise')),
                     no_fills=True, opened_at=None, closed_at=journal[-1]['at'] if journal else None,
                     legs=[dict(deployment=leg['identity']['deployment'], symbol=leg['symbol']) for leg in legs])
     if state['status'] != 'COMPLETED_CONFIRMED' or not close or close['status'] != 'COMPLETED_CONFIRMED':
@@ -104,6 +106,7 @@ def trade_summary(legs, state, *, detail=False):
 
     totals = {currency: str(exact_sum(amounts)) for currency, amounts in fees.items()}
     result = dict(id=intent['id'], side=intent['side'], quantity=str(next(iter(quantities))),
+                  points=points_mode(intent.get('stepwise')),
                   legs=[dict(deployment=leg['identity']['deployment'], symbol=leg['symbol']) for leg in legs],
                   opened_at=time_or_journal('entry', state, min), closed_at=time_or_journal('exit', close, max),
                   trade_pnl=str(exact_sum(trade_pnl)), fees=totals, fees_complete=fee_complete)

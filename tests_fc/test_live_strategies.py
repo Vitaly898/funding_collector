@@ -180,14 +180,14 @@ def test_series_cycles_and_restarts_share_card_but_keep_named_history(tmp_path, 
         state = dict(intent=dict(runtime._config.intent, side='sell' if closing else 'buy'),
                      status='COMPLETED_CONFIRMED', phase='COMPLETE', primary_filled='.5',
                      hedge_filled='.5', residual_base='0', analytics={}, journal=[],
-                     fills={k:[dict(quantity='.5',price='100',fee='0',fee_currency='USD',executed_at=1)]
+                     fills={k:[dict(quantity='.5',price='100',fee='.25',fee_currency='USD',executed_at=1)]
                             for k in ('primary','hedge')})
         if closing:
             runtime._state['exit'] = state
         else:
             runtime._state = state
 
-    with closing(StrategyService(root)) as app:
+    with closing(StrategyService(root, settlement_reader=lambda *_: '.20')) as app:
         app.configure(strategy('morning', 'ETH'))
         monkeypatch.setattr(LiveService, 'launch', completed)
         monkeypatch.setattr(LiveService, 'launch_exit', completed)
@@ -197,12 +197,23 @@ def test_series_cycles_and_restarts_share_card_but_keep_named_history(tmp_path, 
         assert app.points_series.snapshot()['phase'] == 'DONE'
         card, = app.status()['strategies']
         assert (card['card_id'],card['name_id'],card['run_number'],card['points_cycle']['cycle']) == ('morning','night',2,2)
+        cost = app.points_cost(card['id'])
+        from decimal import Decimal
+        assert cost['series']['closed'] == 2 and Decimal(cost['series']['cost']) == Decimal('1.60')
+        assert cost['all_runs'] == cost['series'] and not cost['has_other_runs']
         app.configure(strategy('day', 'BTC'), restart_of=card['id'])
         latest, = app.status()['strategies']
         assert (latest['card_id'],latest['id'],latest['run_number']) == ('morning','day',3)
         history = app.trade_history()['strategies']
         assert {(r['cycle'],r['legs'][0]['symbol']) for r in history} == {(1,'NVDA'),(2,'ETH')}
         assert all((r['name_id'],r['run_number'],r['card_id']) == ('night',2,'morning') for r in history)
+        app.launch_points('again', configs, schedule, True, restart_of='day', **grant)
+        app.points_series.thread.join(3)
+        costs = app.points_cost('again')
+        assert costs['has_other_runs'] and costs['all_runs']['closed'] == 4
+        assert Decimal(costs['all_runs']['cost']) == Decimal('3.20')
+        app.delete_trade_history(card['id'], True)
+        assert app.points_cost('again') == costs
 
 
 def test_shared_nonce_history_and_writer_lock(tmp_path):
