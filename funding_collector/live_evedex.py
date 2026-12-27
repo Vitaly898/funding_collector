@@ -64,21 +64,32 @@ class EvedexAccount:
         except Exception:
             raise Reject('EVEDEX private request unavailable') from None
 
-    def _account_rows(self, raw):
+    def _user_profile(self):
+        user = self._request('GET', 'user/me')
+        if user['id'] != self.identity.account or user['wallet'].lower() != self.owner.lower():
+            raise Reject('EVEDEX account identity mismatch')
+        # Position.user can be the decimal exchangeId rather than the profile UUID.
+        exchange_id = user.get('exchangeId')
+        self._position_owners = {self.identity.account}
+        if type(exchange_id) in (str, int) and re.fullmatch(r'[0-9]+', str(exchange_id)):
+            self._position_owners.add(str(exchange_id))
+        return user
+
+    def _account_rows(self, raw, *, owners=None):
+        if owners is None:
+            owners = {self.identity.account}
         rows = raw['list'] if isinstance(raw,dict) else raw
         if (not isinstance(rows,list) or len(rows) >= 1000
                 or isinstance(raw,dict) and raw.get('total',len(rows)) != len(rows)
-                or any(r['user'] != self.identity.account for r in rows)):
+                or any(r['user'] not in owners for r in rows)):
             raise Reject('incomplete EVEDEX account response')
         return rows
 
     async def portfolio(self):
         self.authority.require_read(self.identity)
-        user = self._request('GET', 'user/me')
-        if user['id'] != self.identity.account or user['wallet'].lower() != self.owner.lower():
-            raise Reject('EVEDEX portfolio identity mismatch')
+        self._user_profile()
         positions = []
-        for row in self._account_rows(self._request('GET', 'position')):
+        for row in self._account_rows(self._request('GET', 'position'), owners=self._position_owners):
             qty = number(row['quantity'], True)
             if not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', row['instrument']) or row['side'] not in ('BUY', 'SELL'):
                 raise Reject('unknown position side')
@@ -129,15 +140,16 @@ class EvedexPrivate(EvedexAccount):
 
     async def registration(self):
         self.authority.require_read(self.identity)
-        user = self._request('GET','user/me')
+        user = self._user_profile()
         delegates = self._request('GET','user/oct/delegate')['list']
-        if (user['id'] != self.identity.account or user['wallet'].lower() != self.owner.lower()
-                or user.get('disabledPFTrading') is not False
+        if (user.get('disabledPFTrading') is not False
                 or sum(r['delegate'].lower() == self.identity.signer.lower() for r in delegates) != 1):
             raise Reject('EVEDEX user or registered OCT delegate mismatch')
 
     async def positions(self):
-        rows = self._account_rows(self._request('GET','position'))
+        if not hasattr(self, '_position_owners'):
+            self._user_profile()
+        rows = self._account_rows(self._request('GET','position'), owners=self._position_owners)
         result = []
         for row in rows:
             wire = row['instrument']

@@ -43,10 +43,10 @@ class EvedexTests(unittest.TestCase):
             self.assertEqual(vector['signature'],'0x56f5aa66500fa31887a6348f113ac2ef3614203e86c694173262b4a07e07603a1f49f049b1440026bb932d090142ba0bbac4afa614441a16d8bc679aba65bab91b')
             stored={}
             def exchange(method,path,body=None):
-                if path=='user/me':return dict(id='user-1',wallet=owner,disabledPFTrading=False)
+                if path=='user/me':return dict(id='user-1',wallet=owner,exchangeId=12345,disabledPFTrading=False)
                 if path=='user/oct/delegate':return dict(list=[dict(delegate=identity.signer)])
                 if path=='position':
-                    return dict(list=[dict(user='user-1',instrument='BTCUSD',side='SELL',quantity='.02')])
+                    return dict(list=[dict(user='12345',instrument='BTCUSD',side='SELL',quantity='.02')])
                 if path=='v2/order/limit':
                     self.assertEqual(body.get('postOnly'),'yes' if order.kind=='LIMIT' else None)
                     self.assertEqual(body.get('timeInForce'),None if order.kind=='LIMIT' else 'IOC')
@@ -61,6 +61,8 @@ class EvedexTests(unittest.TestCase):
             with self.assertRaises(Reject):asyncio.run(adapter.submit(order))
             adapter._request.assert_not_called()
             self.assertEqual(asyncio.run(adapter.positions()),[dict(symbol='BTC',quantity='-0.02')])
+            with self.assertRaises(Reject):
+                adapter._account_rows([dict(user='12346')], owners=adapter._position_owners)
             grant.arm('ARM EXACT SCOPED ORDERS',lifetime=60)
             for kind,client in [('LIMIT','a'),('MARKET','b')]:
                 order=Order('0x'+client*32,'sell','.1','1800','1800',kind)
