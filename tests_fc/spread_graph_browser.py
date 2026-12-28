@@ -22,6 +22,8 @@ def history_server():
     def candles(venue, symbol, end):
         if symbol == 'NOBARS':
             raise ValueError('Public candles unavailable')
+        if symbol == 'NARROW':
+            return {end-(499-i)*900: Decimal(100)+Decimal(('-.0124','.0183','-.003')[i%3]) for i in range(500)}
         return {end - (499 - i) * 900: Decimal(100) + (
             Decimal(('0.1', '0.3', '0')[i % 3]) if symbol == 'SHORT' else 0)
                 for i in range(500)}
@@ -72,6 +74,7 @@ def main():
             data = dict(markets=[dict(symbol=symbol, label=symbol, supported=True, asset_id=1)])
             if symbol == 'SHORT':
                 data['markets'].append(dict(symbol='NOBARS', label='NOBARS', supported=True, asset_id=2))
+                data['markets'].append(dict(symbol='NARROW', label='NARROW', supported=True, asset_id=3))
         elif path == '/api/live/spread-history':
             query = dict(parse_qsl(url.query))
             history.append(query)
@@ -195,12 +198,18 @@ def main():
         expect(estimate).to_contain_text('1,00')
         unavailable = False
         search = page.locator('#market-search-1')
+        search.fill('NARROW')
+        search.press('ArrowDown')
+        search.press('Enter')
+        expect(estimate).to_contain_text('ход 0,03%, комиссии с запасом ≈ 0,18%')
+        assert float(entry.input_value()) == .018 and float(exit_target.input_value()) == -.012
         search.fill('NOBARS')
         search.press('ArrowDown')
         search.press('Enter')
         expect(page.locator('#pair-history-status')).to_have_text('Не удалось загрузить свечи.')
-        assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
-        expect(estimate).to_contain_text('0,90')
+        expect(entry).to_have_value('')
+        expect(exit_target).to_have_value('')
+        expect(estimate).to_have_text('Разница по спреду входа: —')
         strategies.append(dict(id='saved', status='ENTRY_FINISHED', analytics={},
                                intent=dict(id='saved', side='buy', quantity='1', stepwise=dict(
                                    mode='DN_PRIVATE_INDEPENDENT_V1', entry_target_bps='35', exit_target_bps='-1')),

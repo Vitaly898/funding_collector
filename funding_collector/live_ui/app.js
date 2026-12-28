@@ -994,6 +994,7 @@ function invalidate(markets=false){
  const deploymentPair=()=>({primary:$('primary-deployment').value,hedge:$('hedge-deployment').value});
  const priceStates=[{status:'idle'},{status:'idle'}];
  let historyKey='',historyRequest=null,targetPairKey='';
+ let spreadCostPct=null;
  let historyDays=Number(document.querySelector('[data-history-days][aria-pressed="true"]').dataset.historyDays);
  const manualTargets=new Set();
  function targetsReady(){return targetFields.farm_mode.value==='points'||graphTargets.every(([,field])=>parseHistoryTarget(field.value)!==null);}
@@ -1114,7 +1115,10 @@ function invalidate(markets=false){
    const status=$('pair-history-status'),chart=$('pair-history-chart');
    $('pair-spread').hidden=!visible;
    if(visible){
-     if(targetPairKey&&targetPairKey!==pairKey)manualTargets.clear();
+     if(targetPairKey!==pairKey){
+       if(targetPairKey)manualTargets.clear();
+       spreadCostPct=null;
+     }
      targetPairKey=pairKey;
    }
    const auto=manualTargets.size<graphTargets.length;
@@ -1144,7 +1148,8 @@ function invalidate(markets=false){
        ...(auto&&accounts.every(Boolean)?{primary_account:accounts[0],hedge_account:accounts[1]}:{})
      },request.signal);
      if(request.signal.aborted)return;
-     if(auto&&['ready','fees_only'].includes(recommendation?.status)){
+     if(recommendation)spreadCostPct=Number(recommendation.fees_pct)+Number(recommendation.reserve_pct);
+     if(auto&&recommendation?.status==='ready'){
        if(!manualTargets.has(targetFields.history_entry_pct))targetFields.history_entry_pct.value=recommendation.entry_pct;
        if(!manualTargets.has(targetFields.history_exit_pct))targetFields.history_exit_pct.value=recommendation.exit_pct;
        renderGraphEstimate();
@@ -1162,7 +1167,9 @@ function invalidate(markets=false){
        $('pair-spread-median-stat').hidden=true;
      }
      status.textContent=source==='unavailable'?'Не удалось загрузить свечи.':!points.length?'Нет совпадающих закрытых свечей.':
-       source==='saved'?'Биржа не ответила. Показана сохранённая история.':'';
+        source==='saved'?'Биржа не ответила. Показана сохранённая история.':
+        recommendation?.status==='no_cycles'?'Нет повторявшихся входов и выходов.':
+        recommendation?.status==='insufficient_history'?'Мало свежих свечей для подбора.':'';
    }catch{
      if(!request.signal.aborted){
        status.textContent='Не удалось загрузить свечи.';
@@ -1418,6 +1425,7 @@ let cardsSignature='';
  const serial=++draftGeneration;
  manualTargets.clear();
  targetPairKey='';
+ spreadCostPct=null;
  historyRequest?.abort();
  historyKey=null;
  draftId=null;connectionTarget=null;
@@ -2364,8 +2372,12 @@ function renderGraphEstimate(){
   if(estimate.hidden)return;
  const target=parseHistoryTarget(fields.history_entry_pct.value);
  const amount=spreadDollars(previewDollars('notional_usd'),target);
- const text=amount===null?'Разница по спреду входа: —':
+ let text=amount===null?'Разница по спреду входа: —':
    `Разница при спреде входа ${spreadPercent(target*100)}: ${dollars(amount,2)}`;
+ const exit=parseHistoryTarget(fields.history_exit_pct.value);
+ if(target!==null&&exit!==null&&spreadCostPct!==null&&target-exit+1e-12<spreadCostPct){
+   text+=` · ход ${spreadPercent((target-exit)*100)}, комиссии с запасом ≈ ${spreadPercent(spreadCostPct*100)}`;
+ }
  if(estimate.textContent!==text)estimate.textContent=text;
 }
 function renderEntryPreview(){

@@ -104,12 +104,30 @@ def fee_estimate(root, legs):
                         for role in ('maker', 'taker')} for n in range(2)])
 
 
+def _observed_cycles(points, entry, exit_level, window):
+    opened = None
+    starts = cycles = 0
+    completed_days = set()
+    for (prev_stamp, before), (stamp, spread) in zip(points, points[1:]):
+        if stamp - prev_stamp != INTERVAL_SECONDS:
+            opened = None
+        elif opened is None and before < entry <= spread:
+            opened = stamp
+            starts += 1
+        elif opened is not None and spread <= exit_level:
+            cycles += 1
+            completed_days.add(opened // 86400)
+            opened = None
+    if cycles >= 3 and len(completed_days) >= min(window, 2):
+        return dict(cycles=cycles, starts=starts, days=len(completed_days), period_days=window)
+
+
 def recommend_targets(points, days, estimate, now):
-    """Scan candidate exit levels with the minimum fee-covering width, not isolated peaks."""
+    """Prefer cost-covering cycles; use a recurring observed band when costs are wider."""
     width = max(GRID, (number(estimate['fees_pct']) + number(estimate['reserve_pct'])).quantize(GRID, rounding=ROUND_CEILING))
     if width >= 100:
         return dict(estimate, status='outside_target_range')
-    result = dict(estimate, status='fees_only', entry_pct=str(width), exit_pct='0')
+    result = dict(estimate, status='insufficient_history')
     end = int((now - 30) // INTERVAL_SECONDS) * INTERVAL_SECONDS
     for window in (28, 7, 1):
         if window > days:
@@ -121,38 +139,37 @@ def recommend_targets(points, days, estimate, now):
     else:
         return result
     points = recent
-    values = sorted(value for _, value in points)
+    values = sorted(Decimal(str(value)) for _, value in points)
     candidates = {Decimal(0)}
     for percentile in range(0, 101, 2):
-        observed = Decimal(str(values[(len(values)-1)*percentile//100]))
+        observed = values[(len(values)-1)*percentile//100]
         candidates.add(observed.quantize(GRID, rounding=ROUND_CEILING))
         candidates.add(observed.quantize(GRID, rounding=ROUND_FLOOR) - width)
     best = None
     for exit_level in sorted(candidates):
         entry_level = exit_level + width
-        if not -100 < exit_level < entry_level < 100:
+        if not (-100 < exit_level < entry_level < 100 and values[0] <= exit_level and entry_level <= values[-1]):
             continue
-        entry, exit_ = float(entry_level), float(exit_level)
-        opened = None
-        starts = cycles = 0
-        completed_days = set()
-        for i in range(1, len(points)):
-            previous, before = points[i-1]
-            stamp, spread = points[i]
-            if stamp - previous != INTERVAL_SECONDS:
-                opened = None
-            elif opened is None and before < entry <= spread:
-                opened = stamp
-                starts += 1
-            elif opened is not None and spread <= exit_:
-                cycles += 1
-                completed_days.add(opened // 86400)
-                opened = None
-        if cycles < 3 or len(completed_days) < min(window, 2):
+        stats = _observed_cycles(points, float(entry_level), float(exit_level), window)
+        if stats is None:
             continue
-        rank = (cycles, len(completed_days), cycles/starts, -abs(exit_))
+        rank = (stats['cycles'], stats['days'], stats['cycles']/stats['starts'], -abs(exit_level))
         if best is None or rank > best:
             best = rank
-            result.update(status='ready', entry_pct=str(entry_level), exit_pct=str(exit_level),
-                          cycles=cycles, starts=starts, days=len(completed_days), period_days=window)
+            result.update(status='ready', entry_pct=str(entry_level), exit_pct=str(exit_level), **stats)
+    if best is not None:
+        return result
+
+    # Avoid isolated spikes: start with the central 60% of closes and narrow
+    # the band only if there are too few complete returns. Round inward.
+    result['status'] = 'no_cycles'
+    for percentile in (20, 30, 40):
+        exit_level = values[(len(values)-1)*percentile//100].quantize(GRID, rounding=ROUND_CEILING)
+        entry_level = values[(len(values)-1)*(100-percentile)//100].quantize(GRID, rounding=ROUND_FLOOR)
+        if not -100 < exit_level < entry_level < 100:
+            continue
+        stats = _observed_cycles(points, float(entry_level), float(exit_level), window)
+        if stats is not None:
+            result.update(status='ready', entry_pct=str(entry_level), exit_pct=str(exit_level), **stats)
+            break
     return result

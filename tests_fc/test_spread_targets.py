@@ -52,8 +52,20 @@ def test_recommendation_counts_complete_nonoverlapping_cycles(tmp_path):
     assert result['period_days'] == 1
     # Remove the last high before each exit. An earlier open cannot cross that gap.
     broken = [point for i, point in enumerate(points) if i % 4 != 3]
-    for history, now in [(broken, end+31), (points, end+3600), ([], end+31)]:
+    for history, now, status in [(broken, end+31, 'no_cycles'), (points, end+3600, 'insufficient_history'),
+                                 ([], end+31, 'insufficient_history')]:
         fallback = recommend_targets(history, 1, fees, now)
-        assert fallback['status'] == 'fees_only'
-        assert (D(fallback['entry_pct']), D(fallback['exit_pct'])) == (D('.18'), D(0))
-        assert 'cycles' not in fallback
+        assert fallback['status'] == status
+        assert {'entry_pct','exit_pct','cycles'}.isdisjoint(fallback)
+
+
+def test_narrow_spread_uses_recurring_market_levels_not_assumed_fees(tmp_path):
+    fees = fee_estimate(tmp_path, LEGS)
+    end = 1_800_000_000
+    for offset in [D('0'), D('-.04')]:
+        values = [float(D(v)+offset) for v in ['-.0124','.0183','-.003']*32]
+        points = [[end-(95-i)*900,v] for i,v in enumerate(values)]
+        result = recommend_targets(points, 1, fees, end+31)
+        assert result['status'] == 'ready' and result['cycles'] == 31
+        assert D(result['entry_pct']) == offset+D('.018')
+        assert D(result['exit_pct']) == offset-D('.012')
