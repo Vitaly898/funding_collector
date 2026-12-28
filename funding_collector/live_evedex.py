@@ -54,10 +54,7 @@ def signed_limit(wallet, ident, instrument, order, leverage):
     wire = dict(id=ident, instrument=instrument, side=order.side.upper(), leverage=leverage,
                 quantity=format(order.quantity, 'f'), limitPrice=format(order.price, 'f'), chainId='42161')
     _sign(wallet, wire, 'new_limit_order', fields, ('quantity','limitPrice'))
-    if order.kind == 'LIMIT':
-        wire['postOnly'] = 'yes'
-    else:
-        wire['timeInForce'] = 'IOC'
+    wire['timeInForce'] = 'GTC' if order.kind == 'LIMIT' else 'IOC'
     return wire
 
 
@@ -138,6 +135,8 @@ def portfolio_factory(spec, secret):
 
 
 class EvedexPrivate(EvedexAccount):
+    post_only_limits = False
+
     def __init__(self, identity, secret, market, authority, journal, leverage, *, native_close=False):
         data, wallet = credentials(secret)
         authority.require_read(identity)

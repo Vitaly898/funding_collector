@@ -56,7 +56,20 @@ def test_recommendation_counts_complete_nonoverlapping_cycles(tmp_path):
                                  ([], end+31, 'insufficient_history')]:
         fallback = recommend_targets(history, 1, fees, now)
         assert fallback['status'] == status
-        assert {'entry_pct','exit_pct','cycles'}.isdisjoint(fallback)
+    assert {'entry_pct','exit_pct','cycles'}.isdisjoint(fallback)
+
+
+def test_evedex_limit_estimate_allows_for_taker_on_entry_and_market_exit(tmp_path):
+    legs=[('evedex-arbitrum-one','trader','BTCUSD'), ('lighter-rh-mainnet','1','BTC')]
+    rows=[dict(identity=dict(deployment=venue,account=account),symbol='BTC',asset_id=n)
+          for n,(venue,account,_) in enumerate(legs)]
+    config=dict(intent=dict(id='btc'),legs=rows)
+    write_private(tmp_path/'config.json',config)
+    write_private(tmp_path/SIDECAR,dict(version=VERSION,config_digest=config_digest(config),
+        sources=[dict(row,unit='bps',maker_fee_bps='1',taker_fee_bps='6',observed_at=time.time()) for row in rows]))
+    result=fee_estimate(tmp_path,legs)
+    assert result['rates'][0]['taker']=='0.06'
+    assert D(result['fees_pct'])==D('.24')
 
 
 def test_narrow_spread_uses_recurring_market_levels_not_assumed_fees(tmp_path):

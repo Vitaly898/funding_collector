@@ -22,5 +22,8 @@ test('private calls default disabled; registration validates existing OCT; real 
  const ack=await b.handle({op:'submit',order,ticket:ticket('submit',{trade:true,reserved_id:id})});
  assert.deepEqual(ack,{id,status:'ACK_ONLY',confirmed_fill_base:null});
  const payload=JSON.parse(requests.at(-1).body); assert.equal(payload.timeInForce,'IOC'); assert.equal(payload.quantity,'0.01'); assert.equal(payload.limitPrice,'1800'); assert.equal(payload.chainId,'161803'); assert.match(payload.signature,/^0x[0-9a-f]{130}$/i); assert.equal(payload.postOnly,undefined);
- await assert.rejects(b.handle({op:'submit',order,ticket:ticket('submit',{trade:true,reserved_id:id})}),/DUPLICATE/);
+  await assert.rejects(b.handle({op:'submit',order,ticket:ticket('submit',{trade:true,reserved_id:id})}),/DUPLICATE/);
+ const limit={...order,id:'00479:'+'b'.repeat(26),kind:'LIMIT'};
+ await b.handle({op:'submit',order:limit,ticket:ticket('submit',{trade:true,reserved_id:limit.id})});
+ const resting=JSON.parse(requests.at(-1).body);assert.equal(resting.timeInForce,'GTC');assert.equal(resting.limitPrice,'1800');assert.ok(!('postOnly' in resting));
 });

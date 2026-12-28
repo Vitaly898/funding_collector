@@ -52,8 +52,9 @@ class EvedexTests(unittest.TestCase):
                 if path=='position':
                     return dict(list=[dict(user='12345',instrument='BTCUSD',side='SELL',quantity='.02')])
                 if path=='v2/order/limit':
-                    self.assertEqual(body.get('postOnly'),'yes' if order.kind=='LIMIT' else None)
-                    self.assertEqual(body.get('timeInForce'),None if order.kind=='LIMIT' else 'IOC')
+                    self.assertNotIn('postOnly',body)
+                    self.assertEqual(body['timeInForce'],'GTC' if order.kind=='LIMIT' else 'IOC')
+                    self.assertEqual(body['limitPrice'],str(order.price))
                     stored.update(body,user='user-1',type='LIMIT',status='FILLED',unFilledQuantity='0')
                     return stored
                 if path=='order/'+stored['id']:return stored

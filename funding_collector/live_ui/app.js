@@ -1340,7 +1340,8 @@ function labelLegs(){
   const deployment=connectionSelects[points?0:n].value;
   const name=venues.find(([key])=>key===deployment)?.[1]||deployment;
   const leg=role==='buy'?'Лонг':'Шорт';
-  side.querySelector(`[value="${role}"]`).textContent=[leg,name,'post-only'].filter(Boolean).join(' · ');
+   const execution=deployment==='evedex-arbitrum-one'?'лимитная · возможен taker':'post-only';
+   side.querySelector(`[value="${role}"]`).textContent=[leg,name,execution].filter(Boolean).join(' · ');
  }
   $('extended-cap-note').hidden=!connectionSelects.some(el=>el.value==='extended-mainnet-starknet');
   const manualOnly=connectionSelects.some(el=>el.value==='evedex-arbitrum-one');

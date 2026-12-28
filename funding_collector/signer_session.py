@@ -1004,6 +1004,7 @@ def validate_snapshot(bridge, snapshot, order, *, stepwise_spec=None):
     if any(getattr(market, name) != getattr(expected, name) for name in fields):
         raise Reject('market metadata changed; review scope again')
     market.validate(order.quantity, order.price)
+    post_only = order.kind == 'LIMIT' and getattr(bridge, 'post_only_limits', True)
     from .stepwise import independent, executable_depth
     grant = stepwise_spec.stepwise if stepwise_spec is not None else None
     if grant is not None and independent(grant['policy']):
@@ -1018,8 +1019,8 @@ def validate_snapshot(bridge, snapshot, order, *, stepwise_spec=None):
             limit = executable * (1+EXIT_HEDGE_ALLOWANCE if buy else 1-EXIT_HEDGE_ALLOWANCE)
             if not (executable <= order.price <= limit if buy else limit <= order.price <= executable):
                 raise _ExitProtectionMoved('exit IOC outside fresh protected depth')
-        if order.kind == 'LIMIT' and ((order.side == 'buy' and order.price >= ask)
-                                     or (order.side == 'sell' and order.price <= bid)):
+        if post_only and ((order.side == 'buy' and order.price >= ask)
+                          or (order.side == 'sell' and order.price <= bid)):
             raise Reject('post-only limit crosses book')
         return
     depth = book.walk(order.side, order.quantity, time.time(), 3)
@@ -1047,7 +1048,7 @@ def validate_snapshot(bridge, snapshot, order, *, stepwise_spec=None):
     elif abs(order.reference_price / midpoint - 1) * 10000 > bridge.authority.max_slippage_bps:
         raise Reject('reference price differs from fresh book')
     if order.kind == 'LIMIT':
-        if (order.side == 'buy' and order.price >= ask) or (order.side == 'sell' and order.price <= bid):
+        if post_only and ((order.side == 'buy' and order.price >= ask) or (order.side == 'sell' and order.price <= bid)):
             raise Reject('post-only limit crosses book')
     elif ((order.side == 'buy' and order.price < depth['worst_price'])
           or (order.side == 'sell' and order.price > depth['worst_price'])):

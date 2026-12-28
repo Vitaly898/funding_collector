@@ -7,7 +7,7 @@ import time
 
 from .domain import number
 from .entry_cost_policy import SIDECAR, VERSION, config_digest
-from .live_markets import public_symbol
+from .live_markets import EVEDEX, public_symbol
 from .operation_history import STRATEGY_DIRECTORY
 from .spread_analysis import INTERVAL_SECONDS
 from .strategy_archive import read_private
@@ -45,7 +45,7 @@ def _approved_rates(directory, config):
                 yield n, role, number(row[role+'_fee_bps']) / 100, row['observed_at']
 
 
-def _fill_rates(path, strategy_id):
+def _fill_rates(path, strategy_id, legs):
     if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
         return
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
@@ -57,6 +57,10 @@ def _fill_rates(path, strategy_id):
         maker = child.get('maker', 0)
         for label, n in [('primary', maker), ('hedge', 1-maker)]:
             role = 'maker' if label == 'primary' and not child.get('market_close') else 'taker'
+            # A normal EVEDEX limit can match immediately; the journal alone
+            # does not prove a maker rate for these fills.
+            if role == 'maker' and legs[n][0] == EVEDEX:
+                continue
             for fill in child['fills'][label]:
                 if (fill.get('fee') is None or fill.get('fee_currency') not in USD_CURRENCIES
                         or fill.get('executed_at') is None):
@@ -82,7 +86,7 @@ def fee_estimate(root, legs):
         except (OSError, ValueError, KeyError, TypeError):
             continue
         sources = [_approved_rates(directory, config)]
-        sources.extend(_fill_rates(directory/folder/'orders.sqlite3', strategy_id)
+        sources.extend(_fill_rates(directory/folder/'orders.sqlite3', strategy_id, keys)
                        for folder in ('worker', 'exit-worker'))
         for source in sources:
             try:
@@ -96,9 +100,12 @@ def fee_estimate(root, legs):
     def rate(leg, role):
         return latest.get((legs[leg], role), (None, UNKNOWN_FEE_PCT))[1]
 
-    entry = rate(0, 'maker') + rate(1, 'taker')
-    # Exit can choose either maker or, at its deadline, use two takers.
-    exit_cost = max(entry, rate(0, 'taker') + rate(1, 'maker'), rate(0, 'taker') + rate(1, 'taker'))
+    entry_role = 'taker' if legs[0][0] == EVEDEX else 'maker'
+    entry = rate(0, entry_role) + rate(1, 'taker')
+    exit_cost = rate(0, 'taker') + rate(1, 'taker')
+    if not any(venue == EVEDEX for venue, _, _ in legs):
+        # Other pairs can choose either maker or, at the deadline, use two takers.
+        exit_cost = max(entry, rate(0, 'taker') + rate(1, 'maker'), exit_cost)
     return dict(fees_pct=str(entry + exit_cost), reserve_pct=str(SLIPPAGE_PCT),
                 rates=[{role: str(rate(n, role)) if (legs[n], role) in latest else None
                         for role in ('maker', 'taker')} for n in range(2)])

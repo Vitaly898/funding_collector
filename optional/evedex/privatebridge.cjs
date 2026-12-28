@@ -63,7 +63,7 @@ class PrivateBridge{
    if(new Big(qty).lt(min)||!new Big(qty).mod('0.001').eq(0))throw Error('SIZE');
    // Recheck delegation before every new signature. WAL reservation is owned by Python.
    await this.#registration();this.#ids.add(o.id);
-   const signed=await this.#account.signLimitOrderV2({id:o.id,instrument:o.instrument,side:o.side==='buy'?sdk.Side.Buy:sdk.Side.Sell,quantity:qty,limitPrice:price,leverage:o.leverage,postOnly:o.kind==='LIMIT'});
+   const signed=await this.#account.signLimitOrderV2({id:o.id,instrument:o.instrument,side:o.side==='buy'?sdk.Side.Buy:sdk.Side.Sell,quantity:qty,limitPrice:price,leverage:o.leverage});
    const payload={...signed,timeInForce:o.kind==='IOC'?'IOC':'GTC'};
    try{await this.#gateway.createLimitOrderV2(payload);return {id:o.id,status:'ACK_ONLY',confirmed_fill_base:null};}
    catch(_){return {id:o.id,status:'UNKNOWN',confirmed_fill_base:null};}
