@@ -30,6 +30,8 @@ def main():
                 return route.fulfill(json=dict(authenticated=True, csrf_token='fixture'))
             if path == '/api/live/status':
                 return route.fulfill(json=state)
+            if path == '/api/live/points-cost':
+                return route.fulfill(json=dict(series=dict(closed=0)))
             if path.startswith('/api/live/markets/'):
                 return route.fulfill(json=dict(markets=[dict(**p[0], supported=True) for p in pairs]))
             if path == '/api/live/price':

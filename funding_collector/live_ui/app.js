@@ -973,7 +973,8 @@ function updateCreateButton(){
  const selected=[0,1].every(n=>marketRows[n].some(m=>m.supported&&m.symbol===$('pair-select-'+n).value));
  const hasQueue=$('config').elements.exit_mode.value==='cycles'&&queuedPairs.length>0;
  $('save-config').disabled=createPending||(!selected&&!hasQueue)||(!saveSettingsOnly&&!$('create-flat-confirmed')?.checked)
-  ||!previewDollars('notional_usd')||!previewDollars('order_notional_usd');
+  ||!previewDollars('notional_usd')||!previewDollars('order_notional_usd')
+  ||(autoTargetsEnabled()&&!autoTargetsReady);
 }
 function invalidate(markets=false){
   marketGeneration++;quoteData=null;$('quote-status').textContent='Пара ещё не проверена.';
@@ -991,6 +992,8 @@ function invalidate(markets=false){
  const deploymentPair=()=>({primary:$('primary-deployment').value,hedge:$('hedge-deployment').value});
  const priceStates=[{status:'idle'},{status:'idle'}];
  let historyKey='',historyRequest=null,historyTimer=null,historyDays=28;
+ let autoTargetsReady=false;
+ function autoTargetsEnabled(){return $('auto-spread-targets').checked&&$('config').elements.farm_mode.value!=='points';}
  let historyPoints=[],graphAxis=null,currentPairSpread=null,lastPairSpread=null;
  let fundingPreview=null;
  const spreadPlot=$('pair-history-plot');
@@ -1111,8 +1114,10 @@ function invalidate(markets=false){
  }
  async function refreshPairHistory(targetsChanged=false){
    const pair=historyPair();
-    const visible=targetFields.farm_mode.value!=='points'&&client.authenticated&&$('strategy-modal').open&&pair.primary!==pair.hedge&&Object.values(pair).every(Boolean);
-   const key=visible?JSON.stringify([pair,historyDays]):'';
+   const visible=targetFields.farm_mode.value!=='points'&&client.authenticated&&$('strategy-modal').open&&pair.primary!==pair.hedge&&Object.values(pair).every(Boolean);
+   const auto=autoTargetsEnabled();
+   const accounts=connectionSelects.map(select=>select.selectedOptions[0]?.identity?.account);
+   const key=visible?JSON.stringify([pair,historyDays,auto,accounts]):'';
    const sameScope=historyKey===key;
    if(sameScope&&!targetsChanged)return;
    historyKey=key;
@@ -1121,6 +1126,12 @@ function invalidate(markets=false){
    const status=$('pair-history-status'),chart=$('pair-history-chart');
    $('pair-spread').hidden=!visible;
    if(!sameScope){
+     autoTargetsReady=false;
+     if(auto){
+       for(const [,field] of graphTargets){field.value='';field.setCustomValidity('');}
+       $('auto-spread-status').textContent=visible?'Подбираем цели…':'Выберите биржи и инструменты для подбора.';
+     }
+     updateCreateButton();
      historyPoints=[];graphAxis=null;currentPairSpread=null;lastPairSpread=null;
      chart.hidden=true;
      $('pair-spread-median-stat').hidden=true;
@@ -1134,7 +1145,7 @@ function invalidate(markets=false){
      return;
    }
    const [entry,exit]=graphTargets.map(([,field])=>parseHistoryTarget(field.value));
-   if(entry===null||exit===null){
+   if(!auto&&(entry===null||exit===null)){
      status.textContent='Укажите цели входа и выхода для статистики.';
      status.removeAttribute('data-loading');chart.removeAttribute('aria-busy');
      return;
@@ -1146,10 +1157,26 @@ function invalidate(markets=false){
    chart.setAttribute('aria-busy','true');
    status.textContent='Загружаем свечи с двух бирж…';
    try{
-     const {points,source,analysis}=await client.spreadHistory({
-       ...pair,period_days:historyDays,history_entry_pct:entry,history_exit_pct:exit
+     const {points,source,analysis,recommendation}=await client.spreadHistory({
+       ...pair,period_days:historyDays,history_entry_pct:entry??0,history_exit_pct:exit??0,
+       ...(auto&&accounts.every(Boolean)?{primary_account:accounts[0],hedge_account:accounts[1]}:{})
      },request.signal);
      if(request.signal.aborted)return;
+     if(auto){
+       autoTargetsReady=recommendation?.status==='ready';
+       const msg=$('auto-spread-status');
+       const fallback=recommendation?.rates.some(leg=>Object.values(leg).includes(null));
+       const costs=recommendation?`Комиссии за круг ≈ ${Number(recommendation.fees_pct).toFixed(4)}%${fallback?' (неизвестные ставки: 0,04% за исполнение)':''} · запас ${recommendation.reserve_pct}%. `:'';
+       if(autoTargetsReady){
+         targetFields.history_entry_pct.value=recommendation.entry_pct;
+         targetFields.history_exit_pct.value=recommendation.exit_pct;
+         msg.textContent=costs+`По свечам за ${historyDays} дн.: входов — ${recommendation.starts}, возвратов — ${recommendation.cycles}.`;
+       }else{
+         for(const [,field] of graphTargets)field.value='';
+         msg.textContent=costs+(recommendation?.status==='rare'?'Недостаточно повторяющихся циклов.':'Недостаточно свежей истории для подбора.')+' Можно сменить период или задать цели вручную.';
+       }
+       updateCreateButton();
+     }
      if(points.length){
        status.textContent='Строим график спреда…';
        await new Promise(resolve=>setTimeout(resolve,0));
@@ -1165,7 +1192,10 @@ function invalidate(markets=false){
      status.textContent=!points.length?'Нет совпадающих закрытых свечей.':
        source==='saved'?'Биржа не ответила. Показана сохранённая история.':'';
    }catch{
-     if(!request.signal.aborted)status.textContent='Не удалось загрузить свечи. Выбери пару ещё раз.';
+     if(!request.signal.aborted){
+       status.textContent='Не удалось загрузить свечи. Выбери пару ещё раз.';
+       if(auto){autoTargetsReady=false;$('auto-spread-status').textContent='Автоподбор недоступен. Можно задать цели вручную.';updateCreateButton();}
+     }
    }finally{
      if(!request.signal.aborted){
        status.removeAttribute('data-loading');
@@ -1411,10 +1441,14 @@ function textTable(headers,rows){
 }
 let cardsSignature='';
 
-function openStrategyForm(strategy=null, edit=false){
+ function openStrategyForm(strategy=null, edit=false){
  const clearPrevious=editSource&&!strategy;
  editSource=strategy?.id??null;saveSettingsOnly=edit;
  const serial=++draftGeneration;
+ $('auto-spread-targets').checked=!strategy;
+ $('auto-spread-status').textContent='';
+ autoTargetsReady=false;
+ historyKey='';
  draftId=null;connectionTarget=null;
  const consent=$('create-flat-confirmed');
  consent.checked=false;consent.disabled=edit;consent.closest('label').hidden=edit;
@@ -2398,7 +2432,7 @@ function renderEntryPreview(){
    const fundingNote=result.scenarioWithFunding===null?'':' с фандингом,';
    lines.push(['Выход по цели',`${dollars(result.scenarioWithFunding??result.scenario)}${fundingNote} до комиссий`]);
  }
- if(result.meetsThreshold!==null)lines.push(['Порог из истории',result.meetsThreshold?'Достигнут':'Не достигнут']);
+ if(result.meetsThreshold!==null)lines.push(['Порог по средним ценам стаканов',result.meetsThreshold?'Достигнут':'Не достигнут']);
  const metrics=document.createElement('dl');
  for(const [label,value] of lines){
   const row=document.createElement('div');
@@ -2409,8 +2443,18 @@ function renderEntryPreview(){
  $('entry-preview-prices').textContent=`Спред по средним ценам: ${spreadPercent(result.spread*100)}. Вход: лонг ${snapshot.long.entry}, шорт ${snapshot.short.entry}. Выход сразу: лонг ${snapshot.long.close}, шорт ${snapshot.short.close}.`;
 }
 for(const name of ['notional_usd','order_notional_usd'])$('config').elements[name].addEventListener('input',()=>invalidate());
+$('auto-spread-targets').addEventListener('change',()=>{
+ $('auto-spread-status').textContent='';
+ refreshPairHistory(true);
+ updateCreateButton();
+});
 for(const [,field] of graphTargets){
  field.addEventListener('input',()=>{
+   if(autoTargetsEnabled()){
+     $('auto-spread-targets').checked=false;
+     $('auto-spread-status').textContent='Цели заданы вручную.';
+     updateCreateButton();
+   }
    field.setCustomValidity(parseHistoryTarget(field.value)===null?'Цель должна быть больше −100% и меньше +100%.':'');
    historyRequest?.abort();
    clearTimeout(historyTimer);
@@ -2453,7 +2497,7 @@ $('config').addEventListener('change',updateCreateButton);
 $('config').addEventListener('submit',async event=>{
  event.preventDefault();
  const form=event.currentTarget,dialog=$('strategy-modal'),epoch=uiEpoch;
- if(createPending||!dialog.open||!client.authenticated)return;
+ if(createPending||!dialog.open||!client.authenticated||(autoTargetsEnabled()&&!autoTargetsReady))return;
  const common=values(form);
  const confirmed=$('create-flat-confirmed').checked,draft=draftGeneration,markets=marketGeneration;
  const current=()=>epoch===uiEpoch&&draft===draftGeneration&&markets===marketGeneration&&dialog.open&&client.authenticated;

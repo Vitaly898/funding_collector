@@ -99,7 +99,7 @@ def configuration(root,primary,hedge):
     return dict(version=2,legs=legs,intent=dict(id='sdk-v2',quantity='.04',side='buy',stepwise=pol),lifetime=90,poll_seconds=.1),keys
 
 
-def factory(spec,secret,*,public_source=public):
+def factory(spec,secret,*,public_source=public,first_lighter_fill=None):
     from funding_collector.signer_factory import sdk_factory
     from funding_collector import supervised
     patch.object(socket.socket,'connect',side_effect=AssertionError('NO EXCHANGE NETWORK')).start()
@@ -141,13 +141,25 @@ def factory(spec,secret,*,public_source=public):
                 assert wire['BaseAmount'] == limit
             signed.append(dict(wire=wire,kwargs=kw));return result
         bridge.signer.tx_api.next_nonce=nonce;bridge.signer.tx_api.send_tx=send;bridge.signer.sign_create_order=sign
+        def filled_size(n):
+            requested = D(signed[n-1]['kwargs']['base_amount']) * bridge.market.size_step
+            return min(requested, first_lighter_fill) if n == 1 and first_lighter_fill is not None else requested
         async def account(**kw):
-            q=sum((D(row['kwargs']['base_amount'])*bridge.market.size_step*(-1 if row['kwargs']['is_ask'] else 1) for row in signed),D(0))
+            q=sum((filled_size(n)*(-1 if row['kwargs']['is_ask'] else 1) for n,row in enumerate(signed,1)),D(0))
             return NS(code=200,accounts=[NS(account_index=int(spec.identity.account),positions=[] if not q else [NS(symbol=spec.symbol,position=str(abs(q)),sign=-1 if q<0 else 1)])])
         async def active(**kw):return NS(code=200,orders=[])
-        async def inactive(**kw):return NS(code=200,next_cursor=None,orders=[NS(client_order_index=r['kwargs']['client_order_index'],order_index=n,owner_account_index=int(spec.identity.account),market_index=spec.asset_id,status='filled',filled_base_amount=str(D(r['kwargs']['base_amount'])*bridge.market.size_step)) for n,r in enumerate(signed,1)])
+        async def inactive(**kw):
+            orders = []
+            for n, row in enumerate(signed, 1):
+                requested = D(row['kwargs']['base_amount']) * bridge.market.size_step
+                size = filled_size(n)
+                orders.append(NS(client_order_index=row['kwargs']['client_order_index'], order_index=n,
+                                 owner_account_index=int(spec.identity.account), market_index=spec.asset_id,
+                                 status='filled' if size == requested else 'canceled-too-much-slippage',
+                                 filled_base_amount=str(size)))
+            return NS(code=200, next_cursor=None, orders=orders)
         async def trades(**kw):
-            n=kw['order_index'];r=signed[n-1]['kwargs'];q=D(r['base_amount'])*bridge.market.size_step;price=D(r['price'])*bridge.market.price_step;ask=r['is_ask']
+            n=kw['order_index'];r=signed[n-1]['kwargs'];q=filled_size(n);price=D(r['price'])*bridge.market.price_step;ask=r['is_ask']
             trade=NS(ask_account_id=int(spec.identity.account) if ask else 999,ask_id=n if ask else 999,bid_account_id=999 if ask else int(spec.identity.account),bid_id=999 if ask else n,market_id=spec.asset_id,is_maker_ask=False,maker_fee=0,taker_fee=100,integrator_maker_fee=0,integrator_taker_fee=0,usd_amount=str(q*price),trade_id=n,size=str(q),price=str(price))
             if dep=='lighter-rh-mainnet':
                 trade.ask_client_id=r['client_order_index'] if ask else 999

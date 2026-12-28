@@ -488,9 +488,21 @@ class LiveService:
         from .live_markets import MarketDirectory
         return MarketDirectory(self._root/'market-directory').catalog(primary,hedge)
 
-    def spread_history(self, **scope):
+    def spread_history(self, *, primary_account=None, hedge_account=None, **scope):
         self._ensure_open()
-        return self._candle_history.spread(**scope)
+        history = self._candle_history.spread(**scope)
+        if primary_account is not None and hedge_account is not None:
+            from .spread_targets import fee_estimate, recommend_targets
+            from .spread_analysis import analyze_spread
+            legs = [(scope[leg], account, scope[leg+'_symbol'])
+                    for leg, account in [('primary', primary_account), ('hedge', hedge_account)]]
+            days = int(scope['period_days'])
+            proposal = recommend_targets(history['points'], days, fee_estimate(self._root, legs), time.time())
+            history['recommendation'] = proposal
+            if proposal['status'] == 'ready':
+                history.update(analyze_spread(history['points'], days, proposal['entry_pct'], proposal['exit_pct'],
+                                              end=int((time.time()-30)//900)*900))
+        return history
 
     def pair_funding_rate(self, primary, hedge, primary_symbol, hedge_symbol, side='buy', *,
                           primary_asset_id=None, hedge_asset_id=None):

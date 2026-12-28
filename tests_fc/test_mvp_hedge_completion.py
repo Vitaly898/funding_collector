@@ -110,6 +110,32 @@ def test_open_lighter_limit_is_checked_again_after_30_seconds(tmp_path, monkeypa
     asyncio.run(run())
 
 
+def test_target_loss_interrupts_open_lighter_poll(tmp_path):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    entry = Entry(tmp_path, dict(TIMED, entry_target_bps='20'))
+    entry.p.identity = entry.p.authority.identity = replace(entry.h.identity, deployment='lighter-rh-mainnet',
+                                                            signer='independent-test-key')
+    entry.p.order_status = AsyncMock(wraps=entry.p.order_status)
+
+    async def run():
+        with entry.worker() as worker:
+            await worker.tick('entry')
+            maker, = entry.p.calls
+            entry.maker.record(maker, 'open')
+            state = await worker.tick('entry')
+            assert state['book_watch_until'] == state['recheck_at']
+            await worker.tick('entry')
+            assert entry.p.order_status.await_count == 1 and not entry.maker.cancels
+            entry.h.sample = sample('99', '100', asset=2)
+            await worker.tick('entry')
+            assert entry.maker.cancels == [maker.client_id] and not entry.h.calls
+            entry.maker.record(maker, 'canceled', '.05')
+            await worker.tick('entry')
+            assert [order.quantity for order in entry.h.calls] == [D('.05')]
+    asyncio.run(run())
+
+
 def test_rate_limit_backs_off_without_resubmitting_or_hedging_unconfirmed_fills(tmp_path, monkeypatch):
     import time
     from types import SimpleNamespace

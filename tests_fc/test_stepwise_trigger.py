@@ -120,12 +120,13 @@ def test_hidden_between_poll_opportunity_is_not_claimed_captured(tmp_path):
 
 @pytest.mark.parametrize('side', ['buy', 'sell'])
 @pytest.mark.parametrize('target', ['-20', '0', '20'])
-def test_signed_entry_uses_graph_direction_and_inclusive_target(side, target):
+def test_signed_entry_uses_executable_direction_and_inclusive_target(side, target):
     p = dict(TIMED, entry_target_bps=target)
-    long = sample('99.99', '100.01')
+    long = sample('100', '100.01') if side == 'buy' else sample('99.99', '100')
     threshold = D('100') + D(target) / 100
     for delta, allowed in [(D('-.01'), False), (D(0), True)]:
-        short = sample(threshold + delta - D('.01'), threshold + delta + D('.01'))
+        touch = threshold + delta
+        short = sample(touch, touch + D('.01')) if side == 'buy' else sample(touch - D('.01'), touch)
         pair = (long, short) if side == 'buy' else (short, long)
         assert (price_step(p, side, '.1', *pair) is not None) == allowed
 
@@ -156,7 +157,7 @@ def test_signed_target_prices_full_step_and_requires_fresh_complete_counter_book
 def test_target_graph_comparison_does_not_round_a_missed_threshold_into_a_signal():
     # S = 20000/3 bps; Decimal's default displayed value rounds upwards.
     p = dict(TIMED, entry_target_bps='6666.666666666666666666666667')
-    assert price_step(p, 'buy', '.1', sample('29.99', '30.01'), sample('49.99', '50.01')) is None
+    assert price_step(p, 'buy', '.1', sample('30', '30.01'), sample('50', '50.01')) is None
 
 
 def test_new_policy_bound_separately_and_optional_exit_default_is_only_data(tmp_path):
@@ -202,7 +203,7 @@ def test_resting_maker_keeps_queue_down_to_executable_floor_and_on_improvement(t
         assert maker.price == D(100)
         entry.maker.record(maker, 'open')
         asyncio.run(worker.tick('entry'))
-        floor = target - abs(target)/2
+        floor = target
         for spread in [floor, target + abs(target)/2 + 100, floor]:
             clock[0] += 61
             books(spread)
@@ -279,14 +280,14 @@ def test_sell_maker_floor_uses_full_step_hedge_ask_as_denominator(tmp_path):
         maker, = entry.p.calls
         assert maker.price == D('100.20')
         entry.maker.record(maker, 'open')
-        entry.h.sample = sample('99.99', '100.09', asset=2)
+        entry.h.sample = sample('99.99', '100', asset=2)
         asyncio.run(worker.tick('entry'))
         assert not entry.maker.cancels
-        entry.h.sample = sample('99.99', '100.09', depth='.05', asset=2)
-        entry.h.sample[1].sides['asks'].append((D('100.11'), D('.05')))
+        entry.h.sample = sample('99.99', '100', depth='.05', asset=2)
+        entry.h.sample[1].sides['asks'].append((D('100.10'), D('.05')))
         asyncio.run(worker.tick('entry'))
         assert D(worker.entry_check['spread_bps']) > 20
-        assert 9 < D(worker.entry_check['maker_spread_bps']) < 10
+        assert 14 < D(worker.entry_check['maker_spread_bps']) < 15
         assert entry.maker.cancels == [maker.client_id]
 
 

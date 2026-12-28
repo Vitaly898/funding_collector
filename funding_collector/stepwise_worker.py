@@ -138,7 +138,16 @@ class StepwiseWorker(Worker):
         if not self.armed or state['status'] in TERMINAL_STATUSES:
             return state
         if time.time() < state.get('recheck_at', 0):
-            return state
+            # During a regular Lighter order poll delay, book updates can still
+            # invalidate the limit. Transport backoff is a separate wait.
+            if state.get('book_watch_until') != state['recheck_at']:
+                return state
+            if self._resting_maker_remains(state, state['children'][-1], self.snapshots, self.hedge_snapshot):
+                return state
+            state['children'][-1]['orders']['primary']['target_lost'] = True
+            state.pop('recheck_at', None)
+            self._save(state, 'maker_target_lost_before_poll')
+        state.pop('book_watch_until', None)
 
         handlers = {
             'BASELINE': self._start_next_step,
@@ -298,7 +307,7 @@ class StepwiseWorker(Worker):
             minimum = entry_minimum(policy, state.get('entry_started_at'), now)
             if spread is None:
                 reason = 'stale_books'
-            elif spread < minimum:
+            elif 'entry_target_bps' not in policy and spread < minimum:
                 reason = 'below_threshold'
             elif quote is None:
                 reason = 'no_admissible_maker_quote'
@@ -516,7 +525,7 @@ class StepwiseWorker(Worker):
                                ('entry_target_bps' not in policy and now >= order['accepted_at'] + 60))
                     recheck = timed_maker(policy) or 'maker' in child
                     recovered = order.get('maker_recovered_open')
-                    if expired or recovered or (recheck and not self._resting_maker_remains(
+                    if expired or recovered or order.get('target_lost') or (recheck and not self._resting_maker_remains(
                             state, child, read_pair, read_book)):
                         cancel_event = 'maker_cancel_requested' if expired or recovered else 'maker_hedge_edge_lost'
         if cancel_event:
@@ -555,6 +564,8 @@ class StepwiseWorker(Worker):
             if 'accepted_at' in order and 'entry_target_bps' not in state['intent']['stepwise']:
                 next_check = min(next_check, order['accepted_at'] + 60)
             state['recheck_at'] = next_check
+            if 'entry_target_bps' in state['intent']['stepwise']:
+                state['book_watch_until'] = next_check
             self._save(state)
 
     def _exit_cancel_attention(self, child):

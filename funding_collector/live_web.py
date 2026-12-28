@@ -245,10 +245,10 @@ class Handler(BaseHTTPRequestHandler):
                     else:result=s.service.capture_history_balances(**fields)
                 elif spread_history:
                     from urllib.parse import parse_qsl
-                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=8))
+                    fields=unique(parse_qsl(urlsplit(path).query,keep_blank_values=True,strict_parsing=True,max_num_fields=10))
                     pair={'primary','hedge','primary_symbol','hedge_symbol','side'}
                     analysis={'period_days','history_entry_pct','history_exit_pct'}
-                    if set(fields) not in (pair,pair|analysis):
+                    if set(fields) not in (pair,pair|analysis,pair|analysis|{'primary_account','hedge_account'}):
                         raise ValueError()
                     if not s.public_read_limit.allow():status,result=429,{'error':'rate_limited'}
                     else:result=s.service.spread_history(**fields)

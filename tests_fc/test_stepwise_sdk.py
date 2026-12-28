@@ -66,11 +66,9 @@ def moving_maker_factory(spec,secret):
 
 
 def partial_ioc_factory(spec, secret):
-    bridge, snapshot = factory(spec, secret)
+    bridge, snapshot = factory(spec, secret, first_lighter_fill=D('.01'))
     if spec.stepwise['role'] != 'hedge':
         return bridge, snapshot
-    api = bridge.signer.order_api
-    inactive, trades = api.account_inactive_orders, api.trades
     submit, status = bridge.submit, bridge.order_status
     first_client = None
     missing_once = True
@@ -91,22 +89,6 @@ def partial_ioc_factory(spec, secret):
             return dict(status='UNKNOWN', filled_base=None)
         return await status(ident)
 
-    async def inactive_orders(**kwargs):
-        response = await inactive(**kwargs)
-        first = response.orders[0]
-        first.status = 'canceled-too-much-slippage'
-        first.filled_base_amount = '.01'
-        return response
-
-    async def order_trades(**kwargs):
-        response = await trades(**kwargs)
-        if kwargs['order_index'] == 1:
-            trade = response.trades[0]
-            trade.size = '.01'
-            trade.usd_amount = str(D(trade.price) * D(trade.size))
-        return response
-
-    api.account_inactive_orders, api.trades = inactive_orders, order_trades
     bridge.submit, bridge.order_status = lost_first_ack, delayed_lookup
     return bridge, snapshot
 

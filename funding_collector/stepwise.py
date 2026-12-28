@@ -383,7 +383,7 @@ def target_maker_check(policy, side, quantity, resting_price, primary, hedge, no
     short, long = (hedge_vwap, maker) if side == 'buy' else (maker, hedge_vwap)
     spread = (short - long) * 10000 / long
     target = Fraction(number(policy['entry_target_bps']))
-    reason = 'below_maker_floor' if spread < target - abs(target) / 2 else 'maker_resting'
+    reason = 'below_maker_floor' if spread < target else 'maker_resting'
     return reason, Decimal(spread.numerator) / Decimal(spread.denominator)
 
 
@@ -468,11 +468,12 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, 
     try:
         opposite = 'sell' if side == 'buy' else 'buy'
         hedge_bound=policy.get('pricing_rule')==HEDGE_BOUND
-        if timed_maker(policy) and not entry_mid_spread_meets(
-                policy, side, primary_book, hedge_book, started_at=started_at, now=now):
-            return None
         if 'entry_target_bps' in policy:
             price, depth = _target_entry_prices(policy, side, quantity, primary, hedge, now)
+            # Do not manufacture an opportunity by placing a distant limit behind the touch.
+            if ((side == 'buy' and price < primary_book.sides['bids'][0][0])
+                    or (side == 'sell' and price > primary_book.sides['asks'][0][0])):
+                return None
             own_depth = executable_depth(policy, primary_book, side, quantity, now)
             advantage = depth['vwap'] - price if side == 'buy' else price - depth['vwap']
             long_price = price if side == 'buy' else depth['vwap']
@@ -481,6 +482,9 @@ def price_step(p, side, quantity, primary, hedge, *, now=None, deployment=None, 
                         hedge_reference=(hedge_book.sides['bids'][0][0] + hedge_book.sides['asks'][0][0]) / 2,
                         entry_advantage=quantity * advantage,
                         minimum_edge=quantity * long_price * number(policy['entry_target_bps']) / BPS_PER_UNIT)
+        if timed_maker(policy) and not entry_mid_spread_meets(
+                policy, side, primary_book, hedge_book, started_at=started_at, now=now):
+            return None
         hedge_depth = hedge_book.walk(opposite,quantity,now,3) if hedge_bound else executable_depth(policy, hedge_book, opposite, quantity, now)
         if hedge_bound and not 0<=now-primary_book.observed_at<=3:return None
         primary_depth = executable_depth(policy, primary_book, side, quantity, now)

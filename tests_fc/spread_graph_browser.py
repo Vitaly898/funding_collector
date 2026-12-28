@@ -1,12 +1,43 @@
 """Offline browser check: python -m tests_fc.spread_graph_browser (CHROMIUM_PATH optional)."""
 import os
+from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
 import time
 from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from funding_collector.spread_analysis import analyze_spread
+from funding_collector.live_web import make_server
+from funding_collector.live_web_service import LiveService
+from funding_collector.web_auth import initialize_owner
+from tests_fc.test_live_web_http import login
+
+
+@contextmanager
+def history_server():
+    """Run the actual authenticated history endpoint on seven days of offline candles."""
+    def candles(venue, symbol, end):
+        return {end - (671 - i) * 900: Decimal(100) + (
+            Decimal(('0.1', '0.3', '0')[i % 3]) if symbol == 'SHORT' else 0)
+                for i in range(672)}
+
+    with TemporaryDirectory() as path:
+        root = Path(path).resolve()
+        initialize_owner(root, 'synthetic-owner-password')
+        server = make_server(root, port=0, service_factory=LiveService)
+        server.service._candle_history._load = candles
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            cookie, _ = login(server)
+            yield server.origin, cookie
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
 
 def main():
@@ -14,7 +45,8 @@ def main():
     venues = ['lighter-core-mainnet', 'lighter-rh-mainnet']
     identities = [dict(deployment=v, account=str(i), signer='synthetic', api_key_index=3)
                   for i, v in enumerate(venues, 1)]
-    series = [[1_800_000_000 + i * 900, [0.1, 0.3, 0][i % 3]] for i in range(7 * 96)]
+    catalog = [*identities, dict(identities[0], account='3')]
+    strategies = []
     history = []
     errors = []
     unavailable = False
@@ -23,15 +55,15 @@ def main():
     def offline(route):
         url = urlsplit(route.request.url)
         path = url.path
-        if url.hostname != 'graph.test':
+        if url.netloc != urlsplit(origin).netloc:
             return route.abort()
         if path in ('/', '/style.css', '/app.js', '/ws-prices.js', '/caret.svg'):
             return route.fulfill(path=assets / (path.strip('/') or 'index.html'))
         if path == '/api/auth/status':
             data = dict(authenticated=True, csrf_token='fixture')
         elif path == '/api/live/status':
-            data = dict(mode='LIVE', strategies=[], running=False, state=None, connections=identities,
-                        connection_catalog=identities, vaults=[dict(configured=True)] * 2)
+            data = dict(mode='LIVE', strategies=strategies, running=False, state=None, connections=identities,
+                        connection_catalog=catalog, vaults=[dict(configured=True)] * 2)
         elif path.startswith('/api/live/markets/'):
             symbol = 'LONG' if path.endswith(venues[0]) else 'SHORT'
             data = dict(markets=[dict(symbol=symbol, label=symbol, supported=True, asset_id=1)])
@@ -40,8 +72,7 @@ def main():
             history.append(query)
             if unavailable:
                 return route.fulfill(status=409, json={})
-            data = dict(source='exchanges', **analyze_spread(
-                series, query['period_days'], query['history_entry_pct'], query['history_exit_pct']))
+            return route.continue_()
         elif path == '/api/live/quote':
             data = dict(funding_net_bps_hr='2.5', funding_observed_at=time.time() - quote_age,
                         observed_at=time.time(), max_age_seconds=60,
@@ -53,14 +84,16 @@ def main():
             return route.abort()
         route.fulfill(json=data)
 
-    with sync_playwright() as pw:
+    with history_server() as (origin, cookie), sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'))
         page = browser.new_page(viewport=dict(width=1100, height=800))
         page.set_default_timeout(4000)
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.route('**/*', offline)
         page.route_web_socket('**/*', lambda ws: ws.close())
-        page.goto('http://graph.test/')
+        name, value = cookie.split('=', 1)
+        page.context.add_cookies([dict(name=name, value=value, url=origin)])
+        page.goto(origin)
         page.locator('#new-strategy').click()
         for n, symbol in enumerate(['LONG', 'SHORT']):
             search = page.locator(f'#market-search-{n}')
@@ -70,10 +103,23 @@ def main():
         expect(page.locator('#pair-history-chart')).to_be_visible()
         expect(page.locator('#pair-history-legend')).to_contain_text('UTC')
         expect(page.locator('#pair-history-summary')).to_contain_text('28 дн.')
+        expect(page.locator('#auto-spread-status')).to_contain_text('Недостаточно свежей истории')
+        page.locator('[data-history-days="7"]').click()
+        expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
+        account = page.locator('#primary-deployment')
+        account.select_option(index=account.evaluate("el=>Array.from(el.options).findIndex(o=>o.identity?.account==='3')"))
+        search = page.locator('#market-search-0')
+        search.fill('LONG')
+        search.press('ArrowDown')
+        search.press('Enter')
+        expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
+        assert history[-1]['primary_account'] == '3'
         entry = page.locator('[name=history_entry_pct]')
         exit_target = page.locator('[name=history_exit_pct]')
         volume = page.locator('[name=notional_usd]')
         estimate = page.locator('#pair-spread-estimate')
+        assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
+        entry.fill('0.2')
         volume.fill('1000')
         page.locator('.strategy-extra > summary').click()
         page.locator('#quote').click()
@@ -81,6 +127,7 @@ def main():
         volume.fill('500')
         expect(estimate).to_contain_text('+13,00')
         exit_target.fill('0.4')
+        expect(page.locator('#auto-spread-targets')).not_to_be_checked()
         expect(estimate).to_contain_text('+11,00')
         for days in [7, 1]:
             page.locator(f'[data-history-days="{days}"]').click()
@@ -120,6 +167,19 @@ def main():
         page.locator('#quote').click()
         expect(estimate).to_contain_text('Фандинг за 4 дня при сохранении текущих ставок: нет данных')
         expect(estimate).to_contain_text('Сценарий до комиссий: нет данных')
+        unavailable = False
+        strategies.append(dict(id='saved', status='ENTRY_FINISHED', analytics={},
+                               intent=dict(id='saved', side='buy', quantity='1', stepwise=dict(
+                                   mode='DN_PRIVATE_INDEPENDENT_V1', entry_target_bps='35', exit_target_bps='-1')),
+                               legs=[dict(deployment=id_['deployment'], identity=id_, symbol=symbol, asset_id=1)
+                                     for id_, symbol in zip(identities, ('LONG', 'SHORT'))]))
+        page.reload()
+        page.get_by_role('button', name='Перезапустить').click()
+        expect(page.locator('#pair-history-chart')).to_be_visible()
+        expect(entry).to_have_value('0.35')
+        expect(exit_target).to_have_value('-0.01')
+        expect(page.locator('#auto-spread-targets')).not_to_be_checked()
+        assert 'primary_account' not in history[-1]
         browser.close()
         assert not errors, errors
 
