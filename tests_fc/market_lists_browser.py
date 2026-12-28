@@ -12,7 +12,7 @@ from unittest.mock import patch
 from funding_collector.live_web import make_server
 from funding_collector.web_auth import initialize_owner
 from tests_fc.test_live_markets import adapters
-from tests_fc.browser_market_picker import choose_market, market_option, read_only_catalog
+from tests_fc.browser_market_picker import choose_market, fill_manual_targets, market_option, read_only_catalog
 from playwright.sync_api import sync_playwright, expect
 
 
@@ -75,6 +75,7 @@ def main():
                 choose_market(page,1,'ETH')
                 page.locator('[name=notional_usd]').fill('100')
                 page.locator('[name=order_notional_usd]').fill('20')
+                fill_manual_targets(page)
                 page.locator('#create-flat-confirmed').check()
                 expect(page.locator('#save-config')).to_be_enabled()
                 page.locator('#hedge-deployment').select_option('lighter-rh-mainnet')
@@ -103,6 +104,8 @@ def main():
                 down.clear()
                 checks.append('real backend: Core outage does not gate HL/RH; selected failure preserves other leg')
                 choose_market(page,1,'ETH')
+                fill_manual_targets(page)
+                page.locator('#create-flat-confirmed').check()
                 expect(page.locator('#save-config')).to_be_enabled()
                 # Primary-leg venue changes use their own list, not the hedge's.
                 def entropy_list(route):

@@ -105,6 +105,7 @@ def test_open_lighter_limit_is_checked_again_after_30_seconds(tmp_path, monkeypa
             await worker.tick('entry')
             assert entry.p.order_status.await_count == 1 and not entry.h.calls
             now += 1
+            entry.h.sample[1].observed_at = now
             await worker.tick('entry')
             assert entry.p.order_status.await_count == 2 and len(entry.h.calls) == 1
     asyncio.run(run())
@@ -166,6 +167,7 @@ def test_rate_limit_backs_off_without_resubmitting_or_hedging_unconfirmed_fills(
                 assert reads == [maker.client_id] * attempt and not entry.h.calls
                 now += 1
         with entry.worker() as worker:
+            entry.h.sample[1].observed_at = now
             await worker.tick('entry')
             assert len(entry.p.calls) == 1 and [o.quantity for o in entry.h.calls] == [D('.1')]
     asyncio.run(run())
@@ -203,6 +205,7 @@ def test_trade_read_retry_survives_restart_and_checks_positions(tmp_path, monkey
             await worker.tick('entry')
             assert reads == [maker.client_id] and not entry.h.calls
             now += 5
+            entry.h.sample[1].observed_at = now
             state = await worker.tick('entry')
             assert reads == [maker.client_id] * 2 and len(entry.p.calls) == 1
             if manual:
@@ -495,9 +498,19 @@ def test_invalid_residual_preserves_verified_exposure_without_new_order(tmp_path
                     entry.hedges.record(first, 'expired')  # two IDs resolve to the same zero outcome
                     entry.hedges.statuses[second.client_id] = entry.hedges.statuses[first.client_id]
                 state = await worker.tick('entry')
-            assert state['status'] == 'ATTENTION'
             if problem in ('stale', 'unavailable'):
-                assert state['journal'][-1]['event'] == 'hedge_residual_book_stale'
+                assert state['status'] == 'RUNNING'
+                assert state['journal'][-1]['event'] == 'hedge_book_retry'
+                assert len(entry.h.calls) == 1 and D(state['residual_base']) == D('.04')
+                entry.h.sample = sample('99', '100', asset=2)
+                worker.hedge_snapshot = lambda: entry.h.sample
+                state['recheck_at'] = 0
+                worker._save(state)
+                await worker.tick('entry')
+                assert len(entry.p.calls) == 1
+                assert [o.quantity for o in entry.h.calls] == [D('.1'), D('.04')]
+                return
+            assert state['status'] == 'ATTENTION'
             assert D(state['residual_base']) == D('.1') - D(filled)
             assert len(entry.h.calls) == (2 if problem.startswith('duplicate') else 1)
             assert len(entry.p.calls) == 1

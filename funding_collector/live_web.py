@@ -276,7 +276,11 @@ class Handler(BaseHTTPRequestHandler):
                     else:result=s.service.trade_history(ident)
                 else:result=s.service.entry_sources()
             except Reject:status,result=409,{'error':'operation_refused'}
-            except (ValueError,TypeError):status,result=400,{'error':'invalid_request'}
+            except (ValueError,TypeError):
+                # This endpoint has no input fields. A parsing error inside its
+                # source reader cannot be attributed to the browser's request.
+                if path=='/api/live/entry-sources':status,result=500,{'error':'operation_failed'}
+                else:status,result=400,{'error':'invalid_request'}
             except Exception:status,result=500,{'error':'operation_failed'}
             # Original request authority fences success AND errors after slow reads.
             with s.sessions.lock:

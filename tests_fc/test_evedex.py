@@ -50,7 +50,8 @@ class EvedexTests(unittest.TestCase):
                 if path=='user/me':return dict(id='user-1',wallet=owner,exchangeId=12345,disabledPFTrading=False)
                 if path=='user/oct/delegate':return dict(list=[dict(delegate=identity.signer)])
                 if path=='position':
-                    return dict(list=[dict(user='12345',instrument='BTCUSD',side='SELL',quantity='.02')])
+                    return dict(list=[dict(user='12345',instrument='BTCUSD',side='SELL',quantity='.02'),
+                                      dict(user='12345',instrument='ETHUSD',side='BUY',quantity='0.00')])
                 if path=='v2/order/limit':
                     self.assertNotIn('postOnly',body)
                     self.assertEqual(body['timeInForce'],'GTC' if order.kind=='LIMIT' else 'IOC')

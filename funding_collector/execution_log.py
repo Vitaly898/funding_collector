@@ -16,7 +16,7 @@ def emit_failure(event, failure, *, deployment=None, task=None, step=None, metho
         reference = hashlib.sha256(task.encode()).hexdigest() if type(task) is str and len(task) <= 80 else None
         index = step if type(step) is int and 0 <= step < 10000 else None
         record = dict(timestamp=time.time(), event=event, stage=diagnostic['stage'],
-                      reason_code=diagnostic['code'], method=(method if type(method) is str and method in ('submit','order_status','fills') else 'order_status' if diagnostic['stage'] in ('order_status_request','order_status_validation',
+                       reason_code=diagnostic['code'], method=(method if type(method) is str and method in ('submit','order_status','fills','positions') else 'order_status' if diagnostic['stage'] in ('order_status_request','order_status_validation',
                           'status_proof_validation','lighter_active_orders','lighter_inactive_orders')
                           else 'fills' if diagnostic['stage'] in ('fills_request','fills_validation',
                           'fill_proof_validation','lighter_trade_history') else 'submit' if diagnostic['stage'] in
@@ -53,6 +53,24 @@ def emit_unknown_lookup(state, leg, deployment):
                       has_ack_order_id=order.get('order_id') is not None,
                       since_ack_ms=observation['since_ack_ms'], duration_ms=observation['duration_ms'])
         logging.getLogger('funding_collector.execution').warning(json.dumps(record,separators=(',',':')))
+    except Exception:
+        pass
+
+
+def emit_read_backoff(state, venue, failure, attempts, *, retry_at=None):
+    """Correlate a read outage and its recovery without logging payloads or IDs."""
+    try:
+        if validate_failure(failure) is None:
+            return
+        now = time.time()
+        record = dict(timestamp=now, event='read_recovered' if retry_at is None else 'read_retry_scheduled',
+                      deployment=venue.identity.deployment, stage=failure['stage'], reason_code=failure['code'],
+                      task_ref=hashlib.sha256(state['intent']['id'].encode()).hexdigest(),
+                      phase=state['phase'], step=state['children'][-1]['step'] if state['children'] else None,
+                      attempts=attempts)
+        if retry_at is not None:
+            record['retry_in_seconds'] = max(0, round(retry_at - now))
+        logging.getLogger('funding_collector.execution').info(json.dumps(record, separators=(',', ':')))
     except Exception:
         pass
 

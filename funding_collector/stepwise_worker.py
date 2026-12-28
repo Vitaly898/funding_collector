@@ -14,9 +14,10 @@ import time
 from decimal import Decimal
 
 from .domain import Reject, number, exact_sum
-from .execution_log import emit_entry_check
+from .execution_log import emit_entry_check, emit_read_backoff
 from .live import Order
 from .live_worker import Worker, elapsed_ms, submission_response_lost
+from .public import PublicReadUnavailable
 from .stepwise import ENTRY_WINDOW_SECONDS, UnsentMakerQuoteMoved, entry_deadline_reached, entry_mid_spread_bps, entry_minimum, set_entry_fees
 from .stepwise import MODE, price_step, quantities, validate_policy, independent, executable_depth, timed_maker, remaining_step, MAKER_OPEN, target_maker_check
 from .stepwise import points_mode, points_quote
@@ -277,7 +278,6 @@ class StepwiseWorker(Worker):
         if not state['children'] and independent(policy) and 'position_baseline' not in state:
             state['position_baseline'] = await self._instrument_positions()
             self._save(state, 'entry_position_baseline')
-        from .public import PublicReadUnavailable
         try:
             samples = self.snapshots()
             snapshots_returned_at = time.time()
@@ -431,11 +431,16 @@ class StepwiseWorker(Worker):
             child['recheck_positions'] = True
             self._parent['recheck_at'] = _read_recheck_at(order['read_failures'], failure)
             self._save(child, label + '_read_retry')
+            emit_read_backoff(self._parent, self.primary if label == 'primary' else self.hedge,
+                              failure, order['read_failures'], retry_at=self._parent['recheck_at'])
             return False
-        if order.pop('read_failures', None):
-            order.pop('read_failure', None)
+        attempts = order.pop('read_failures', None)
+        if attempts:
+            failure = order.pop('read_failure', None)
             self._parent.pop('recheck_at', None)
             self._save(child, label + '_read_recovered')
+            emit_read_backoff(self._parent, self.primary if label == 'primary' else self.hedge,
+                              failure, attempts)
         return result
 
     async def _observe_primary(self, state):
@@ -639,10 +644,22 @@ class StepwiseWorker(Worker):
         side = 'sell' if child['intent']['side'] == 'buy' else 'buy'
         try:
             market, book, _ = read_book()
-            if (previous or 'exit_deadline' in state or points_mode(state['intent']['stepwise'])) and not 0 <= time.time() - book.observed_at <= 3:
-                raise Reject('stale hedge book')
+            if not 0 <= time.time() - book.observed_at <= 3:
+                raise PublicReadUnavailable('stale hedge book')
             depth = executable_depth(state['intent']['stepwise'], book, side, quantity)
-        except (OSError, Reject):
+        except (OSError, PublicReadUnavailable):
+            # Only the read failed. Keep the confirmed exposure and re-enter
+            # reconciliation before pricing any still-unsent hedge.
+            if 'min_spread_bps' in state or not independent(state['intent']['stepwise']):
+                raise
+            failures = child.get('hedge_book_failures', 0) + 1
+            child.update(hedge_book_failures=failures, recheck_positions=True)
+            state['recheck_at'] = _read_recheck_at(failures)
+            self._save(child, 'hedge_book_retry')
+            emit_read_backoff(state, self.hedge, dict(stage='hedge_book_request', code='book_stale'),
+                              failures, retry_at=state['recheck_at'])
+            return False
+        except Reject:
             if previous is None:
                 raise
             child.update(status='ATTENTION', reason='fresh hedge depth unavailable for confirmed residual')
@@ -650,6 +667,10 @@ class StepwiseWorker(Worker):
             return False
         if (market.symbol, market.market_id) != (self.hedge.market.symbol, self.hedge.market.market_id):
             raise Reject('fresh hedge scope mismatch')
+        attempts = child.pop('hedge_book_failures', None)
+        if attempts:
+            state.pop('recheck_at', None)
+            emit_read_backoff(state, self.hedge, dict(stage='hedge_book_request', code='book_stale'), attempts)
         price = depth['worst_price']
         first = child['orders']['primary']
         if ((first.get('closed_verified') or first.get('settled') or previous)

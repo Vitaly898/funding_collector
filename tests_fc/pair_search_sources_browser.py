@@ -9,7 +9,7 @@ from playwright.sync_api import sync_playwright, expect
 from funding_collector.live_web import make_server
 from funding_collector.web_auth import initialize_owner
 from tests_fc.test_dynamic_native import dynamic_adapters
-from tests_fc.browser_market_picker import choose_market, market_option, read_only_catalog
+from tests_fc.browser_market_picker import choose_market, fill_manual_targets, market_option, read_only_catalog
 
 SOURCE = dict(version=1, read_only=True, sources=dict(
  execution_cost=dict(state='ok', as_of='2026-12-05T00:00:00Z', markets=[dict(asset='XAU', venue='LGT', market_open=True, current_bps={'100000':0}, reference_bps={'100000':None})]),
@@ -65,6 +65,7 @@ def main():
     choose_market(page,0,'ETH');choose_market(page,1,'DOGE')
     page.locator('.strategy-extra summary').first.click()
     page.locator('[name=notional_usd]').fill('100');page.locator('[name=order_notional_usd]').fill('20')
+    fill_manual_targets(page)
     page.locator('#create-flat-confirmed').check();expect(page.locator('#save-config')).to_be_enabled()
     search.fill('xRp');page.locator('#market-search-button-0').click()
     options=page.locator('#market-list-0 [role=option]')

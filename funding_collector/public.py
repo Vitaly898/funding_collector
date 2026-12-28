@@ -1,6 +1,7 @@
 """Read-only allowlisted public transport. No credentials, SDKs or signing."""
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 import json
 import math
 from pathlib import Path
@@ -126,15 +127,19 @@ class PublicClient:
             envelope['headers'] = dict(error.headers)
             envelope['error'] = type(error).__name__ + ': ' + str(error)
             with error:
-                body = error.read(12 * 1024 * 1024 + 1)
+                try:
+                    body = error.read(12 * 1024 * 1024 + 1)
+                except (OSError, IncompleteRead):
+                    body = b''
+                    envelope['body_truncated'] = True
             envelope['body'] = body[:12 * 1024 * 1024].decode('utf-8', errors='replace')
-            envelope['body_truncated'] = len(body) > 12 * 1024 * 1024
-            if error.code == 429 or 500 <= error.code < 600:
+            envelope.setdefault('body_truncated', len(body) > 12 * 1024 * 1024)
+            if error.code in (408, 429) or 500 <= error.code < 600:
                 raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject('public GET failed; no synthetic fallback: ' + str(error)) from error
-        except (OSError, ValueError, Reject) as error:
+        except (OSError, IncompleteRead, ValueError) as error:
             envelope['error'] = type(error).__name__ + ': ' + str(error)
-            if isinstance(error,OSError):
+            if isinstance(error, (OSError, IncompleteRead)):
                 raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject('public GET failed; no synthetic fallback: ' + str(error)) from error
         finally:

@@ -37,7 +37,7 @@ def _optional_price(value):
 def _position(symbol, group, qty, mark, liquidation, pnl, value):
     if not isinstance(symbol, str) or not symbol or not qty:
         raise Reject('invalid open position')
-    return dict(symbol=symbol, group=group, side='long' if qty > 0 else 'short',
+    return dict(symbol=symbol, group=group, side='long' if qty > 0 else 'short', quantity=format(abs(qty), 'f'),
                 price=_optional_price(mark), liquidation=_optional_price(liquidation),
                 pnl=str(number(pnl)) if pnl is not None else None,
                 size_usd=str(abs(number(value))) if value is not None else None)

@@ -585,6 +585,7 @@ function hedgeNotice(s,running){
  const last=s.journal?.at(-1)?.event;
  if(running&&['primary_read_retry','hedge_read_retry'].includes(last))return 'Нет ответа по заявке. После паузы бот проверит тот же ордер.';
  if(running&&last==='position_read_retry')return 'Нет ответа по позициям. Бот повторит проверку после паузы.';
+ if(running&&last==='hedge_book_retry')return 'Есть незахеджированный объём. Бот ждёт свежий встречный стакан и перепроверит позиции перед заявкой.';
  if(running&&last==='hedge_positions_rechecking')return 'Позиции расходятся с подтверждёнными сделками. Бот повторяет сверку без новой заявки.';
  if(last==='hedge_positions_require_reconciliation')return 'Не удалось подтвердить объём по обеим позициям. Сверьте позиции и ручные сделки; новая заявка не отправлена.';
  const residual=String(s.residual_base).replace(/^-/,'');
@@ -1664,7 +1665,7 @@ function renderPortfolioPositions(){
   row.insertCell().textContent=p.symbol;
   const size=row.insertCell();
   cardText(size,'strong',p.size_usd==null?'—':'$'+portfolioMoney.format(p.size_usd));
-  cardText(size,'small',p.side==='long'?'Лонг':'Шорт');
+   cardText(size,'small',[p.side==='long'?'Лонг':'Шорт',p.quantity].filter(Boolean).join(' · '));
   for(const price of [p.price,p.liquidation])row.insertCell().textContent=price==null?'—':portfolioPrice.format(price);
   const pnl=row.insertCell();
   pnl.title=p.venue==='evedex-arbitrum-one'?'USDT':'USDC';

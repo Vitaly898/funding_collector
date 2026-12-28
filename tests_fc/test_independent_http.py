@@ -53,9 +53,9 @@ def test_http_revocation_only_fences_browser_not_running_backend(server,revocati
 def test_stale_configure_after_logout_cannot_commit(server,monkeypatch):
     cookie,csrf=login(server);entered=threading.Event();release=threading.Event();result=[]
     original=Handler.body
-    def body(handler,fields):
+    def body(handler,fields,*args):
         if handler.path=='/api/live/configure':entered.set();assert release.wait(5)
-        return original(handler,fields)
+        return original(handler,fields,*args)
     monkeypatch.setattr(Handler,'body',body)
     t=threading.Thread(target=lambda:result.append(request(server,'/api/live/configure','POST',{'config':independent_config()},cookie,csrf)))
     t.start();assert entered.wait(3)

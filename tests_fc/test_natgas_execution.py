@@ -39,6 +39,7 @@ def natgas_factory(spec, secret):
         api = bridge.signer.order_api
         inactive, trades = api.account_inactive_orders, api.trades
         reads = 0
+        terminal_history_reads = 0
 
         async def status(**kwargs):
             nonlocal reads
@@ -51,12 +52,17 @@ def natgas_factory(spec, secret):
 
         async def history(**kwargs):
             from copy import copy
+            nonlocal terminal_history_reads
             result = await trades(**kwargs)
             trade = result.trades[0]
             assert not trade.is_maker_ask and Decimal(trade.size) == 10
             trade.size = '4'
             trade.usd_amount = str(4 * Decimal(trade.price))
-            if reads > 2 and spec.stepwise['intent_id'] != 'history-missing':
+            # A cancel can also read status. Delay the *trade feed* until
+            # after the worker actually observes an incomplete terminal history.
+            if reads >= 2:
+                terminal_history_reads += 1
+            if terminal_history_reads >= 2 and spec.stepwise['intent_id'] != 'history-missing':
                 rest = copy(trade)
                 rest.trade_id += 1
                 rest.size = '6'

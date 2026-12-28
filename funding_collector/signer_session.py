@@ -1181,7 +1181,7 @@ class SignerSession:
                 if method in ('registration','apply_leverage') and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                     raise
                 failure=exception_failure(error) if method in ('submit','order_status','fills','registration','positions') else None
-                if method in ('submit','order_status','fills'):
+                if method in ('submit','order_status','fills') or (method == 'positions' and failure):
                     failure=failure or dict(stage='rpc_transport',code='rpc_unavailable')
                     # The whole metadata/logging path is best effort.
                     try:

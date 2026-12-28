@@ -1,13 +1,18 @@
 """EVEDEX Arbitrum One: account reads, scoped entries and native quantity-based closes."""
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from http.client import IncompleteRead
 import json
 import re
+import socket
+import ssl
 import time
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .domain import Reject, number
 from .evedex import LIVE, ORIGIN, REVIEWED, live_market
+from .execution_failure import VenueReadError, refusal_stage
 from .live import OrderLedger
 from .public import NoRedirect
 
@@ -70,6 +75,38 @@ class EvedexAccount:
                 if len(raw) > 2_000_000:
                     raise ValueError()
                 return json.loads(raw, parse_float=Decimal) if raw else None
+        except HTTPError as error:
+            with error:
+                if method == 'GET':
+                    if error.code == 404:
+                        try:
+                            body = json.loads(error.read(4097))
+                        except (OSError, ValueError, IncompleteRead):
+                            body = None
+                        if isinstance(body, dict) and body.get('label') == 'order_not_found_error':
+                            raise VenueReadError('read_not_found') from None
+                        raise VenueReadError('api_refused') from None
+                    if error.code == 429:
+                        raise VenueReadError('read_rate_limited') from None
+                    if error.code == 408:
+                        raise VenueReadError('read_timeout') from None
+                    if 500 <= error.code < 600:
+                        raise VenueReadError('read_server_error') from None
+                    raise VenueReadError('api_refused') from None
+            raise Reject('EVEDEX private request unavailable') from None
+        except (OSError, IncompleteRead) as error:
+            if method == 'GET':
+                cause = error.reason if isinstance(error, URLError) else error
+                if isinstance(cause, TimeoutError):
+                    raise VenueReadError('read_timeout') from None
+                if (isinstance(cause, (ConnectionError, socket.gaierror, IncompleteRead))
+                        or isinstance(error, URLError) and isinstance(cause, OSError) and not isinstance(cause, ssl.SSLError)):
+                    raise VenueReadError('read_connection') from None
+            raise Reject('EVEDEX private request unavailable') from None
+        except ValueError:
+            if method == 'GET':
+                raise VenueReadError('read_invalid_response') from None
+            raise Reject('EVEDEX private request unavailable') from None
         except Exception:
             raise Reject('EVEDEX private request unavailable') from None
 
@@ -94,16 +131,23 @@ class EvedexAccount:
             raise Reject('incomplete EVEDEX account response')
         return rows
 
+    def _open_positions(self):
+        if not hasattr(self, '_position_owners'):
+            self._user_profile()
+        for row in self._account_rows(self._request('GET', 'position'), owners=self._position_owners):
+            qty = number(row['quantity'])
+            if (qty < 0 or not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', row['instrument'])
+                    or row['side'] not in ('BUY', 'SELL')):
+                raise Reject('invalid EVEDEX position')
+            # The exchange also returns rows for instruments with no exposure.
+            if qty:
+                yield row, qty if row['side'] == 'BUY' else -qty
+
     async def portfolio(self):
         self.authority.require_read(self.identity)
         self._user_profile()
-        positions = []
-        for row in self._account_rows(self._request('GET', 'position'), owners=self._position_owners):
-            qty = number(row['quantity'], True)
-            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', row['instrument']) or row['side'] not in ('BUY', 'SELL'):
-                raise Reject('unknown position side')
-            positions.append(dict(symbol=row['instrument'], quantity=str(qty if row['side'] == 'BUY' else -qty),
-                                  pnl=str(number(row['unRealizedPnL']))))
+        positions = [dict(symbol=row['instrument'], quantity=str(qty), pnl=str(number(row['unRealizedPnL'])))
+                     for row, qty in self._open_positions()]
         equity = None
         try:
             balance = self._request('GET', 'market/available-balance')
@@ -160,22 +204,15 @@ class EvedexPrivate(EvedexAccount):
             raise Reject('EVEDEX user or registered OCT delegate mismatch')
 
     async def positions(self):
-        if not hasattr(self, '_position_owners'):
-            self._user_profile()
-        rows = self._account_rows(self._request('GET','position'), owners=self._position_owners)
         result = []
-        for row in rows:
+        for row, qty in self._open_positions():
             wire = row['instrument']
-            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', wire) or row['side'] not in ('BUY','SELL'):
-                raise Reject('invalid EVEDEX position')
-            qty = number(row['quantity'], True)
             if wire == self.market.symbol:
                 raise Reject('ambiguous EVEDEX position instrument')
             symbol = REVIEWED[wire][2] if wire in REVIEWED else wire
             if wire == self.market.raw['name']:
                 symbol = self.market.symbol
-            result.append(dict(symbol=symbol,
-                               quantity=str(qty if row['side']=='BUY' else -qty)))
+            result.append(dict(symbol=symbol, quantity=str(qty)))
         return result
 
     async def open_orders(self):
@@ -193,10 +230,20 @@ class EvedexPrivate(EvedexAccount):
         return f'{day:05d}:{nonce:016x}{client_id[2:12]}'
 
     def _owned(self, client_id):
-        row = self.ledger.db.execute('SELECT nonce, request FROM orders WHERE id=?',(client_id,)).fetchone()
+        row = self.ledger.db.execute('SELECT nonce, request, status FROM orders WHERE id=?',(client_id,)).fetchone()
         if not row:
             raise Reject('unreserved EVEDEX order')
-        return self._wire_id(client_id,row[0]), json.loads(row[1])
+        return self._wire_id(client_id,row[0]), json.loads(row[1]), row[2]
+
+    def _read_owned_order(self, route, local_status):
+        try:
+            return self._request('GET', route)
+        except VenueReadError as error:
+            if error.code == 'read_not_found' and local_status == 'ACK_ONLY':
+                # The matched submission ACK proves ownership, not execution.
+                # Keep observing the reserved ID until the read endpoint sees it.
+                raise VenueReadError('ack_lookup_pending') from None
+            raise
 
     def _match(self, raw, ident, request):
         close = str(request.get('reduce_only')) == 'True'
@@ -236,20 +283,21 @@ class EvedexPrivate(EvedexAccount):
         return dict(status=status,filled_base=None)
 
     async def order_status(self, client_id):
-        ident, request = self._owned(client_id)
-        raw = self._request('GET','order/'+ident)
-        self._match(raw,ident,request)
-        status = {'INTENTION':'pending','NEW':'open','PARTIALLY_FILLED':'partially_filled','FILLED':'filled',
-                  'CANCELLED':'canceled','EXPIRED':'expired','REJECTED':'rejected'}.get(raw['status'])
-        remaining = number(raw['unFilledQuantity'])
-        qty = number(request['quantity'])
-        if not status or not 0 <= remaining <= qty or status=='filled' and remaining != 0:
-            raise Reject('unknown EVEDEX order state')
+        ident, request, local_status = self._owned(client_id)
+        raw = self._read_owned_order('order/'+ident, local_status)
+        with refusal_stage('order_status_validation'):
+            self._match(raw,ident,request)
+            status = {'INTENTION':'pending','NEW':'open','PARTIALLY_FILLED':'partially_filled','FILLED':'filled',
+                      'CANCELLED':'canceled','EXPIRED':'expired','REJECTED':'rejected'}.get(raw['status'])
+            remaining = number(raw['unFilledQuantity'])
+            qty = number(request['quantity'])
+            if not status or not 0 <= remaining <= qty or status=='filled' and remaining != 0:
+                raise Reject('unknown EVEDEX order state')
         self.ledger.status(client_id,'ACK_ONLY')
         return dict(order_id=ident,status=status,filled_base=str(qty-remaining))
 
     async def cancel_maker(self, client_id, order_id):
-        ident, request = self._owned(client_id)
+        ident, request, _ = self._owned(client_id)
         if ident != order_id or request['kind'] != 'LIMIT':
             raise Reject('unowned EVEDEX maker')
         self._request('DELETE','order/'+ident)
@@ -260,10 +308,10 @@ class EvedexPrivate(EvedexAccount):
         nonce = int(order_id[6:22],16)
         if nonce >= 2**63:
             raise Reject('unowned EVEDEX fills')
-        row = self.ledger.db.execute('SELECT id FROM orders WHERE nonce=?',(nonce,)).fetchone()
+        row = self.ledger.db.execute('SELECT id,status FROM orders WHERE nonce=?',(nonce,)).fetchone()
         if not row or self._wire_id(row[0],nonce) != order_id:
             raise Reject('unowned EVEDEX fills')
-        rows = self._request('GET','order/'+order_id+'/fill')
+        rows = self._read_owned_order('order/'+order_id+'/fill', row[1])
         if not isinstance(rows,list) or len(rows)>=1000 or len({r['id'] for r in rows})!=len(rows):
             raise Reject('incomplete EVEDEX fills')
         result = []

@@ -94,7 +94,8 @@ def test_evedex_reads_only_account_fields_and_uses_funding_plus_open_pnl():
         assert method == 'GET'
         return {'user/me': dict(id='u1', wallet='owner'),
                 'position': dict(list=[dict(user='u1', instrument='NEWUSD', quantity='3',
-                                            side='SELL', bankruptcyPrice=30, unRealizedPnL='-2')]),
+                                            side='SELL', bankruptcyPrice=30, unRealizedPnL='-2'),
+                                       dict(user='u1', instrument='BTCUSD', quantity=0, side='BUY', unRealizedPnL=0)]),
                 'market/available-balance': dict(availableBalance=3, funding=dict(balance=50, currency='usdt'),
                                                   position=[dict(instrument='NEWUSD', side='SELL', volume='24')])}[path]
     reader._request = request
@@ -102,5 +103,7 @@ def test_evedex_reads_only_account_fields_and_uses_funding_plus_open_pnl():
     positions, _, balances = evedex_observation(SimpleNamespace(deployment=EVEDEX, account='u1'), lambda _: result,
         lambda url: [dict(name='NEWUSD', to=dict(symbol='USD'), lotSize=1, multiplier=1, markPrice=8)])
     assert balances == [('USDT', Decimal(48))]
+    assert len(positions) == 1
+    assert positions[0]['quantity'] == '3'
     assert positions[0]['side'] == 'short' and positions[0]['size_usd'] == '24'
     assert positions[0]['liquidation'] is None

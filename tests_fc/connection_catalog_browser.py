@@ -10,7 +10,7 @@ from playwright.sync_api import expect, sync_playwright
 from funding_collector.live_web import make_server
 from funding_collector.live_strategies import StrategyService
 from funding_collector.web_auth import initialize_owner
-from tests_fc.browser_market_picker import choose_market
+from tests_fc.browser_market_picker import choose_market, fill_manual_targets
 from tests_fc.stepwise_sdk_probe import public, reader
 from tests_fc.test_supervised import PASSWORD
 
@@ -51,6 +51,7 @@ def main():
                 choose_market(page,1,'DOGE')
                 page.locator('#config [name=notional_usd]').fill('3011')
                 page.locator('#config [name=order_notional_usd]').fill('3011')
+                fill_manual_targets(page)
                 expect(page.locator('#save-config')).to_be_disabled()
                 page.locator('#create-flat-confirmed').check()
                 expect(page.locator('#save-config')).to_be_enabled()

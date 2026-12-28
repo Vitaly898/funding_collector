@@ -50,6 +50,7 @@ test('unhedged quantity and action stay visible for a refused hedge',()=>{
  assert.match(hedgeNotice(state,false),/Остаток хеджа: 0\.000000000000000001.*минимум.*остановлен/);
  assert.match(hedgeNotice({...state,journal:[{event:'hedge_residual_below_minimum'}]},false),/минимум/);
  assert.match(hedgeNotice({...state,status:'RUNNING',journal:[{event:'hedge_reconciliation_pending'}]},true),/прежн.*IOC.*не отправ/);
+ assert.match(hedgeNotice({...state,status:'RUNNING',journal:[{event:'hedge_book_retry'}]},true),/незахеджированный объём.*перепроверит позиции/);
  assert.equal(hedgeNotice({...state,residual_base:'0.00'},false),null);
 });
 test('exit progress distinguishes expiry from confirmed closure and keeps exact physical balances',()=>{

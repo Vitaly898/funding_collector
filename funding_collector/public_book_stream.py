@@ -384,6 +384,7 @@ class PairedBookStream:
 
     def _refresh_loop(self, leg):
         delay = self.refresh_interval
+        last_error = None
         while not self.stopped.is_set():
             with self.lock:
                 if self.stopped.is_set():
@@ -395,6 +396,11 @@ class PairedBookStream:
             if needed:
                 try:
                     self._refresh(leg)
+                    if last_error is not None:
+                        logging.getLogger('funding_collector.execution').info(json.dumps(dict(
+                            event='public_book_rest_recovered', deployment=leg.spec.identity.deployment,
+                            market=leg.spec.symbol, reason_code=last_error)))
+                        last_error = None
                     delay = self.refresh_interval
                 except Exception as error:
                     with self.lock:
@@ -405,6 +411,12 @@ class PairedBookStream:
                         self.changed.notify_all()
                         self.wake.set()
                     delay = min(30, 2 * delay)
+                    reason = 'transport_unavailable' if isinstance(error, (PublicReadUnavailable, OSError)) else 'invalid_snapshot'
+                    if reason != last_error:
+                        logging.getLogger('funding_collector.execution').warning(json.dumps(dict(
+                            event='public_book_rest_failed', deployment=leg.spec.identity.deployment,
+                            market=leg.spec.symbol, reason_code=reason, retry_in_seconds=delay)))
+                        last_error = reason
                     self.stopped.wait(delay)
                     continue
             leg.refresh_requested.wait(delay)

@@ -244,13 +244,13 @@ def run(page, out, server, root):
 
 def main():
     out=Path(os.environ['MARKET_BROWSER_OUT']); (out/'screens').mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(dir='/opt/data/cache/scratch') as temp:
+    with tempfile.TemporaryDirectory(dir=out) as temp:
         root=Path(temp)/'private'; initialize_owner(root,'synthetic-owner-password')
         server=make_server(root,port=0)
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
             with sync_playwright() as p:
-                browser=p.chromium.launch(executable_path='/opt/hermes/tools/chromium-1208/chrome-linux64/chrome',headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process','--js-flags=--max-old-space-size=64'])
+                browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH'),headless=True,args=['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process','--js-flags=--max-old-space-size=64'])
                 try:
                     page=browser.new_page(viewport={'width':1440,'height':1000})
                     page.route('**/*',lambda r:r.continue_() if r.request.url.startswith(server.origin+'/') else r.abort())

@@ -47,7 +47,7 @@ def main():
             try:
                 with sync_playwright() as p:
                     browser = p.chromium.launch(
-                        executable_path='/opt/hermes/tools/chromium-1208/chrome-linux64/chrome',
+                        executable_path=os.environ.get('CHROMIUM_PATH'),
                         headless=True, args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
                                             '--disable-extensions', '--no-zygote', '--single-process',
                                             '--js-flags=--max-old-space-size=128'])

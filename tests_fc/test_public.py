@@ -91,3 +91,14 @@ class PublicTransport(unittest.TestCase):
             envelope = json.loads(next(Path(root).glob('*.json')).read_text())
             self.assertIsNone(envelope['body'])
             self.assertIn('error', envelope)
+
+    def test_incomplete_http_body_is_an_outage_not_invalid_market_metadata(self):
+        from http.client import IncompleteRead
+        from unittest.mock import MagicMock
+        from funding_collector.public import PublicClient, PublicReadUnavailable
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.side_effect = IncompleteRead(b'{', 24)
+        with tempfile.TemporaryDirectory() as root, patch('urllib.request.OpenerDirector.open', return_value=response):
+            with self.assertRaises(PublicReadUnavailable):
+                PublicClient('rh', root).get('orderBookDetails')

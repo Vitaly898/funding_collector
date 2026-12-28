@@ -13,13 +13,16 @@ STAGES = frozenset(('preflight_authority','market_validation','client_mapping',
     'amount_encoding','initial_snapshot','account_fees','adapter_submit','rpc_transport',
     'order_observation','order_status_request','order_status_validation','fills_request',
     'fills_validation','status_proof_validation','fill_proof_validation','worker_runtime',
-    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history','positions_request','registration'))
+    'lighter_active_orders','lighter_inactive_orders','lighter_trade_history','positions_request','registration','hedge_book_request'))
 CODES = frozenset(('unclassified','pricegate_refused','metadata_changed','budget_refused',
     'pairedproof_refused','duplicate_reserved','nonce_refused','unresolved_reservation',
     'book_stale','authority_expired','api_refused','rpc_unavailable','maker_quote_moved',
     'observation_proof_refused','observation_identity_refused','observation_history_refused','entropy_agent_name_mismatch',
-    'read_timeout','read_connection','read_rate_limited','read_server_error'))
+    'read_timeout','read_connection','read_rate_limited','read_server_error','ack_lookup_pending',
+    'read_not_found','read_invalid_response'))
 LITERALS = {
+    'foreign EVEDEX order':'observation_identity_refused',
+    'unknown EVEDEX order state':'read_invalid_response',
     'exit spread no longer available':'maker_quote_moved',
     'maker quote no longer meets fresh hedge bound':'maker_quote_moved',
     'post-only limit crosses book':'maker_quote_moved',
@@ -132,7 +135,15 @@ def retryable_order_read(method, failure):
     stage = failure['stage']
     return (stage in READ_STAGES.get(method, ())
             and (failure['code'] in TRANSIENT_READ_CODES or
+                 (method in ('order_status','fills') and failure['code']=='ack_lookup_pending') or
                  (stage.startswith('lighter_') and failure['code'] == 'unclassified')))
+
+
+class VenueReadError(Reject):
+    """Sanitized exchange GET failure. Never grants authority to repeat a write."""
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
 
 
 def _read_error_code(error):
@@ -141,6 +152,8 @@ def _read_error_code(error):
     aiohttp = sys.modules.get('aiohttp.client_exceptions')
     hl = sys.modules.get('hyperliquid.utils.error')
     lighter = sys.modules.get('lighter.exceptions')
+    if isinstance(error, VenueReadError):
+        return error.code
     if isinstance(error, TimeoutError) or (requests and isinstance(error, requests.Timeout)):
         return 'read_timeout'
     if (isinstance(error, ConnectionError) or (requests and isinstance(error, requests.ConnectionError))

@@ -15,9 +15,9 @@ def offline_config(**overrides):
     from funding_collector.live import Identity
     identities = [Identity('hyperliquid-mainnet-native', '0x'+'11'*20, '0x'+'22'*20),
                   Identity('lighter-core-mainnet', '123', 'a'*64, 4)]
-    values = dict(lifetime=30, poll_seconds=.01, farming=None, auto_cost=None,
+    values = dict(lifetime=30, poll_seconds=.01, farming=None, auto_cost=None, sizing_usd=None,
                   intent={'id':'offline', 'side':'buy', 'quantity':'0.02'},
-                  specs=[SimpleNamespace(identity=identity, symbol='ETH', stepwise=None,
+                  specs=[SimpleNamespace(identity=identity, symbol='ETH', asset_id=0, stepwise=None,
                                          authority=lambda: SimpleNamespace(independent=False))
                          for identity in identities])
     values.update(overrides)
@@ -248,7 +248,7 @@ def test_extended_setup_decodes_exact_decimal_vault(tmp_path, monkeypatch, vault
     from funding_collector.live import Identity
     service._config = offline_config()
     service._config.specs[0] = SimpleNamespace(
-        identity=Identity('extended-mainnet-starknet', '23', '0x2'), symbol='ETH')
+        identity=Identity('extended-mainnet-starknet', '23', '0x2'), symbol='ETH', asset_id=0)
     secret = dict(api_key='synthetic', stark_private_key='0x1', stark_public_key='0x2', vault=vault)
     try:
         service.setup(0, secret, 'offline-passphrase')
@@ -270,7 +270,7 @@ def test_extended_setup_rejects_invalid_vault_before_writing(tmp_path, monkeypat
     from funding_collector.live import Identity
     service._config = offline_config()
     service._config.specs[0] = SimpleNamespace(
-        identity=Identity('extended-mainnet-starknet', '23', '0x2'), symbol='ETH')
+        identity=Identity('extended-mainnet-starknet', '23', '0x2'), symbol='ETH', asset_id=0)
     secret = dict(api_key='synthetic', stark_private_key='0x1', stark_public_key='0x2', vault=vault)
     try:
         with pytest.raises(Reject):

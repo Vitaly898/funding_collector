@@ -127,13 +127,14 @@ def test_acknowledged_maker_stays_monitored_beyond_lookup_timeout_and_hedges_onc
     venue = SimpleNamespace(identity=SimpleNamespace(deployment='hyperliquid-mainnet-native'),
                             order_status=AsyncMock(), fills=AsyncMock(), cancel_maker=AsyncMock())
     worker = SimpleNamespace(primary=venue, _save=Mock(), checkpoint=Mock(),
-                             _owned_baseline=AsyncMock(), _refresh_hedge=Mock(return_value=True), _submit=AsyncMock())
+                             _owned_baseline=AsyncMock(), _entry_positions_match=AsyncMock(return_value=True),
+                             _refresh_hedge=Mock(return_value=True), _submit=AsyncMock())
     worker._observe = lambda child,label: Worker._observe_order(worker,child,label)
     order = dict(client_id='cid', status='ACK_ONLY', order_id=7, accepted_at=99)
     child = dict(intent=dict(id='test',quantity='1667',side='sell'),status='RUNNING',
                  maker_timeout_seconds=60,orders=dict(primary=order),primary_filled='0',
                  hedge_filled='0',fills=dict(primary=[],hedge=[]))
-    state = dict(status='RUNNING',intent=dict(stepwise=dict(mode='DN_PRIVATE_INDEPENDENT_V1')),children=[child])
+    state = dict(status='RUNNING',phase='PRIMARY_PENDING',intent=dict(stepwise=dict(mode='DN_PRIVATE_INDEPENDENT_V1')),children=[child])
 
     def tick(now,status,trades=()):
         monkeypatch.setattr(time,'time',lambda:now)

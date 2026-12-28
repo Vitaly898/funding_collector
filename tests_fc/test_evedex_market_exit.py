@@ -67,6 +67,7 @@ def pair_factory(spec, secret):
     else:
         bridge, snapshot = sdk_factory(spec, secret, public_factory=lambda *args: public(spec.artifacts, LIVE))
         orders = {}
+        failed_reads = set()
         position = sign*D('.34') if closing else D(0)
         if closing and spec.stepwise['intent_id'] == 'short-inventory':
             position = sign*D('.03')
@@ -104,6 +105,10 @@ def pair_factory(spec, secret):
                 return row
             _, ident, *tail = path.split('/')
             row = orders[ident]
+            if not closing and spec.stepwise['intent_id'] == 'read-outage' and len(orders) == 1 and path not in failed_reads:
+                from funding_collector.execution_failure import VenueReadError
+                failed_reads.add(path)
+                raise VenueReadError('read_timeout' if tail else 'read_not_found')
             if not tail:
                 return row
             assert tail == ['fill']
@@ -117,7 +122,8 @@ def pair_factory(spec, secret):
     return bridge, snapshot
 
 
-@pytest.mark.parametrize('slot,ident', [(0, 'native-exit'), (1, 'native-exit'), (1, 'short-inventory'), (0, 'zero-close')])
+@pytest.mark.parametrize('slot,ident', [(0, 'native-exit'), (1, 'native-exit'), (1, 'short-inventory'),
+                                       (0, 'zero-close'), (0, 'read-outage')])
 def test_native_close_pair(tmp_path, slot, ident):
     creds = dict(owner=OWNER, api_key='dummy-api', oct_private_key='11'*32)
     legs, keys = [], []
@@ -148,11 +154,18 @@ def test_native_close_pair(tmp_path, slot, ident):
         for i, key in enumerate(keys):
             service.setup(i, key, PASSWORD)
         service.start([PASSWORD]*2, ACK)
-        assert finish()['status'] == 'COMPLETED_CONFIRMED'
+        opened = finish()
+        assert opened['status'] == 'COMPLETED_CONFIRMED'
+        if ident == 'read-outage':
+            events = [entry['event'] for entry in opened['journal']]
+            assert events.count('primary_read_retry') == 2
+            assert events.count('primary_read_recovered') == 1
+            assert events.count('write_ahead_primary') == events.count('write_ahead_hedge') == 2
+            assert D(opened['primary_filled']) == D(opened['hedge_filled']) == D('.04')
         service.launch_exit(ident, confirmed=True, exit_mode='evedex_market', authority_id='a'*64, epoch=service._epoch)
         closed = finish()['exit']
         assert closed['exit_mode'] == 'evedex_market'
-        assert closed['status'] == ('COMPLETED_CONFIRMED' if ident == 'native-exit' else 'ATTENTION'), closed
+        assert closed['status'] == ('ATTENTION' if ident in ('short-inventory','zero-close') else 'COMPLETED_CONFIRMED'), closed
         for i in range(2):
             with sqlite3.connect(service.root/f'exit-signer-{i}'/'orders.sqlite3') as db:
                 requests = [json.loads(v) for v, in db.execute('select request from orders order by rowid')]

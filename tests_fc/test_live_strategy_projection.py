@@ -88,7 +88,13 @@ def test_status_lists_persisted_configuration_without_unlock_or_worker(tmp_path)
         assert rows[0]['id']==config()['intent']['id']
         assert rows[0]['status']=='CONFIGURED'
         assert rows[0]['legs'][0]['symbol']=='ETH'
-        assert 'account' not in str(rows) and 'signer' not in str(rows)
+        # Restart selects the original connection by its public identity.
+        # No credentials or additional account data belong in the projection.
+        for projected, configured in zip(rows[0]['legs'], config()['legs'], strict=True):
+            assert set(projected) == {'identity', 'deployment', 'symbol', 'public_symbol', 'asset_id'}
+            identity = projected['identity']
+            assert set(identity) == {'deployment','account','signer','api_key_index'}
+            assert all(value == configured['identity'].get(key) for key,value in identity.items())
         assert not (tmp_path/'private/worker').exists()
     finally:with_service.close()
     restored=LiveService(tmp_path/'private')

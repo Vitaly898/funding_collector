@@ -11,6 +11,11 @@ def choose_market(page, leg, symbol):
     market_option(page, leg, symbol).click()
 
 
+def fill_manual_targets(page):
+    page.locator('[name=history_entry_pct]').fill('0.2')
+    page.locator('[name=history_exit_pct]').fill('0')
+
+
 def read_only_catalog(page, origin, deployments):
     """Expose synthetic identities in read-only scenarios with no credential setup."""
     catalog = [dict(deployment=dep, account=f'fixture-{i}', signer=f'synthetic-key-{i}')
