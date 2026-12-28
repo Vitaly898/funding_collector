@@ -144,3 +144,32 @@ class EvedexTests(unittest.TestCase):
         with self.assertRaises(Reject):b.walk('buy','.02',1006,5)
         raw['t']=1010000
         with self.assertRaises(Reject):normalize_book(raw,1001)
+
+    def test_live_snapshot_after_slow_depth_response(self):
+        import json
+        from unittest.mock import MagicMock, patch
+        from funding_collector.evedex import EvedexLivePublic
+
+        depth = dict(t=1007834, asks=[dict(price='1801', quantity='1')],
+                     bids=[dict(price='1800', quantity='1')])
+        response = MagicMock(status=200, headers={})
+        response.__enter__.return_value = response
+        with tempfile.TemporaryDirectory() as root:
+            public = EvedexLivePublic(root)
+            with patch.object(public, 'catalog', return_value=dict(markets=[market()])), \
+                    patch('urllib.request.OpenerDirector.open', return_value=response), \
+                    patch('funding_collector.public.time.time',
+                          side_effect=[1000, 1012.18, 1013, 1013.1, 1014, 1014.1]):
+                response.read.return_value = json.dumps(depth).encode()
+                _, stale, _ = public.snapshot('ETHUSD')
+                self.assertEqual(stale.observed_at, 1000)
+                with self.assertRaisesRegex(Reject, 'stale'):
+                    stale.walk('buy', '.02', 1012.18, 3)
+
+                response.read.return_value = json.dumps(dict(depth, t=1013000)).encode()
+                _, fresh, _ = public.snapshot('ETHUSD')
+                self.assertEqual(fresh.walk('buy', '.02', 1013.1, 3)['vwap'], 1801)
+
+                response.read.return_value = json.dumps(dict(depth, t=1020000)).encode()
+                with self.assertRaisesRegex(Reject, 'timestamp invalid/future'):
+                    public.snapshot('ETHUSD')

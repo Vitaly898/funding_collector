@@ -80,6 +80,11 @@ class PublicClient:
         return valid
 
     def get(self, route, **params):
+        raw, observed, _ = self.get_with_receipt(route, **params)
+        return raw, observed
+
+    def get_with_receipt(self, route, **params):
+        """Return the payload, conservative freshness bound and local body receipt time."""
         if not self.valid_route(route, params):
             raise Reject('route/parameters not in public GET allowlist')
         url = self.deployment.base_url + '/' + route
@@ -95,6 +100,8 @@ class PublicClient:
             opener = urllib.request.build_opener(NoRedirect())
             with opener.open(request, timeout=15) as response:
                 body = response.read(12 * 1024 * 1024 + 1)
+                received = time.time()
+                envelope['received_at_unix_s'] = received
                 envelope['status'] = response.status
                 envelope['headers'] = dict(response.headers)
                 if len(body) > 12 * 1024 * 1024:
@@ -113,7 +120,7 @@ class PublicClient:
                     raise Reject('invalid HTTP cache age')
                 observed = min(observed, started - age)
                 envelope['observed_at_unix_s'] = observed
-                return raw, observed
+                return raw, observed, received
         except urllib.error.HTTPError as error:
             envelope['status'] = error.code
             envelope['headers'] = dict(error.headers)
@@ -131,6 +138,7 @@ class PublicClient:
                 raise PublicReadUnavailable('public market data temporarily unavailable') from error
             raise Reject('public GET failed; no synthetic fallback: ' + str(error)) from error
         finally:
-            envelope['received_at_unix_s'] = time.time()
+            if 'received_at_unix_s' not in envelope:
+                envelope['received_at_unix_s'] = time.time()
             path = self.artifacts / (self.deployment.name + '-' + route.replace('/', '-') + '-' + uuid.uuid4().hex + '.json')
             path.write_text(json.dumps(envelope, indent=2), encoding='utf-8')

@@ -50,14 +50,17 @@ def _unit_market(raw, identity):
         raw['minQuantity'], raw['minVolume'], raw=raw)
 
 
-def normalize_book(raw, receipt_at):
+def normalize_book(raw, receipt_at, *, freshness_bound=None):
     event = raw.get('t')
     if type(event) is not int or event <= 0 or event / 1000 > receipt_at + 5:
         raise Reject('EVEDEX book exchange timestamp invalid/future')
     if any(not isinstance(raw.get(side), list) or not 1 <= len(raw[side]) <= 100 for side in ('asks', 'bids')):
         raise Reject('EVEDEX book depth outside bounds')
+    observed = min(receipt_at, event / 1000)
+    if freshness_bound is not None:
+        observed = min(observed, freshness_bound)
     return Book({side: [dict(price=r['price'], remaining_base_amount=r['quantity'])
-                        for r in raw[side]] for side in ('asks', 'bids')}, min(receipt_at, event / 1000))
+                        for r in raw[side]] for side in ('asks', 'bids')}, observed)
 
 
 def live_market(raw):
@@ -103,8 +106,8 @@ class EvedexLivePublic:
         if len(rows) != 1:
             raise Reject('ambiguous EVEDEX instrument')
         market = live_market(rows[0])
-        depth, at = self.client.get(f'market/{symbol}/deep', maxLevel=100, roundPrice='0.1')
-        return market, normalize_book(depth, at), dict(base_url=ORIGIN, chain_id=42161)
+        depth, observed, received = self.client.get_with_receipt(f'market/{symbol}/deep', maxLevel=100, roundPrice='0.1')
+        return market, normalize_book(depth, received, freshness_bound=observed), dict(base_url=ORIGIN, chain_id=42161)
 
 
 def validate_pair(entries):

@@ -83,11 +83,10 @@ class PublicTransport(unittest.TestCase):
                 Book(raw, observed).walk('buy', '1', 102, 5)
 
     def test_outage_is_recorded_without_fabricating_data(self):
-        from funding_collector.public import PublicClient
-        from funding_collector.domain import Reject
+        from funding_collector.public import PublicClient, PublicReadUnavailable
         with tempfile.TemporaryDirectory() as root:
             with patch('urllib.request.OpenerDirector.open', side_effect=OSError('synthetic outage')):
-                with self.assertRaisesRegex(Reject, 'public GET failed'):
+                with self.assertRaises(PublicReadUnavailable):
                     PublicClient('rh', Path(root)).get('orderBookDetails')
             envelope = json.loads(next(Path(root).glob('*.json')).read_text())
             self.assertIsNone(envelope['body'])
