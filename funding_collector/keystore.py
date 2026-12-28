@@ -26,6 +26,14 @@ EXTENDED_SECRET_VERSION='extended-credentials-v1'
 
 
 def _binding(deployment, account, key_index, secret):
+    if deployment in ('lighter-core-mainnet','lighter-rh-mainnet'):
+        try:
+            key=bytes.fromhex(secret.removeprefix('0x'))
+        except (AttributeError,TypeError,ValueError):
+            raise Reject('lighter_private_key_invalid') from None
+        if len(key)!=40:
+            raise Reject('lighter_private_key_invalid')
+        return Identity(deployment,account,hashlib.sha256(key).hexdigest(),key_index)
     try:
         if deployment=='evedex-arbitrum-one':
             from .live_evedex import credentials
@@ -41,8 +49,6 @@ def _binding(deployment, account, key_index, secret):
         if deployment in ('hyperliquid-mainnet-native','entropy-mainnet-io','aster-mainnet') and len(key)==32:
             from eth_account import Account
             signer=Account.from_key(key).address
-        elif deployment in ('lighter-core-mainnet','lighter-rh-mainnet') and len(key)==40:
-            signer=hashlib.sha256(key).hexdigest()
         else:raise ValueError()
         return Identity(deployment,account,signer,key_index)
     except Exception:

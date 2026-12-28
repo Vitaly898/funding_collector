@@ -643,7 +643,7 @@ class LiveService:
                 epoch=self._epoch
             with self._operation:
                 self._fence(epoch)
-                bounded_secret(passphrase,minimum=16)
+                self._connection_password(passphrase)
                 secret=self._credential_secret(deployment,secret)
                 identity=_binding(deployment,account,api_key_index,secret)
                 save(self._root,identity,secret,passphrase,lambda:self._custody_commit(epoch))
@@ -699,12 +699,20 @@ class LiveService:
 
     def update_connection(self, identity, deployment, account, api_key_index, secret, passphrase, *, authority_id, epoch):
         from .keystore import _binding
-        from .web_auth import bounded_secret
         self._fence(epoch)
-        bounded_secret(passphrase,minimum=16)
+        self._connection_password(passphrase)
         secret=self._credential_secret(deployment,secret)
         replacement=(_binding(deployment,account,api_key_index,secret),secret,passphrase)
         return self._change_connection(identity, epoch, authority_id, replacement=replacement)
+
+    @staticmethod
+    def _connection_password(value):
+        from .web_auth import bounded_secret
+        try:
+            bounded_secret(value,minimum=16)
+            if len(value)<16:raise ValueError()
+        except ValueError:
+            raise Reject('connection_password_invalid') from None
 
     def _change_connection(self, identity, epoch, authority_id, *, replacement=None):
         from .connection_catalog import change, recover_mutation

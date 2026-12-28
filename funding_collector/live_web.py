@@ -19,6 +19,8 @@ from .domain import Reject
 from .web_auth import OwnerAuth, Sessions, RateLimit, initialize_owner
 
 ASSETS=Path(__file__).with_name('live_ui')
+CONNECTION_ERRORS={'lighter_account_index_invalid','lighter_api_key_index_invalid',
+                   'lighter_private_key_invalid','connection_exists','connection_password_invalid'}
 
 
 def unique(pairs):
@@ -128,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
                      'connection_in_use','connection_not_found','connection_exists','strategy_market_in_use',
                        'strategy_account_in_use','entry_decision_stale','exit_adapter_unsupported','invalid_points_schedule'}
             code=str(error)
-            status,result=409,{'error':code if code in safe else 'operation_refused'}
+            status,result=409,{'error':code if code in safe or name=='update_connection' and code in CONNECTION_ERRORS else 'operation_refused'}
         except (ValueError,TypeError,KeyError,UnicodeError):status,result=400,{'error':'invalid_request'}
         except Exception:status,result=500,{'error':'operation_failed'}
         finally:
@@ -359,6 +361,9 @@ class Handler(BaseHTTPRequestHandler):
                 if s.sessions.validate(token)!=csrf:
                     status,result=401,{'error':'authentication_required'}
                 else:status=200
+        except Reject as error:
+            if name!='prepare' or str(error) not in CONNECTION_ERRORS:raise
+            status,result=409,{'error':str(error)}
         finally:s.kdf.release()
         return self.reply(status,result)
 

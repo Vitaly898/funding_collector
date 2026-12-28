@@ -55,9 +55,10 @@ class Identity:
                     or not re.fullmatch(r'0x[1-9a-f][0-9a-f]{0,63}',self.signer)
                     or self.api_key_index is not None):
                 raise Reject('canonical Extended API account id and Stark public key required')
-        elif (not self.account.isascii() or not self.account.isdigit() or str(int(self.account))!=self.account
-              or type(self.api_key_index) is not int or not 4 <= self.api_key_index <= 254):
-            raise Reject('Core account index and unreserved API key index required')
+        elif not isinstance(self.account,str) or not re.fullmatch(r'0|[1-9][0-9]*',self.account):
+            raise Reject('lighter_account_index_invalid')
+        elif type(self.api_key_index) is not int or not 4 <= self.api_key_index <= 254:
+            raise Reject('lighter_api_key_index_invalid')
 
     @property
     def nonce_scope(self):

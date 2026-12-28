@@ -73,6 +73,34 @@ def test_login_private_gate_csrf_logout(server):
     assert request(s,'/api/live/status',cookie=cookie)[0]==401
 
 
+def test_prepare_reports_only_safe_connection_errors(tmp_path):
+    from funding_collector.live_web import make_server
+    from funding_collector.live_web_service import LiveService
+
+    initialize_owner(tmp_path,'synthetic-owner-password')
+    s=make_server(tmp_path,port=0,service_factory=LiveService)
+    thread=threading.Thread(target=s.serve_forever)
+    thread.start()
+    try:
+        cookie,csrf=login(s)
+        fields=dict(leg=None,deployment='lighter-rh-mainnet',account='123',api_key_index=7,
+                    secret='07'*40,passphrase='synthetic-password-long-enough')
+        def prepare(**overrides):
+            code,_,body=request(s,'/api/live/prepare','POST',dict(fields,**overrides),cookie,csrf)
+            return code,body
+        for field,value,error in [('secret','not-a-key','lighter_private_key_invalid'),
+                                  ('account','0x123','lighter_account_index_invalid'),
+                                  ('api_key_index',3,'lighter_api_key_index_invalid'),
+                                  ('passphrase','короткий','connection_password_invalid')]:
+            assert prepare(**{field:value})==(409,{'error':error})
+        assert prepare()[0]==200
+        assert prepare()==(409,{'error':'connection_exists'})
+    finally:
+        s.shutdown()
+        thread.join()
+        s.server_close()
+
+
 def test_trade_history_reads_are_private_and_balance_snapshots_require_csrf(server,monkeypatch):
     s=server
     s.sessions.ttl=30

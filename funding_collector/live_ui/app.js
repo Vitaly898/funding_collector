@@ -19,6 +19,10 @@ const liveErrors={
  connection_in_use:'Подключение используется сохранённой стратегией. Сначала уберите его из стратегии или удалите саму стратегию.',
  connection_not_found:'Подключение уже удалено или изменилось. Обновите список.',
  connection_exists:'Такое подключение уже сохранено.',
+ lighter_account_index_invalid:'Account Index — числовой индекс аккаунта Lighter, без пробелов и ведущих нулей. Адрес кошелька не подходит.',
+ lighter_api_key_index_invalid:'API key index — номер зарегистрированного слота Lighter от 4 до 254.',
+ lighter_private_key_invalid:'Приватный API-ключ Lighter должен содержать 80 шестнадцатеричных символов (префикс 0x необязателен).',
+ connection_password_invalid:'Проверьте пароль локального шифрования: нужно не менее 16 символов.',
  archive_reconciliation_required:'Нужна ручная сверка истории предыдущей стратегии. Новый запуск заблокирован.'
 };
  function liveErrorText(error){return liveErrors[error.message]||(error.message==='RATE_LIMITED'?'Слишком часто. Подождите минуту.':'Операция отклонена. Обновите статус и проверьте подключения.');}
@@ -1405,7 +1409,8 @@ for(let n=0;n<2;n++){
    setup.querySelector('[name=api_key]').parentElement.firstChild.textContent=evedex?'API-ключ EVEDEX':'API-ключ Extended';
   hint.hidden=!lighter;connectionInfo(n);
   const index=box.querySelector('[name=api_key_index]');
-  index.closest('.field-help').hidden=!lighter;index.disabled=!lighter;index.required=lighter;
+   index.closest('.field-help').hidden=!lighter;index.disabled=!lighter;index.required=lighter;
+   index.pattern='[1-9][0-9]{0,2}';index.title=liveErrors.lighter_api_key_index_invalid;
    const visibleFields=extended?['api_key','stark_private_key','stark_public_key','vault']:evedex?['owner','api_key','secret']:['secret'];
    for(const name of ['owner','api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=visibleFields.includes(name);el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
    clearSecrets();
