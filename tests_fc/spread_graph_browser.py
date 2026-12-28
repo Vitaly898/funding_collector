@@ -98,6 +98,15 @@ def main():
         page.context.add_cookies([dict(name=name, value=value, url=origin)])
         page.goto(origin)
         page.locator('#new-strategy').click()
+        entry = page.locator('[name=history_entry_pct]')
+        exit_target = page.locator('[name=history_exit_pct]')
+        expect(page.locator('#auto-spread-status')).to_have_text('Выберите пару.')
+        left, right = entry.bounding_box(), exit_target.bounding_box()
+        assert left['y'] == right['y'] and left['x'] + left['width'] <= right['x']
+        page.set_viewport_size(dict(width=390, height=800))
+        top, bottom = entry.bounding_box(), exit_target.bounding_box()
+        assert top['x'] == bottom['x'] and top['y'] + top['height'] <= bottom['y']
+        page.set_viewport_size(dict(width=1100, height=800))
         for n, symbol in enumerate(['LONG', 'SHORT']):
             search = page.locator(f'#market-search-{n}')
             search.fill(symbol)
@@ -109,8 +118,6 @@ def main():
         expect(page.locator('#auto-spread-status')).to_contain_text('Недостаточно свежей истории')
         page.locator('[data-history-days="7"]').click()
         expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
-        entry = page.locator('[name=history_entry_pct]')
-        exit_target = page.locator('[name=history_exit_pct]')
         expect(page.locator('#auto-spread-targets')).to_have_count(0)
         assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
         entry.fill('0.9')
