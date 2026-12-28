@@ -281,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
             '/api/live/unlock-runtime':('unlock_runtime',{'passphrases'}),
             '/api/live/launch':('launch',{'strategy_id','positions_flat_confirmed'}),
             '/api/live/launch-points':('launch_points',{'strategy_id','configs','schedule','positions_flat_confirmed'}),
+            '/api/live/save-convergence':('save_convergence',{'config','revision'}),
             '/api/live/save-restart':('save_restart',{'strategy_id','configs','schedule'}),
             '/api/live/entry-decision':('entry_decision',{'strategy_id','decision','attempt'}),
             '/api/live/launch-exit':('launch_exit',{'strategy_id','confirmed'}),

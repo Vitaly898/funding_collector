@@ -20,8 +20,17 @@ class StrategyService(LiveService):
         self._additional = {}
         self._strategy_writes = threading.RLock()
         self._run_links = {}
+        self._convergence_draft = None
         super().__init__(root, **kwargs)
         try:
+            from .convergence import validate_settings
+            draft_path = self.root / 'convergence-draft.json'
+            if draft_path.exists():
+                draft = json.loads(draft_path.read_bytes())
+                validate_settings(draft['config'], allow_old_draft=True)
+                if type(draft['revision']) is not int or draft['revision'] < 1:
+                    raise Reject('invalid_persisted_state')
+                self._convergence_draft = draft
             from .points_series import PointsSeries
             self.points_series = PointsSeries(self.root)
             directory = self.root / STRATEGY_DIRECTORY
@@ -152,6 +161,31 @@ class StrategyService(LiveService):
         with self._strategy_writes, self._link_restart(restart_of, strategy_id, epoch, series_run=True):
             with self._custody_commit(epoch):
                 self.points_series.start(strategy_id, configs, schedule, self._execute_points_leg_pair)
+        return self.status(authority_id=authority_id)
+
+    def save_convergence(self, config, revision, *, epoch, authority_id):
+        from .connection_catalog import locate
+        from .convergence import validate_settings
+        from .keystore import KeyStore
+        from .paper import atomic_json
+
+        self._fence(epoch)
+        identity = validate_settings(config)
+        catalog = self.venue_markets(identity.deployment)
+        supported = {(r['symbol'], r['asset_id']) for r in catalog['markets'] if r['supported']}
+        if any((leg['symbol'], leg['asset_id']) not in supported for leg in config['legs']):
+            raise Reject('strategy_mismatch')
+        with self._strategy_writes:
+            location = locate(self.root, identity)
+            if location is None or KeyStore(location[0] / f'vault-{location[1]}').identity() != identity:
+                raise Reject('connection_not_found')
+            with self._custody_commit(epoch):
+                current = self._convergence_draft
+                if type(revision) is not int or revision != (current['revision'] if current else 0):
+                    raise Reject('strategy_mismatch')
+                draft = dict(config=config, revision=revision+1)
+                atomic_json(self.root / 'convergence-draft.json', draft)
+                self._convergence_draft = draft
         return self.status(authority_id=authority_id)
 
     def save_restart(self, strategy_id, configs, schedule, *, epoch, authority_id):
@@ -454,6 +488,7 @@ class StrategyService(LiveService):
         result['strategies'] = [strategy for _, strategy in visible.values()]
         result['strategy_runs'] = {s['id']: runs[s['id']] for s in result['strategies']}
         result['points_series'] = series
+        result['convergence_draft'] = self._convergence_draft
         return result
 
     def revoke_browser(self):
