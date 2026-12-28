@@ -19,7 +19,7 @@ from tests_fc.test_live_web_http import login
 @contextmanager
 def history_server():
     """Run the authenticated history endpoint with a venue limited to 500 candles."""
-    def candles(venue, symbol, end):
+    def candles(venue, symbol, start, end):
         if symbol == 'NOBARS':
             raise ValueError('Public candles unavailable')
         if symbol == 'NARROW':
@@ -197,6 +197,12 @@ def main():
         entry.fill('0.2')
         expect(estimate).to_contain_text('1,00')
         unavailable = False
+        retry = page.get_by_role('button', name='Повторить загрузку свечей')
+        retry.click()
+        expect(page.locator('#pair-history-chart')).to_be_visible()
+        expect(retry).to_be_hidden()
+        expect(entry).to_have_value('0.2')
+        expect(exit_target).to_have_value('0')
         search = page.locator('#market-search-1')
         search.fill('NARROW')
         search.press('ArrowDown')

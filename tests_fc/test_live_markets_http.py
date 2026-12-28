@@ -65,3 +65,22 @@ def test_spread_download_aligns_closed_bars_and_reuses_them_for_the_other_side(t
     assert [round(row[1],6) for row in buy['points']]==[10,-20]
     assert [round(row[1],6) for row in sell['points']]==[-9.090909,25]
     assert len(calls)==2
+
+
+def test_retry_a_temporary_failure_only_on_the_affected_venue(tmp_path, monkeypatch):
+    from collections import Counter
+    calls = Counter()
+    def candles(directory, venue, symbol, start, end):
+        calls[venue] += 1
+        if venue == spread_history.HL and calls[venue] == 1:
+            raise TimeoutError()
+        return [((end-900)*1000, '100')]
+    monkeypatch.setattr(spread_history, '_candles', candles)
+    history = CandleHistory(tmp_path)
+    try:
+        result = history.spread(spread_history.HL, 'lighter-core-mainnet', 'ETH', 'ETH', 'sell',
+                                period_days=1, history_entry_pct=0, history_exit_pct=0)
+        assert result['source'] == 'exchanges' and len(result['points']) == 1
+        assert calls == {spread_history.HL: 2, 'lighter-core-mainnet': 1}
+    finally:
+        history.close()

@@ -1103,16 +1103,19 @@ function invalidate(markets=false){
    return {...deploymentPair(),primary_symbol:$('pair-select-0').value,hedge_symbol:$('pair-select-1').value,
      side:$('config').elements.side.value};
  }
- async function refreshPairHistory(){
+ $('retry-pair-history').addEventListener('click',()=>refreshPairHistory(true));
+ async function refreshPairHistory(retry=false){
    const pair=historyPair();
    const visible=targetFields.farm_mode.value!=='points'&&client.authenticated&&$('strategy-modal').open&&pair.primary!==pair.hedge&&Object.values(pair).every(Boolean);
    const accounts=connectionSelects.map(select=>select.selectedOptions[0]?.identity?.account);
    const pairKey=JSON.stringify([pair,accounts]);
    const key=visible?JSON.stringify([pairKey,historyDays]):'';
-   if(historyKey===key)return;
+   if(!retry&&historyKey===key)return;
    historyKey=key;
    historyRequest?.abort();
    const status=$('pair-history-status'),chart=$('pair-history-chart');
+   const retryButton=$('retry-pair-history');
+   retryButton.hidden=true;
    $('pair-spread').hidden=!visible;
    if(visible){
      if(targetPairKey!==pairKey){
@@ -1170,9 +1173,11 @@ function invalidate(markets=false){
         source==='saved'?'Биржа не ответила. Показана сохранённая история.':
         recommendation?.status==='no_cycles'?'Нет повторявшихся входов и выходов.':
         recommendation?.status==='insufficient_history'?'Мало свежих свечей для подбора.':'';
-   }catch{
+     retryButton.hidden=source!=='unavailable'&&source!=='saved'&&points.length>0;
+   }catch(error){
      if(!request.signal.aborted){
-       status.textContent='Не удалось загрузить свечи.';
+       status.textContent=error.message==='RATE_LIMITED'?'Лимит запросов. Повторите через минуту.':'Не удалось загрузить свечи.';
+       retryButton.hidden=false;
      }
    }finally{
      if(!request.signal.aborted){

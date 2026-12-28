@@ -60,7 +60,7 @@ def test_optional_history_http_params_use_exact_crossing_and_cached_candles(serv
     calls = []
 
     def candles(directory, venue, symbol, start, end):
-        calls.append(symbol)
+        calls.append((symbol,(end-start)//86400))
         closes = ['100', '100', '100'] if symbol == 'LONG' else ['100', '100.30', '100']
         return [((end - i * STEP) * 1000, value) for i, value in zip([3, 2, 1], closes)]
 
@@ -77,9 +77,13 @@ def test_optional_history_http_params_use_exact_crossing_and_cached_candles(serv
         status, _, data = request(server, url + urlencode(options), cookie=cookie)
         assert status == 200 and data['analysis']['truncated'] == 1
         assert data['points'][1][1] == 0.3
+        assert sorted(calls) == [('LONG',7), ('SHORT',7)]
+        assert request(server, url + urlencode(dict(options, side='sell')), cookie=cookie)[0] == 200
+        assert len(calls) == 2
+        assert request(server, url + urlencode(dict(options, period_days='1')), cookie=cookie)[0] == 200
         status, _, data = request(server, url + urlencode(scope), cookie=cookie)
         assert status == 200 and set(data) == {'source', 'points'}
-        assert sorted(calls) == ['LONG', 'SHORT']
+        assert sorted(calls) == [(symbol,days) for symbol in ('LONG','SHORT') for days in (1,7,28)]
         assert request(server, url + urlencode(dict(scope, period_days=7)), cookie=cookie)[0] == 400
     finally:
         history.close()

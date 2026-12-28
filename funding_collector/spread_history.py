@@ -1,12 +1,14 @@
 """Public trade candles and aligned 15-minute closing spreads."""
 from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
+from http.client import IncompleteRead
 import json
 import math
 import re
 import threading
 import time
 from urllib.parse import quote, urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .aster import BASE_URL as ASTER_URL
@@ -141,21 +143,29 @@ class CandleHistory:
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='candles')
 
-    def _load(self, venue, symbol, end):
-        start = end - LOOKBACK_SECONDS
-        return _closed_prices(_candles(self.directory, venue, symbol, start, end), start, end)
+    def _load(self, venue, symbol, start, end):
+        try:
+            rows = _candles(self.directory, venue, symbol, start, end)
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            if isinstance(error, HTTPError) and (error.code not in (502, 503, 504) or error.headers.get('Retry-After')):
+                raise
+            rows = _candles(self.directory, venue, symbol, start, end)
+        return _closed_prices(rows, start, end)
 
-    def _submit(self, venue, symbol, end):
-        key = (venue, symbol, end)
+    def _submit(self, venue, symbol, start, end):
+        key = (venue, symbol, start, end)
         with self.lock:
             future = self.cache.get(key)
+            if future is not None and future.done() and (future.cancelled() or future.exception() is not None):
+                del self.cache[key]
+                future = None
             if future is None:
                 if len(self.cache) >= 64:
                     oldest = next((item for item, job in self.cache.items() if job.done()), None)
                     if oldest is None:
                         raise Reject('candle requests busy')
                     self.cache.pop(oldest)
-                future = self.pool.submit(self._load, venue, symbol, end)
+                future = self.pool.submit(self._load, venue, symbol, start, end)
                 self.cache[key] = future
             self.cache.move_to_end(key)
             return key, future
@@ -170,23 +180,24 @@ class CandleHistory:
             params = analysis_parameters(*params)
         # Allow a few seconds for the just-closed bar to reach both public APIs.
         end = int((time.time() - 30) // INTERVAL_SECONDS) * INTERVAL_SECONDS
-        payload = self._aligned(scope, end)
+        lookback = params[0] * 86400 if analyze else LOOKBACK_SECONDS
+        payload = self._aligned(scope, end - lookback, end)
         if analyze:
             payload.update(analyze_spread(payload['points'], *params,
                                           end=end if payload['source'] == 'exchanges' else None))
         return payload
 
-    def _aligned(self, scope, end):
+    def _aligned(self, scope, start, end):
         primary, hedge, primary_symbol, hedge_symbol, side = scope
         reads = []
         try:
-            reads.append(self._submit(primary, primary_symbol, end))
-            reads.append(self._submit(hedge, hedge_symbol, end))
+            reads.append(self._submit(primary, primary_symbol, start, end))
+            reads.append(self._submit(hedge, hedge_symbol, start, end))
             _, pending = wait([future for _, future in reads], timeout=23)
             if pending:
                 raise TimeoutError('public candles timed out')
             first, second = (future.result() for _, future in reads)
-        except (OSError, KeyError, IndexError, TypeError, ValueError, Reject, RuntimeError, CancelledError):
+        except (OSError, IncompleteRead, KeyError, IndexError, TypeError, ValueError, Reject, RuntimeError, CancelledError):
             with self.lock:
                 for key, future in reads:
                     failed = future.cancelled() or future.done() and future.exception() is not None
