@@ -39,8 +39,6 @@ select:not([multiple]){appearance:none;background-image:url("/caret.svg");backgr
 .entry-line{color:#ffd08c}
 .exit-line{color:#ff95ae}
 #pair-history-median{fill:none;stroke:#d5c5ed;stroke-dasharray:6 4}
-#pair-spread-estimate,#auto-spread-status{grid-column:1/-1}
-#auto-spread-status:empty{display:none}
 .spread-current-mark{display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:#79cfff;vertical-align:middle}
 #pair-history-plot{display:block;width:100%;margin:6px 0}
 #pair-history-plot [hidden]{visibility:hidden}

@@ -1120,8 +1120,6 @@ function invalidate(markets=false){
    for(const [,field] of graphTargets){
      if(!manualTargets.has(field)){field.value='';field.setCustomValidity('');}
    }
-   const msg=$('auto-spread-status');
-   msg.textContent=!visible?'Выберите пару.':auto?'Подбираем цели…':'';
    updateCreateButton();
    historyPoints=[];graphAxis=null;currentPairSpread=null;lastPairSpread=null;
    chart.hidden=true;
@@ -1145,16 +1143,9 @@ function invalidate(markets=false){
        ...(auto&&accounts.every(Boolean)?{primary_account:accounts[0],hedge_account:accounts[1]}:{})
      },request.signal);
      if(request.signal.aborted)return;
-     if(auto&&manualTargets.size<graphTargets.length){
-       const fallback=recommendation?.rates.some(leg=>Object.values(leg).includes(null));
-       const costs=recommendation?`Комиссии за круг ≈ ${Number(recommendation.fees_pct).toFixed(4)}%${fallback?' (неизвестные ставки: 0,04% за исполнение)':''} · запас ${recommendation.reserve_pct}%. `:'';
-       if(recommendation?.status==='ready'){
-         if(!manualTargets.has(targetFields.history_entry_pct))targetFields.history_entry_pct.value=recommendation.entry_pct;
-         if(!manualTargets.has(targetFields.history_exit_pct))targetFields.history_exit_pct.value=recommendation.exit_pct;
-         msg.textContent=costs+`По свечам за ${historyDays} дн.: входов — ${recommendation.starts}, возвратов — ${recommendation.cycles}.`;
-       }else{
-         msg.textContent=costs+(recommendation?.status==='rare'?'Недостаточно повторяющихся циклов.':'Недостаточно свежей истории для подбора.')+' Можно сменить период или задать цели вручную.';
-       }
+     if(auto&&recommendation?.status==='ready'){
+       if(!manualTargets.has(targetFields.history_entry_pct))targetFields.history_entry_pct.value=recommendation.entry_pct;
+       if(!manualTargets.has(targetFields.history_exit_pct))targetFields.history_exit_pct.value=recommendation.exit_pct;
        updateCreateButton();
      }
      if(points.length){
@@ -1172,8 +1163,7 @@ function invalidate(markets=false){
        source==='saved'?'Биржа не ответила. Показана сохранённая история.':'';
    }catch{
      if(!request.signal.aborted){
-       status.textContent='Не удалось загрузить свечи. Выбери пару ещё раз.';
-       if(auto&&manualTargets.size<graphTargets.length)msg.textContent='Автоподбор недоступен. Можно задать цели вручную.';
+       status.textContent='Не удалось загрузить свечи.';
      }
    }finally{
      if(!request.signal.aborted){
@@ -1427,7 +1417,6 @@ let cardsSignature='';
  manualTargets.clear();
  targetPairKey='';
  historyRequest?.abort();
- $('auto-spread-status').textContent='';
  historyKey=null;
  draftId=null;connectionTarget=null;
  const consent=$('create-flat-confirmed');
@@ -2417,7 +2406,6 @@ for(const name of ['notional_usd','order_notional_usd'])$('config').elements[nam
 for(const [,field] of graphTargets){
  field.addEventListener('input',()=>{
    manualTargets.add(field);
-   $('auto-spread-status').textContent='';
    updateCreateButton();
    field.setCustomValidity(parseHistoryTarget(field.value)===null?'Цель должна быть больше −100% и меньше +100%.':'');
    paintGraphSpread();

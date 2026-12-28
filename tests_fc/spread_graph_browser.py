@@ -100,7 +100,7 @@ def main():
         page.locator('#new-strategy').click()
         entry = page.locator('[name=history_entry_pct]')
         exit_target = page.locator('[name=history_exit_pct]')
-        expect(page.locator('#auto-spread-status')).to_have_text('Выберите пару.')
+        expect(page.locator('#auto-spread-status')).to_have_count(0)
         left, right = entry.bounding_box(), exit_target.bounding_box()
         assert left['y'] == right['y'] and left['x'] + left['width'] <= right['x']
         page.set_viewport_size(dict(width=390, height=800))
@@ -115,9 +115,11 @@ def main():
         expect(page.locator('#pair-history-chart')).to_be_visible()
         expect(page.locator('#pair-history-legend')).to_contain_text('UTC')
         expect(page.locator('#pair-history-summary, #pair-return-stats')).to_have_count(0)
-        expect(page.locator('#auto-spread-status')).to_contain_text('Недостаточно свежей истории')
+        expect(entry).to_have_value('')
+        expect(exit_target).to_have_value('')
+        assert entry.bounding_box()['y'] == exit_target.bounding_box()['y']
         page.locator('[data-history-days="7"]').click()
-        expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
+        expect(page.locator('#pair-history-chart')).to_be_visible()
         expect(page.locator('#auto-spread-targets')).to_have_count(0)
         assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
         entry.fill('0.9')
@@ -135,7 +137,7 @@ def main():
         assert len(delayed) == 1
         delay_history = False
         delayed.pop().continue_()
-        expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
+        expect(page.locator('#pair-history-chart')).to_be_visible()
         assert history[-1]['primary_account'] == '3'
         volume = page.locator('[name=notional_usd]')
         estimate = page.locator('#pair-spread-estimate')
