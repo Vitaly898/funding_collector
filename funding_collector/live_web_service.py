@@ -714,6 +714,9 @@ class LiveService:
         except ValueError:
             raise Reject('connection_password_invalid') from None
 
+    def _connection_in_use(self, identity):
+        return self._config is not None and any(spec.identity==identity for spec in self._config.specs)
+
     def _change_connection(self, identity, epoch, authority_id, *, replacement=None):
         from .connection_catalog import change, recover_mutation
         from .live import Identity
@@ -727,7 +730,7 @@ class LiveService:
         self._begin(require_config=False)
         try:
             with self._custody_commit(epoch):
-                if self._config and any(spec.identity==prior for spec in self._config.specs):
+                if self._connection_in_use(prior):
                     raise Reject('connection_in_use')
                 recover_mutation(self._root)
                 self._clear_runtime()

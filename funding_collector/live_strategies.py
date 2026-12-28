@@ -484,11 +484,33 @@ class StrategyService(LiveService):
 
     def _change_connection(self, identity, epoch, authority_id, *, replacement=None):
         with self._strategy_writes:
-            for runtime in self._runtimes():
-                config = runtime._config
-                if config and any(asdict(spec.identity) == identity for spec in config.specs):
-                    raise Reject('connection_in_use')
             return super()._change_connection(identity, epoch, authority_id, replacement=replacement)
+
+    def _connection_in_use(self, identity):
+        from .strategy_archive import has_execution_evidence
+        for runtime in self._runtimes():
+            with runtime._meta:
+                if not LiveService._connection_in_use(runtime, identity):
+                    continue
+                ident = runtime._config.intent['id']
+                if runtime._running or (runtime._thread and runtime._thread.is_alive()) or self._series_owns(ident):
+                    return True
+                try:
+                    self._current_run(ident)
+                except Reject as error:
+                    if error.args != ('strategy_mismatch',):
+                        raise
+                else:
+                    return True
+                # Superseded runs cannot restart. Keep their key if execution
+                # is unresolved, including a signer journal with no worker state.
+                state = runtime._state
+                if state is None:
+                    if has_execution_evidence(runtime.root):
+                        return True
+                elif state['status'] != 'ENTRY_FINISHED' and (state.get('exit') or {}).get('status') != 'COMPLETED_CONFIRMED':
+                    return True
+        return False
 
     def status(self, *, authority_id=None):
         result = super().status(authority_id=authority_id)

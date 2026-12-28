@@ -24,6 +24,36 @@ def strategy(ident, symbol, offset=0):
     return raw
 
 
+@pytest.mark.parametrize('old_in_child',[False,True])
+def test_hidden_predecessor_releases_connection_after_successor_deleted(tmp_path,old_in_child):
+    from tests_fc.test_supervised import KEYS
+    root = tmp_path/'live'
+    grant = dict(authority_id='a'*64, epoch=0)
+    old = strategy('first','XMR')
+    identity = old['legs'][1]['identity']
+    with closing(StrategyService(root)) as app:
+        if old_in_child:
+            app.configure(strategy('placeholder','BTC'))
+        app.configure(old)
+        app.prepare(None, identity['deployment'], identity['account'], identity['api_key_index'], KEYS[1], PASSWORD)
+        app.configure(strategy('second','XMR'), restart_of='first')
+        with pytest.raises(Reject,match='connection_in_use'):
+            app.delete_connection(identity, True, **grant)
+        app.delete_strategy('second',True,**grant)
+        if old_in_child:
+            app.delete_strategy('placeholder',True,**grant)
+    with closing(StrategyService(root)) as app:
+        assert app.status()['strategies'] == []
+        prior = app._runtime('first')
+        prior._state = {'status':'UNKNOWN'}
+        with pytest.raises(Reject,match='connection_in_use'):
+            app.delete_connection(identity, True, **grant)
+        prior._state = None
+        assert app.delete_connection(identity,True,**grant)['connection_catalog'] == []
+        with pytest.raises(Reject,match='strategy_mismatch'):
+            app.launch('first',True,**grant)
+
+
 def snapshot(spec):
     return (
         LighterInstrument(spec.symbol, spec.asset_id, spec.symbol, 'USD', 'linear_perpetual',
