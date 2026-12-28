@@ -106,13 +106,21 @@ def fee_estimate(root, legs):
 
 def recommend_targets(points, days, estimate, now):
     """Scan candidate exit levels with the minimum fee-covering width, not isolated peaks."""
-    result = dict(estimate, status='insufficient_history')
+    width = max(GRID, (number(estimate['fees_pct']) + number(estimate['reserve_pct'])).quantize(GRID, rounding=ROUND_CEILING))
+    if width >= 100:
+        return dict(estimate, status='outside_target_range')
+    result = dict(estimate, status='fees_only', entry_pct=str(width), exit_pct='0')
     end = int((now - 30) // INTERVAL_SECONDS) * INTERVAL_SECONDS
-    points = [point for point in points if end - days * 86400 < point[0] <= end]
-    if (len(points) < days * 86400 / INTERVAL_SECONDS / 2
-            or now - points[-1][0] > 2 * INTERVAL_SECONDS):
+    for window in (28, 7, 1):
+        if window > days:
+            continue
+        recent = [point for point in points if end - window * 86400 < point[0] <= end]
+        if (len(recent) >= window * 86400 / INTERVAL_SECONDS / 2
+                and now - recent[-1][0] <= 2 * INTERVAL_SECONDS):
+            break
+    else:
         return result
-    width = max(GRID, (number(estimate['fees_pct']) + SLIPPAGE_PCT).quantize(GRID, rounding=ROUND_CEILING))
+    points = recent
     values = sorted(value for _, value in points)
     candidates = {Decimal(0)}
     for percentile in range(0, 101, 2):
@@ -120,7 +128,6 @@ def recommend_targets(points, days, estimate, now):
         candidates.add(observed.quantize(GRID, rounding=ROUND_CEILING))
         candidates.add(observed.quantize(GRID, rounding=ROUND_FLOOR) - width)
     best = None
-    result['status'] = 'rare'
     for exit_level in sorted(candidates):
         entry_level = exit_level + width
         if not -100 < exit_level < entry_level < 100:
@@ -141,11 +148,11 @@ def recommend_targets(points, days, estimate, now):
                 cycles += 1
                 completed_days.add(opened // 86400)
                 opened = None
-        if cycles < 3 or len(completed_days) < min(days, 2):
+        if cycles < 3 or len(completed_days) < min(window, 2):
             continue
         rank = (cycles, len(completed_days), cycles/starts, -abs(exit_))
         if best is None or rank > best:
             best = rank
             result.update(status='ready', entry_pct=str(entry_level), exit_pct=str(exit_level),
-                          cycles=cycles, starts=starts, days=len(completed_days))
+                          cycles=cycles, starts=starts, days=len(completed_days), period_days=window)
     return result

@@ -492,8 +492,14 @@ class LiveService:
 
     def spread_history(self, *, primary_account=None, hedge_account=None, **scope):
         self._ensure_open()
-        history = self._candle_history.spread(**scope)
-        if primary_account is not None and hedge_account is not None:
+        with_targets = primary_account is not None and hedge_account is not None
+        try:
+            history = self._candle_history.spread(**scope)
+        except Reject as error:
+            if not with_targets or error.args != ('public candles unavailable',):
+                raise
+            history = dict(points=[], source='unavailable')
+        if with_targets:
             from .spread_targets import fee_estimate, recommend_targets
             from .spread_analysis import analyze_spread
             legs = [(scope[leg], account, scope[leg+'_symbol'])

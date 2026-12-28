@@ -993,7 +993,8 @@ function invalidate(markets=false){
 }
  const deploymentPair=()=>({primary:$('primary-deployment').value,hedge:$('hedge-deployment').value});
  const priceStates=[{status:'idle'},{status:'idle'}];
- let historyKey='',historyRequest=null,historyDays=28,targetPairKey='';
+ let historyKey='',historyRequest=null,targetPairKey='';
+ let historyDays=Number(document.querySelector('[data-history-days][aria-pressed="true"]').dataset.historyDays);
  const manualTargets=new Set();
  function targetsReady(){return targetFields.farm_mode.value==='points'||graphTargets.every(([,field])=>parseHistoryTarget(field.value)!==null);}
  let historyPoints=[],graphAxis=null,currentPairSpread=null,lastPairSpread=null;
@@ -1143,9 +1144,10 @@ function invalidate(markets=false){
        ...(auto&&accounts.every(Boolean)?{primary_account:accounts[0],hedge_account:accounts[1]}:{})
      },request.signal);
      if(request.signal.aborted)return;
-     if(auto&&recommendation?.status==='ready'){
+     if(auto&&['ready','fees_only'].includes(recommendation?.status)){
        if(!manualTargets.has(targetFields.history_entry_pct))targetFields.history_entry_pct.value=recommendation.entry_pct;
        if(!manualTargets.has(targetFields.history_exit_pct))targetFields.history_exit_pct.value=recommendation.exit_pct;
+       renderGraphEstimate();
        updateCreateButton();
      }
      if(points.length){
@@ -1159,7 +1161,7 @@ function invalidate(markets=false){
        historyPoints=[];graphAxis=null;chart.hidden=true;
        $('pair-spread-median-stat').hidden=true;
      }
-     status.textContent=!points.length?'Нет совпадающих закрытых свечей.':
+     status.textContent=source==='unavailable'?'Не удалось загрузить свечи.':!points.length?'Нет совпадающих закрытых свечей.':
        source==='saved'?'Биржа не ответила. Показана сохранённая история.':'';
    }catch{
      if(!request.signal.aborted){

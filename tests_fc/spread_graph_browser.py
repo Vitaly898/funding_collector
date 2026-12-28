@@ -18,11 +18,13 @@ from tests_fc.test_live_web_http import login
 
 @contextmanager
 def history_server():
-    """Run the actual authenticated history endpoint on seven days of offline candles."""
+    """Run the authenticated history endpoint with a venue limited to 500 candles."""
     def candles(venue, symbol, end):
-        return {end - (671 - i) * 900: Decimal(100) + (
+        if symbol == 'NOBARS':
+            raise ValueError('Public candles unavailable')
+        return {end - (499 - i) * 900: Decimal(100) + (
             Decimal(('0.1', '0.3', '0')[i % 3]) if symbol == 'SHORT' else 0)
-                for i in range(672)}
+                for i in range(500)}
 
     with TemporaryDirectory() as path:
         root = Path(path).resolve()
@@ -68,6 +70,8 @@ def main():
         elif path.startswith('/api/live/markets/'):
             symbol = 'LONG' if path.endswith(venues[0]) else 'SHORT'
             data = dict(markets=[dict(symbol=symbol, label=symbol, supported=True, asset_id=1)])
+            if symbol == 'SHORT':
+                data['markets'].append(dict(symbol='NOBARS', label='NOBARS', supported=True, asset_id=2))
         elif path == '/api/live/spread-history':
             query = dict(parse_qsl(url.query))
             history.append(query)
@@ -114,12 +118,14 @@ def main():
             search.press('Enter')
         expect(page.locator('#pair-history-chart')).to_be_visible()
         expect(page.locator('#pair-history-legend')).to_contain_text('UTC')
+        expect(page.locator('[data-history-days="1"]')).to_have_attribute('aria-pressed','true')
+        assert history[-1]['period_days'] == '1'
         expect(page.locator('#pair-history-summary, #pair-return-stats')).to_have_count(0)
-        expect(entry).to_have_value('')
-        expect(exit_target).to_have_value('')
+        assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
         assert entry.bounding_box()['y'] == exit_target.bounding_box()['y']
         page.locator('[data-history-days="7"]').click()
         expect(page.locator('#pair-history-chart')).to_be_visible()
+        assert history[-1]['period_days'] == '7'
         expect(page.locator('#auto-spread-targets')).to_have_count(0)
         assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
         entry.fill('0.9')
@@ -188,6 +194,13 @@ def main():
         entry.fill('0.2')
         expect(estimate).to_contain_text('1,00')
         unavailable = False
+        search = page.locator('#market-search-1')
+        search.fill('NOBARS')
+        search.press('ArrowDown')
+        search.press('Enter')
+        expect(page.locator('#pair-history-status')).to_have_text('Не удалось загрузить свечи.')
+        assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
+        expect(estimate).to_contain_text('0,90')
         strategies.append(dict(id='saved', status='ENTRY_FINISHED', analytics={},
                                intent=dict(id='saved', side='buy', quantity='1', stepwise=dict(
                                    mode='DN_PRIVATE_INDEPENDENT_V1', entry_target_bps='35', exit_target_bps='-1')),

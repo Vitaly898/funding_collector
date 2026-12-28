@@ -48,8 +48,12 @@ def test_recommendation_counts_complete_nonoverlapping_cycles(tmp_path):
     assert result['status'] == 'ready'
     assert (D(result['entry_pct']), D(result['exit_pct'])) == (D('.23'), D('.05'))
     assert (result['cycles'], result['starts']) == (23, 24)
-    assert recommend_targets(points, 7, fees, end+31)['status'] == 'insufficient_history'
-    assert recommend_targets(points, 1, fees, end+3600)['status'] == 'insufficient_history'
+    assert recommend_targets(points, 28, fees, end+31) == result
+    assert result['period_days'] == 1
     # Remove the last high before each exit. An earlier open cannot cross that gap.
     broken = [point for i, point in enumerate(points) if i % 4 != 3]
-    assert recommend_targets(broken, 1, fees, end+31)['status'] == 'rare'
+    for history, now in [(broken, end+31), (points, end+3600), ([], end+31)]:
+        fallback = recommend_targets(history, 1, fees, now)
+        assert fallback['status'] == 'fees_only'
+        assert (D(fallback['entry_pct']), D(fallback['exit_pct'])) == (D('.18'), D(0))
+        assert 'cycles' not in fallback
