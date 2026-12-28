@@ -415,13 +415,9 @@ function parseHistoryTarget(raw){
  const parsed=previewDecimal(raw);
  return parsed!==null&&parsed>-100&&parsed<100?parsed:null;
 }
-function targetScenario(notional,entry,exit,netBpsPerHour){
- const volume=previewDecimal(notional),open=parseHistoryTarget(entry),close=parseHistoryTarget(exit);
- // Decimal rates in the quote may use scientific notation.
- const rate=String(netBpsPerHour??'').trim();
- const price=volume>0&&open!==null&&close!==null?volume*(open-close)/100:null;
- const funding=volume>0&&rate!==''?previewDecimal(volume*Number(rate)*96/10000):null;
- return {price,funding,total:price!==null&&funding!==null?price+funding:null};
+function spreadDollars(notional,entry){
+ const volume=previewDecimal(notional),target=parseHistoryTarget(entry);
+ return volume>0&&target!==null?previewDecimal(volume*target/100):null;
 }
 function bindSpreadTarget(slider,field,getAxis,pointerValue,onRelease){
  let drag=null;
@@ -731,7 +727,7 @@ function portfolioPlot(data,days){
  const comparable=data.complete&&first[2]!=null&&first[1]===data.scope&&points.every(p=>p[1]===data.scope&&p[2]!=null);
  return {start,end,low,high,path,full,delta:comparable?Number(data.total)-Number(first[2]):null};
 }
-if(typeof module!=='undefined'&&module.exports)Object.assign(module.exports,{targetScenario,bindSpreadTarget,portfolioPlot});
+if(typeof module!=='undefined'&&module.exports)Object.assign(module.exports,{spreadDollars,bindSpreadTarget,portfolioPlot});
 if(typeof document==='undefined')return;
 const $=id=>document.getElementById(id);
 const sensitive=()=>document.querySelectorAll('input[type=password]');
@@ -1001,7 +997,6 @@ function invalidate(markets=false){
  let autoTargetsReady=false;
  function autoTargetsEnabled(){return $('auto-spread-targets').checked&&$('config').elements.farm_mode.value!=='points';}
  let historyPoints=[],graphAxis=null,currentPairSpread=null,lastPairSpread=null;
- let fundingPreview=null;
  const spreadPlot=$('pair-history-plot');
  const targetFields=$('config').elements;
  const graphTargets=[
@@ -1102,18 +1097,6 @@ function invalidate(markets=false){
    periods.forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
    refreshPairHistory();
  }));
- function renderReturnStats(stats){
-   $('pair-history-summary').textContent=`${stats.period_days} дн. · закрытия через ${stats.step_seconds/60} мин · свечей: ${stats.sample_size}. Начало — пересечение входа снизу; возврат — первое последующее закрытие на уровне цели или ниже. Касание не гарантирует исполнение.`;
-   const timing=(label,result)=>{
-     const minutes=result.median_seconds===null?'нет данных':`${result.median_seconds/60} мин`;
-     return `${label}: медиана времени ${minutes} · возвратов ${result.returns} из ${stats.complete}`;
-   };
-   $('pair-return-stats').textContent=[
-     `Эпизодов: ${stats.episodes}. Полный горизонт ${stats.horizon_hours} ч: ${stats.complete}; обрезаны концом истории: ${stats.truncated}; с пропусками: ${stats.gapped}.`,
-     timing('От входа до медианы',stats.to_median),timing('От входа до выхода',stats.to_exit),
-     ...(stats.complete?[]:['Недостаточно данных для оценки возвратов за полный горизонт.'])
-   ].join('\n');
- }
  function historyPair(){
    return {...deploymentPair(),primary_symbol:$('pair-select-0').value,hedge_symbol:$('pair-select-1').value,
      side:$('config').elements.side.value};
@@ -1142,10 +1125,8 @@ function invalidate(markets=false){
      chart.hidden=true;
      $('pair-spread-median-stat').hidden=true;
    }
-   $('pair-return-stats').textContent='';
    paintGraphSpread();
    if(!visible){
-     fundingPreview=null;
      status.removeAttribute('data-loading');
      chart.removeAttribute('aria-busy');
      return;
@@ -1189,7 +1170,6 @@ function invalidate(markets=false){
        if(request.signal.aborted)return;
        historyPoints=points;
        renderPairHistory(points,analysis.median_pct);
-       renderReturnStats(analysis);
        paintGraphSpread();
      }else{
        historyPoints=[];graphAxis=null;chart.hidden=true;
@@ -2210,7 +2190,9 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
    if(series){
     const phases={STARTING:'Подготовка',OPENING:'Вход',HOLDING:'Удержание',CLOSING:'Выход',PAUSE:'Пауза',DONE:'Все циклы завершены',STOPPED:'Остановлена',ATTENTION:'Остановлена: проверьте карточку последней стратегии'};
     const until=series.deadline?` до ${new Date(series.deadline*1000).toLocaleTimeString('ru-RU')}`:'';
-    $('points-progress').textContent=`Цикл ${series.cycle} из ${series.schedule.cycles} · ${series.pairs[series.pair]?.join(' / ')??''} · ${phases[series.phase]}${until}`;
+     $('points-progress').textContent=`Цикл ${series.cycle} из ${series.schedule.cycles} · ${series.pairs[series.pair]?.join(' / ')??''} · ${phases[series.phase]}${until}`;
+     if(series.phase==='ATTENTION'&&series.reason==='lighter_nonce_conflict')
+       $('points-progress').textContent+=' · Lighter: номер транзакции занят. Нужна сверка истории ключа.';
     $('points-stop').hidden=!series.running;
     $('points-stop').dataset.id=series.id;
    }
@@ -2394,20 +2376,10 @@ function renderGraphEstimate(){
   const estimate=$('pair-spread-estimate'),fields=$('config').elements;
   estimate.hidden=fields.farm_mode.value==='points';
   if(estimate.hidden)return;
- const quote=fundingPreview?.scope===JSON.stringify(historyPair())?fundingPreview.quote:null;
- const now=Date.now()/1000;
- const fresh=quote&&[quote.observed_at,quote.funding_observed_at].every(at=>
-  at!=null&&at<=now&&now-at<=quote.max_age_seconds);
- const result=targetScenario(previewDollars('notional_usd'),fields.history_entry_pct.value,
-   fields.history_exit_pct.value,fresh?quote.funding_net_bps_hr:null);
- const signed=value=>value===null?'нет данных':(value>0?'+':'')+dollars(value,2);
- const note=fresh&&result.funding!==null?`ставки на ${new Date(quote.funding_observed_at*1000).toLocaleTimeString('ru-RU')}`:
-   'обновите ставки: «Дополнительно» → «Проверить пару»';
- const text=[
-   `Цена по целям при неизменной цене лонга: ${signed(result.price)}`,
-   `Фандинг за 4 дня при сохранении текущих ставок: ${signed(result.funding)} · ${note}`,
-   `Сценарий до комиссий: ${signed(result.total)}`
- ].join('\n');
+ const target=parseHistoryTarget(fields.history_entry_pct.value);
+ const amount=spreadDollars(previewDollars('notional_usd'),target);
+ const text=amount===null?'Разница по спреду входа: —':
+   `Разница при спреде входа ${spreadPercent(target*100)}: ${dollars(amount,2)}`;
  if(estimate.textContent!==text)estimate.textContent=text;
 }
 function renderEntryPreview(){
@@ -2462,7 +2434,6 @@ for(const [,field] of graphTargets){
    field.setCustomValidity(parseHistoryTarget(field.value)===null?'Цель должна быть больше −100% и меньше +100%.':'');
    historyRequest?.abort();
    clearTimeout(historyTimer);
-   $('pair-return-stats').textContent='';
    paintGraphSpread();
    renderEntryPreview();
    if(!spreadPlot.querySelector('[data-dragging]'))historyTimer=setTimeout(()=>refreshPairHistory(true),300);
@@ -2471,7 +2442,6 @@ for(const [,field] of graphTargets){
 setInterval(()=>{
  if(!$('strategy-modal').open)return;
  if($('entry-round-trip').open)updateEntryPreviewAge();
- renderGraphEstimate();
 },1000);
 renderEntryPreview();
  async function refreshSizing(){
@@ -2481,7 +2451,6 @@ renderEntryPreview();
   const row=await client.mutate('quote',{...deploymentPair(),primary_symbol:$('pair-select-0').value,hedge_symbol:$('pair-select-1').value,side:common.side,offset_pct:'0',protection_bps:'50',...amounts});
    if(generation!==marketGeneration||epoch!==uiEpoch||!$('strategy-modal').open)throw Error('STALE');
     quoteData=row;
-    fundingPreview={scope:JSON.stringify(historyPair()),quote:row};
    renderSizing(row.sizing);
    renderCurrentPairSpread();
    paintGraphSpread();

@@ -62,6 +62,7 @@
  <ol id="points-pairs"></ol>
 </fieldset>
 <div class="pair fields" id="spread-targets">
+ <p id="pair-spread-estimate" class="quote-preview" role="status"></p>
  <label><input id="auto-spread-targets" type="checkbox" checked> Подбирать цели по комиссиям и истории</label>
  <p id="auto-spread-status" class="muted" role="status"></p>
  <label>Цель входа, %<input type="number" step="any" min="-100" max="100" name="history_entry_pct" value="0.20" required></label>
@@ -95,11 +96,8 @@
    </g>
   </svg>
   <p id="pair-history-legend"><span>История</span> · <span class="median-line">Медиана</span> · <span class="entry-line">Вход ●</span> · <span class="exit-line">Выход ●</span> · Время UTC</p>
-  <p id="pair-history-summary" class="muted"></p>
-  <p id="pair-return-stats" class="muted"></p>
  </div>
 </div>
-<p id="pair-spread-estimate" class="quote-preview"></p>
 <p id="entry-sizing-status" class="quote-preview" role="status" hidden></p>
 <p id="extended-cap-note" class="muted" hidden>Extended: подписываемый SDK лимит — не выше 0,05%. Это ограничение заявки, а не оценка или сумма уплаченной комиссии.</p>
 <details class="strategy-extra"><summary>Дополнительно</summary>

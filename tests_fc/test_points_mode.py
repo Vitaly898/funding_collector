@@ -77,12 +77,13 @@ def test_round_robin_only_after_completed_close(tmp_path, monkeypatch, stop_at):
         phase = 'CLOSING' if closing else 'OPENING'
         events.append((phase, config['legs'][0]['symbol']))
         if phase == stop_at:
-            raise Reject('incomplete')
+            raise Reject('lighter_nonce_conflict' if phase == 'OPENING' else 'incomplete')
     monkeypatch.setattr(series, '_wait', lambda phase, lo, hi: events.append((phase, lo, hi)))
     series.start('rotation', configs, schedule, execute)
     series.thread.join(5)
     if stop_at:
         assert series.snapshot()['phase'] == 'ATTENTION'
+        assert series.snapshot().get('reason') == ('lighter_nonce_conflict' if stop_at=='OPENING' else None)
         assert len(events) == (1 if stop_at == 'OPENING' else 3)
     else:
         expected = []

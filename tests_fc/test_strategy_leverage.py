@@ -116,6 +116,7 @@ def test_leverage_before_orders(tmp_path,pair,ident,target):
             with pytest.raises(Reject,match='lighter_nonce_conflict'):
                 s.start([PASSWORD]*2,'ARM EXACT SCOPED ORDERS')
             assert s.status()['last_error']=='lighter_nonce_conflict'
+            assert not list(s.root.glob('signer-*/leverage-writes'))
             assert not (s.root/'worker/orders.sqlite3').exists()
             return
         if ident in ('above-limit','not-applied'):

@@ -194,7 +194,7 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
                                     session=session,fee_rate=spec.fee_rate_cap)
         else:
             raise Reject('unsupported hydration')
-        if authority.independent:
+        if authority.independent or identity.deployment in ('lighter-core-mainnet','lighter-rh-mainnet'):
             from .operation_history import account_history_root
             bridge.ledger.bind_nonce_history(account_history_root(spec.journal))
         def snapshot():

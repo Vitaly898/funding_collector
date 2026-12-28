@@ -31,7 +31,7 @@ select:not([multiple]){appearance:none;background-image:url("/caret.svg");backgr
 }
 @keyframes pair-history-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){#pair-history-status[data-loading]::before{animation:none}}
-#pair-history-summary,#pair-history-legend{font-size:13px}
+#pair-history-legend{font-size:13px}
 .history-period{margin-bottom:8px}
 .history-period [aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
 #pair-history-legend span:first-child{color:var(--accent)}
@@ -39,7 +39,7 @@ select:not([multiple]){appearance:none;background-image:url("/caret.svg");backgr
 .entry-line{color:#ffd08c}
 .exit-line{color:#ff95ae}
 #pair-history-median{fill:none;stroke:#d5c5ed;stroke-dasharray:6 4}
-#pair-return-stats,#pair-spread-estimate{white-space:pre-line}
+#pair-spread-estimate{grid-column:1/-1}
 .spread-current-mark{display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:#79cfff;vertical-align:middle}
 #pair-history-plot{display:block;width:100%;margin:6px 0}
 #pair-history-plot [hidden]{visibility:hidden}

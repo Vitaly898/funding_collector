@@ -257,7 +257,7 @@ class OrderLedger:
         self.db.execute('INSERT OR IGNORE INTO budget VALUES (1,?)',(value,));self.db.commit()
         self.budget=budget;self.guard=guard
 
-    def reserve(self, order, nonce, *, monotonic=False):
+    def reserve(self, order, nonce, *, monotonic=False, lighter_dispatch=False):
         try:
             self.db.execute('BEGIN IMMEDIATE')
             budget = getattr(self, 'budget', None)
@@ -279,7 +279,7 @@ class OrderLedger:
             if type(nonce) is not int or nonce < 0:
                 raise Reject('invalid explicit nonce')
             if self.nonce_history is not None:
-                nonce=self.nonce_history.reserve(order.client_id,nonce,monotonic=monotonic)
+                nonce=self.nonce_history.reserve(order.client_id,nonce,monotonic=monotonic,lighter_dispatch=lighter_dispatch)
             request=json.dumps({k:str(v) for k,v in order.__dict__.items()},sort_keys=True)
             self.db.execute('INSERT INTO orders VALUES (?,?,?,?)',(order.client_id,request,nonce,'PENDING'))
             self.db.execute('UPDATE scope SET nonce=? WHERE id=1',(nonce,));self.db.commit()

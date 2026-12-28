@@ -6,6 +6,7 @@ The native signer library is process-global: one dedicated workload per process.
 """
 import asyncio
 import hashlib
+import re
 import threading
 import time
 from decimal import Decimal
@@ -69,6 +70,47 @@ class LighterPrivate:
         if response.code!=200:raise Reject('Core response not successful; no inference of empty data')
         return response
 
+    async def _next_nonce(self):
+        response=self._ok(await self._call(self.signer.tx_api.next_nonce(
+            account_index=int(self.identity.account),api_key_index=self.identity.api_key_index)))
+        return response.nonce
+
+    async def ready_nonce(self):
+        history=getattr(self.ledger,'nonce_history',None)
+        nonce=await self._next_nonce()
+        if history is None or history.lighter_ready(nonce):return nonce
+        # A lost response is not proof of rejection. Look up only the exact
+        # signed transaction; even a matching transaction is not fill proof.
+        pending=history.db.execute("SELECT id,tx_hash,tx_type,phase FROM lighter_dispatch WHERE scope=? AND nonce=? "
+                                   "AND phase IN ('sending','ack')",(history.scope,nonce)).fetchone()
+        if pending and pending[3]=='sending':
+            ident,tx_hash,kind,_=pending
+            try:
+                tx=self._ok(await asyncio.wait_for(self.signer.tx_api.tx(by='hash',value=tx_hash),timeout=3))
+                if (tx.hash,tx.type,tx.account_index,tx.api_key_index,tx.nonce)!=(
+                        tx_hash,kind,int(self.identity.account),self.identity.api_key_index,nonce):
+                    raise Reject('Lighter transaction scope mismatch')
+            except Exception:
+                raise Reject('lighter_nonce_conflict') from None
+            history.lighter_ack(ident)
+        if pending:
+            # A successful send and the nextNonce replica may briefly disagree.
+            # Retry reads only; no transaction is retried or skipped.
+            for delay in (.15,.35):
+                await asyncio.sleep(delay)
+                updated=await asyncio.wait_for(self._next_nonce(),timeout=2)
+                if history.lighter_ready(updated):return updated
+        raise Reject('lighter_nonce_conflict')
+
+    async def _send_signed(self, ident, kind, info, tx_hash):
+        history=self.ledger.nonce_history
+        if history is not None:
+            if not isinstance(tx_hash,str) or not re.fullmatch('[0-9a-f]{80}',tx_hash):
+                raise Reject('invalid signed Lighter transaction hash')
+            history.lighter_sending(ident,tx_hash,kind)
+        self._ok(await self._call(self.signer.tx_api.send_tx(tx_type=kind,tx_info=info)))
+        if history is not None:history.lighter_ack(ident)
+
     async def leverage_state(self,target):
         from .leverage import observation
         raw=self._ok(await self._call(self.accounts.account(by='index',value=self.identity.account,active_only=False)))
@@ -90,18 +132,19 @@ class LighterPrivate:
     async def set_leverage(self,target,mode):
         from uuid import uuid4
         key=self.identity.api_key_index
-        raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),api_key_index=key)))
+        ident='leverage:'+uuid4().hex
+        next_nonce=await self.ready_nonce()
         try:
-            nonce=self.ledger.nonce_history.reserve('leverage:'+uuid4().hex,raw.nonce)
+            nonce=self.ledger.nonce_history.reserve(ident,next_nonce,lighter_dispatch=True)
         except Reject as error:
             if str(error)=='account/key nonce reused or regressed':
                 raise Reject('lighter_nonce_conflict') from None
             raise
         with self._native_lock:
-            kind,info,_,error=self.signer.sign_update_leverage(market_index=self.market.market_id,
+            kind,info,tx_hash,error=self.signer.sign_update_leverage(market_index=self.market.market_id,
                 fraction=-(-10000//target),margin_mode=int(mode=='isolated'),nonce=nonce,api_key_index=key)
         if error or not info:raise Reject('leverage signing failed')
-        self._ok(await self._call(self.signer.tx_api.send_tx(tx_type=kind,tx_info=info)))
+        await self._send_signed(ident,kind,info,tx_hash)
 
     async def positions(self):
         self.authority.require_read(self.identity)
@@ -178,14 +221,22 @@ class LighterPrivate:
             return dict(status=o.status,order_id=o.order_index,filled_base=str(number(o.filled_base_amount)))
 
     async def cancel_maker(self, client_id, order_id):
-        raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),
-                                    api_key_index=self.identity.api_key_index)))
-        nonce=self.ledger.nonce_history.reserve('cancel:'+client_id,raw.nonce)
+        from .stepwise import MAKER_OPEN, maker_terminal
+        # A fill can race the worker's cancellation decision. Recheck the
+        # exact owned order under the writer lock before reserving a nonce.
+        current=await self.order_status(client_id)
+        if str(current.get('order_id'))!=str(order_id):
+            raise Reject('Lighter cancel target unavailable')
+        status=current['status'].lower()
+        if maker_terminal(status) or status=='filled':return
+        if status not in MAKER_OPEN:raise Reject('Lighter cancel target not working')
+        ident='cancel:'+client_id
+        nonce=self.ledger.nonce_history.reserve(ident,await self.ready_nonce(),lighter_dispatch=True)
         with self._native_lock:
-            kind,info,_,error=self.signer.sign_cancel_order(market_index=self.market.market_id,
+            kind,info,tx_hash,error=self.signer.sign_cancel_order(market_index=self.market.market_id,
                 order_index=int(order_id),nonce=nonce,api_key_index=self.identity.api_key_index)
         if error or not info:raise Reject('cancel signing failed')
-        self._ok(await self._call(self.signer.tx_api.send_tx(tx_type=kind,tx_info=info)))
+        await self._send_signed(ident,kind,info,tx_hash)
 
     async def fills(self, order_id):
         from .execution_failure import refusal_stage
@@ -240,16 +291,15 @@ class LighterPrivate:
             if self._order_stream is not None:self._order_stream.track(n)
         # Before any new signature fetch authoritative nextNonce. Never retry a reserved ID.
         with refusal_stage('nonce_request'):
-            raw=self._ok(await self._call(self.signer.tx_api.next_nonce(account_index=int(self.identity.account),
-                                                            api_key_index=self.identity.api_key_index)))
+            next_nonce=await self.ready_nonce()
         with refusal_stage('after_nonce_authority'):
             self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
-        with refusal_stage('reservation'):
-            nonce=self.ledger.reserve(order,raw.nonce)
         with refusal_stage('amount_encoding'):
             base=order.quantity/self.market.size_step;px=order.price/self.market.price_step
             if base!=base.to_integral_value() or px!=px.to_integral_value() or not 0 < px < 2**32 or not 0 < base < 2**63:
                 raise Reject('Core integer price/base units overflow')
+        with refusal_stage('reservation'):
+            nonce=self.ledger.reserve(order,next_nonce,lighter_dispatch=True)
         try:
             self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
             with self._native_lock:
@@ -263,8 +313,7 @@ class LighterPrivate:
                 nonce=nonce,api_key_index=self.identity.api_key_index)
             if error or not tx_info:raise ValueError('signing failed')
             self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
-            raw=await self._call(self.signer.tx_api.send_tx(tx_type=tx_type,tx_info=tx_info))
-            self._ok(raw)
+            await self._send_signed(order.client_id,tx_type,tx_info,tx_hash)
             self.ledger.status(order.client_id,'ACK_ONLY')
             return dict(status='ACK_ONLY',filled_base=None,client_order_index=n,tx_hash=tx_hash)
         except Exception:

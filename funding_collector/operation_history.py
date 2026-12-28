@@ -1,9 +1,10 @@
 """Account/key nonce + wire-ID continuity, independent of operation budgets.
 
-Only high-water marks and duplicate identities cross operations. Archived orders,
+High-water marks, dispatch evidence and duplicate identities cross operations. Archived orders,
 UNKNOWN outcomes, fill proofs and spent grants remain in their original journals.
 A shared reservation commits before the local write-ahead reservation: a crash
-may consume a nonce without sending, but can never make it reusable.
+may consume a nonce without sending. Only an explicitly pre-dispatch Lighter
+reservation can hand the same nonce to a different operation.
 """
 import json
 import hashlib
@@ -46,6 +47,9 @@ class NonceHistory:
             self.db.execute('PRAGMA synchronous=FULL')
             self.db.execute('CREATE TABLE IF NOT EXISTS nonces (scope TEXT PRIMARY KEY, last INTEGER NOT NULL)')
             self.db.execute('CREATE TABLE IF NOT EXISTS reserved (scope TEXT, id TEXT, PRIMARY KEY(scope,id))')
+            self.db.execute('CREATE TABLE IF NOT EXISTS lighter_dispatch (scope TEXT, id TEXT, nonce INTEGER NOT NULL, '
+                            'phase TEXT NOT NULL, tx_hash TEXT, tx_type INTEGER, PRIMARY KEY(scope,id))')
+            self.db.execute('CREATE INDEX IF NOT EXISTS lighter_nonce ON lighter_dispatch(scope,nonce)')
             self.db.execute('CREATE TABLE IF NOT EXISTS client_map (scope TEXT, n INTEGER, id TEXT, PRIMARY KEY(scope,n), UNIQUE(scope,id))')
             # Read old evidence without rebinding or resetting its immutable grant.
             paths=[root/f'signer-{n}'/'orders.sqlite3' for n in (0,1)]
@@ -87,18 +91,47 @@ class NonceHistory:
             if collision is not None and collision!=(ident,):raise Reject('historical wire identity collision')
             self.db.execute('INSERT OR IGNORE INTO client_map VALUES (?,?,?)',(self.scope,n,ident))
 
-    def reserve(self, ident, nonce, *, monotonic=False):
+    def lighter_ready(self, nonce):
+        if type(nonce) is not int or nonce < 0:
+            raise Reject('invalid explicit nonce')
+        last,=self.db.execute('SELECT last FROM nonces WHERE scope=?',(self.scope,)).fetchone()
+        if nonce>last:return True
+        # PREPARED is durable proof that send_tx could not have been called.
+        # Legacy reservations have no dispatch record and are never released.
+        return nonce==last and self.db.execute(
+            "SELECT 1 FROM lighter_dispatch WHERE scope=? AND nonce=? AND phase='prepared'",
+            (self.scope,nonce)).fetchone() is not None
+
+    def reserve(self, ident, nonce, *, monotonic=False, lighter_dispatch=False):
         try:
             self.db.execute('BEGIN IMMEDIATE')
             last=self.db.execute('SELECT last FROM nonces WHERE scope=?',(self.scope,)).fetchone()[0]
-            if not monotonic and nonce<=last:raise Reject('account/key nonce reused or regressed')
+            if not monotonic and nonce<=last and not (lighter_dispatch and self.lighter_ready(nonce)):
+                raise Reject('account/key nonce reused or regressed')
             nonce=max(nonce,last+1) if monotonic else nonce
             if self.db.execute('SELECT 1 FROM reserved WHERE scope=? AND id=?',(self.scope,ident)).fetchone():raise Reject('client identity already consumed by operation')
             self.db.execute('INSERT INTO reserved VALUES (?,?)',(self.scope,ident))
+            if lighter_dispatch:
+                self.db.execute("UPDATE lighter_dispatch SET phase='unsent' WHERE scope=? AND phase='prepared' AND nonce<=?",
+                                (self.scope,nonce))
+                self.db.execute("INSERT INTO lighter_dispatch(scope,id,nonce,phase) VALUES(?,?,?,'prepared')",
+                                (self.scope,ident,nonce))
             self.db.execute('UPDATE nonces SET last=? WHERE scope=?',(nonce,self.scope))
             self.db.commit()
             return nonce
         except BaseException:self.db.rollback();raise
+
+    def lighter_sending(self, ident, tx_hash, tx_type):
+        with self.db:
+            changed=self.db.execute("UPDATE lighter_dispatch SET phase='sending',tx_hash=?,tx_type=? "
+                "WHERE scope=? AND id=? AND phase='prepared' AND nonce=(SELECT last FROM nonces WHERE scope=?)",
+                (tx_hash,tx_type,self.scope,ident,self.scope))
+            if changed.rowcount!=1:raise Reject('Lighter dispatch no longer prepared')
+
+    def lighter_ack(self, ident):
+        with self.db:
+            self.db.execute("UPDATE lighter_dispatch SET phase='ack' WHERE scope=? AND id=? AND phase='sending'",
+                            (self.scope,ident))
 
     def client_index(self,ident):
         try:

@@ -150,6 +150,7 @@ class PointsSeries:
     def _run(self, configs, execute):
         schedule = self.state['schedule']
         phase = 'DONE'
+        failure = {}
         try:
             for n in range(schedule['cycles']):
                 if self.cancel.is_set():
@@ -164,10 +165,12 @@ class PointsSeries:
                 execute(config, True, self.cancel)
                 if n+1 < schedule['cycles']:
                     self._wait('PAUSE', schedule['pause_min'], schedule['pause_max'])
-        except Exception:
+        except Exception as error:
             phase = 'ATTENTION'
+            if isinstance(error, Reject) and error.args == ('lighter_nonce_conflict',):
+                failure['reason'] = 'lighter_nonce_conflict'
         finally:
-            self._update(running=False, deadline=None, phase='STOPPED' if self.cancel.is_set() else phase)
+            self._update(running=False, deadline=None, phase='STOPPED' if self.cancel.is_set() else phase, **failure)
 
     def stop(self, ident=None):
         with self.lock:

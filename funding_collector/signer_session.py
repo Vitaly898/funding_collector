@@ -677,6 +677,9 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                         result=await bridge.portfolio()
                     elif method=='registration' and arg is None:
                         await bridge.registration()
+                        if not read_only and hasattr(bridge,'ready_nonce'):
+                            with transaction_writer(bridge):
+                                await bridge.ready_nonce()
                         result=True
                     elif method=='account_fees' and arg is None:
                         from .entry_cost_policy import read_fees
@@ -732,7 +735,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                     except Exception as invalidation_error:
                         error=invalidation_error
                     failure=exception_failure(error) if method in ('submit','order_status','fills','registration','positions') else None
-                    if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
+                    if method in ('registration','apply_leverage') and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                         _send(conn,dict(ok=False,code='lighter_nonce_conflict'))
                         continue
                     if method=='cancel_maker' and isinstance(error, _ExitCancelUnconfirmed):
@@ -1139,7 +1142,7 @@ class SignerSession:
                 if response.get('ok') is not True:
                     if method=='cancel_maker' and response==dict(ok=False,code='exit_cancel_unconfirmed'):
                         raise _ExitCancelUnconfirmed()
-                    if method=='apply_leverage' and response==dict(ok=False,code='lighter_nonce_conflict'):
+                    if method in ('registration','apply_leverage') and response==dict(ok=False,code='lighter_nonce_conflict'):
                         raise Reject('lighter_nonce_conflict')
                     if method in ('submit','order_status','fills','registration','positions') and type(response) is dict and set(response)=={'ok','failure'} and response['ok'] is False:
                         failure=validate_failure(response['failure'])
@@ -1174,7 +1177,7 @@ class SignerSession:
                 if isinstance(error, (UnsentMakerQuoteMoved, _ExitCancelUnconfirmed)):raise
                 if not retryable_order_read(method, exception_failure(error)):
                     self.close()
-                if method=='apply_leverage' and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
+                if method in ('registration','apply_leverage') and isinstance(error,Reject) and error.args==('lighter_nonce_conflict',):
                     raise
                 failure=exception_failure(error) if method in ('submit','order_status','fills','registration','positions') else None
                 if method in ('submit','order_status','fills'):

@@ -50,7 +50,6 @@ def main():
     history = []
     errors = []
     unavailable = False
-    quote_age = 0
 
     def offline(route):
         url = urlsplit(route.request.url)
@@ -74,8 +73,7 @@ def main():
                 return route.fulfill(status=409, json={})
             return route.continue_()
         elif path == '/api/live/quote':
-            data = dict(funding_net_bps_hr='2.5', funding_observed_at=time.time() - quote_age,
-                        observed_at=time.time(), max_age_seconds=60,
+            data = dict(observed_at=time.time(), max_age_seconds=60,
                         sizing=dict(status='ready'))
         elif path == '/api/live/price':
             return route.fulfill(status=409, json={})
@@ -102,7 +100,7 @@ def main():
             search.press('Enter')
         expect(page.locator('#pair-history-chart')).to_be_visible()
         expect(page.locator('#pair-history-legend')).to_contain_text('UTC')
-        expect(page.locator('#pair-history-summary')).to_contain_text('28 дн.')
+        expect(page.locator('#pair-history-summary, #pair-return-stats')).to_have_count(0)
         expect(page.locator('#auto-spread-status')).to_contain_text('Недостаточно свежей истории')
         page.locator('[data-history-days="7"]').click()
         expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
@@ -119,20 +117,20 @@ def main():
         volume = page.locator('[name=notional_usd]')
         estimate = page.locator('#pair-spread-estimate')
         assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
-        entry.fill('0.2')
         volume.fill('1000')
-        page.locator('.strategy-extra > summary').click()
-        page.locator('#quote').click()
-        expect(estimate).to_contain_text('+26,00')
+        expect(estimate).to_contain_text('1,80')
+        entry.fill('0.2')
+        expect(estimate).to_contain_text('2,00')
         volume.fill('500')
-        expect(estimate).to_contain_text('+13,00')
+        expect(estimate).to_contain_text('1,00')
         exit_target.fill('0.4')
         expect(page.locator('#auto-spread-targets')).not_to_be_checked()
-        expect(estimate).to_contain_text('+11,00')
+        expect(estimate).to_contain_text('1,00')
         for days in [7, 1]:
             page.locator(f'[data-history-days="{days}"]').click()
-            expect(page.locator('#pair-history-summary')).to_contain_text(f'{days} дн.')
-        expect(page.locator('#pair-return-stats')).to_contain_text('Недостаточно данных')
+            expect(page.locator(f'[data-history-days="{days}"]')).to_have_attribute('aria-pressed','true')
+            expect(page.locator('#pair-history-chart')).to_be_visible()
+            expect(page.locator('#pair-history-status')).to_have_text('')
         slider = page.locator('#pair-spread-slider')
         slider.focus()
         slider.press('ArrowUp')
@@ -152,7 +150,7 @@ def main():
         assert not exit_target.evaluate("el=>el.checkValidity()")
         exit_target.fill('')
         expect(page.locator('#pair-exit-slider')).to_be_hidden()
-        expect(estimate).to_contain_text('Сценарий до комиссий: нет данных')
+        expect(estimate).to_contain_text('Разница при спреде входа')
         assert not exit_target.evaluate("el=>el.checkValidity()")
         unavailable = True
         exit_target.fill('0')
@@ -163,10 +161,8 @@ def main():
         expect(exit_target).to_be_editable()
         assert history[-1]['history_entry_pct'] == entry.input_value()
         assert history[-1]['history_exit_pct'] == '0'
-        quote_age = 120
-        page.locator('#quote').click()
-        expect(estimate).to_contain_text('Фандинг за 4 дня при сохранении текущих ставок: нет данных')
-        expect(estimate).to_contain_text('Сценарий до комиссий: нет данных')
+        entry.fill('0.2')
+        expect(estimate).to_contain_text('1,00')
         unavailable = False
         strategies.append(dict(id='saved', status='ENTRY_FINISHED', analytics={},
                                intent=dict(id='saved', side='buy', quantity='1', stepwise=dict(

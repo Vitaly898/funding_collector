@@ -2,18 +2,14 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
-const {targetScenario,bindSpreadTarget}=require('../funding_collector/live_ui/app.js');
+const {spreadDollars,bindSpreadTarget}=require('../funding_collector/live_ui/app.js');
 
-test('four days at the observed signed hourly rate; missing data is not zero',()=>{
- assert.deepEqual(targetScenario('1000','0.20','0','2.5'),{price:2,funding:24,total:26});
- assert.deepEqual(targetScenario('500','0','0.2','-2.5'),{price:-1,funding:-12,total:-13});
- assert.deepEqual(targetScenario('500','0','0.2',null),{price:-1,funding:null,total:null});
- assert.deepEqual(targetScenario('500','0','0.2','0'),{price:-1,funding:0,total:-1});
- assert.equal(targetScenario('1000','0','0','1E-7').funding,0.00000096);
- for(const bad of ['',null,'100','-100','101']){
-  assert.equal(targetScenario('500',bad,'0','2').price,null);
-  assert.equal(targetScenario('500','0',bad,'2').total,null);
- }
+test('selected entry spread on one leg of notional, independent of funding and exit',()=>{
+ assert.equal(spreadDollars('300','0.20'),0.6);
+ assert.equal(spreadDollars('500','-0.2'),-1);
+ assert.equal(spreadDollars('500','0'),0);
+ for(const bad of ['',null,'100','-100','101'])assert.equal(spreadDollars('500',bad),null);
+ assert.equal(spreadDollars('','1'),null);
 });
 
 test('target handles update the named form input and emit its input event',()=>{
