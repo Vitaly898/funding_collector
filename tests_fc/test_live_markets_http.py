@@ -84,3 +84,33 @@ def test_retry_a_temporary_failure_only_on_the_affected_venue(tmp_path, monkeypa
         assert calls == {spread_history.HL: 2, 'lighter-core-mainnet': 1}
     finally:
         history.close()
+
+
+def test_evedex_and_lighter_chart_uses_trade_closes_across_page_boundaries(monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    start = 1800000
+    end = start + 1001 * 900
+    directory = SimpleNamespace(venue=lambda _: {'markets': [
+        {'symbol': 'SOL', 'asset_id': 2, 'supported': True}]})
+
+    def request_page(url, *, params=None, bearer=None):
+        if url.endswith('/auth'):
+            return {'accessToken': 'guest'}
+        if url.endswith('/history/SOLUSD/list'):
+            assert bearer == 'guest' and params['group'] == '15m' and params['fillingGaps'] == 'false'
+            first = int(datetime.fromisoformat(params['after']).timestamp())
+            stop = int(datetime.fromisoformat(params['before']).timestamp()) + 1
+            assert (stop-first)//900 == params['limit'] <= 1000
+            return [[t*1000, 100, 105, 115, 98, 50, int(t != start)] for t in range(first, stop, 900)]
+        assert url.endswith('/candles') and params['market_id'] == 2 and bearer is None
+        assert params['count_back'] <= 500
+        return {'code': 200, 'r': '15m', 'c': [{'t': t, 'c': 106} for t in range(
+            params['start_timestamp'], params['end_timestamp']+1, 900000)]}
+
+    monkeypatch.setattr(spread_history, '_request', request_page)
+    for venue, symbol, first, close in [(spread_history.EVEDEX, 'SOLUSD', start+900, 105),
+                                        ('lighter-rh-mainnet', 'SOL', start, 106)]:
+        rows = spread_history._candles(directory, venue, symbol, start, end)
+        assert rows == [(t*1000, close) for t in range(first, end, 900)]

@@ -1,6 +1,7 @@
 """Public trade candles and aligned 15-minute closing spreads."""
 from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
 from http.client import IncompleteRead
 import json
 import math
@@ -15,13 +16,14 @@ from .aster import BASE_URL as ASTER_URL
 from .domain import Reject, number
 from .entropy import INFO_URL
 from .extended import BASE_URL as EXTENDED_URL
-from .live_markets import ASTER, ENT, EXT, HL, LIGHTER, SUPPORTED, MarketDirectory
+from .live_markets import ASTER, ENT, EVEDEX, EXT, HL, LIGHTER, SUPPORTED, MarketDirectory
 from .public import DEPLOYMENTS, NoRedirect
 from .spread_analysis import INTERVAL_SECONDS, analysis_parameters, analyze_spread
 
 LOOKBACK_SECONDS = 28 * 86400
 MAX_POINTS = 10_000
 MAX_BYTES = 1_000_000
+EVEDEX_MARKET_DATA = 'https://market-data-api.evedex.com/api'
 
 
 def validate_scope(primary, hedge, primary_symbol, hedge_symbol, side):
@@ -68,11 +70,13 @@ def read_spread_history(root, primary, hedge, primary_symbol, hedge_symbol, side
     return payload
 
 
-def _request(url, *, params=None, payload=None):
+def _request(url, *, params=None, payload=None, bearer=None):
     if params:
         url += '?' + urlencode(params)
     body = None if payload is None else json.dumps(payload).encode()
     headers = {'User-Agent': 'funding-collector-read-only/0.1', 'Content-Type': 'application/json'}
+    if bearer is not None:
+        headers['Authorization'] = 'Bearer ' + bearer
     opener = build_opener(NoRedirect())
     with opener.open(Request(url, data=body, headers=headers), timeout=10) as response:
         data = response.read(4_000_001)
@@ -82,6 +86,20 @@ def _request(url, *, params=None, payload=None):
 
 
 def _candles(directory, venue, symbol, start, end):
+    if venue == EVEDEX:
+        # The exchange chart obtains a guest token without an account or trading key.
+        token = _request(EVEDEX_MARKET_DATA + '/auth')['accessToken']
+        url = EVEDEX_MARKET_DATA + '/history/' + quote(symbol, safe='') + '/list'
+        candles = []
+        for cursor in range(start, end, 1000 * INTERVAL_SECONDS):
+            stop = min(end, cursor + 1000 * INTERVAL_SECONDS)
+            data = _request(url, bearer=token, params={
+                'group': '15m', 'after': datetime.fromtimestamp(cursor, timezone.utc).isoformat(),
+                'before': datetime.fromtimestamp(stop - 1, timezone.utc).isoformat(),
+                'limit': (stop - cursor) // INTERVAL_SECONDS, 'fillingGaps': 'false'})
+            # Wire order: opening timestamp, open, close, high, low, quote volume, base volume.
+            candles.extend((row[0], row[2]) for row in data if number(row[6]) > 0)
+        return candles
     if venue in (HL, ENT):
         rows = _request(INFO_URL, payload={'type': 'candleSnapshot', 'req': {
             'coin': symbol, 'interval': '15m', 'startTime': start * 1000, 'endTime': end * 1000 - 1}})
@@ -93,12 +111,17 @@ def _candles(directory, venue, symbol, start, end):
         listings = directory.venue(venue)['markets']
         market, = (row for row in listings if row['symbol'] == symbol and row['supported'])
         url = DEPLOYMENTS[LIGHTER[venue]].base_url + '/candles'
-        data = _request(url, params={
-            'market_id': market['asset_id'], 'resolution': '15m', 'start_timestamp': start * 1000,
-            'end_timestamp': end * 1000, 'count_back': (end - start) // INTERVAL_SECONDS})
-        if data['code'] != 200 or data['r'] != '15m':
-            raise ValueError('unexpected Lighter candle scope')
-        return [(row['t'], row['c']) for row in data['c']]
+        candles = []
+        for cursor in range(start, end, 500 * INTERVAL_SECONDS):
+            stop = min(end, cursor + 500 * INTERVAL_SECONDS)
+            data = _request(url, params={
+                'market_id': market['asset_id'], 'resolution': '15m', 'start_timestamp': cursor * 1000,
+                'end_timestamp': stop * 1000 - 1, 'count_back': (stop - cursor) // INTERVAL_SECONDS})
+            if data['code'] != 200 or data['r'] != '15m':
+                raise ValueError('unexpected Lighter candle scope')
+            candles.extend((row['t'], row['c']) for row in data['c']
+                           if cursor * 1000 <= row['t'] < stop * 1000)
+        return candles
     if venue == ASTER:
         candles = []
         batch = 1500 * INTERVAL_SECONDS
