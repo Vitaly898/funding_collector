@@ -155,7 +155,7 @@ class StepwiseWorker(Worker):
             'PRIMARY_PENDING': self._observe_primary,
             'HEDGE_PENDING': self._observe_hedge,
         }
-        tracks_hedge_attempts = ('min_spread_bps' not in state or 'exit_target_bps' in state
+        tracks_hedge_attempts = ('min_spread_bps' not in state or 'exit_target_bps' in state or 'market_close_slot' in state
                                  or points_mode(state['intent']['stepwise']))
         try:
             if ('entry_deadline' not in state and 'min_spread_bps' not in state
@@ -263,7 +263,7 @@ class StepwiseWorker(Worker):
                 return
             self._save(state,'maker_requote_before_send')
         except Exception as error:
-            if (label != 'primary' or not ('entry_deadline' in self._parent or 'exit_deadline' in self._parent)
+            if (label != 'primary' or not ('entry_deadline' in self._parent or 'exit_deadline' in self._parent or child.get('market_close'))
                     or child['phase'] != 'PRIMARY_PENDING' or not submission_response_lost(error)):
                 raise
             child['orders'][label]['status'] = 'UNKNOWN'

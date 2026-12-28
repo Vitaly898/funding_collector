@@ -173,7 +173,9 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
             public=(public_factory or EvedexLivePublic)(spec.artifacts)
             market=evedex_snapshot(public,spec)[0]
             leverage=(spec.stepwise or {}).get('policy',{}).get('leverage',1)
-            bridge=EvedexPrivate(identity,secret,market,authority,spec.journal,leverage)
+            grant = spec.stepwise or {}
+            bridge=EvedexPrivate(identity,secret,market,authority,spec.journal,grant.get('close_leverage', leverage),
+                                 native_close=spec.allow_close and 'market_close_slot' in grant)
         elif identity.deployment=='aster-mainnet':
             from .aster import AsterPublicAdapter
             from .live_aster import AsterPrivate

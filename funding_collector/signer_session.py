@@ -72,6 +72,13 @@ class SessionSpec:
         elif self.fee_rate_cap is not None:
             raise Reject('fee rate cap only supported for Extended')
         grant = self.stepwise
+        if grant and 'market_close_slot' in grant:
+            slot = grant['market_close_slot']
+            if (not self.allow_close or type(slot) is not int or slot not in (0, 1)
+                    or grant['scope'][slot]['identity']['deployment'] != 'evedex-arbitrum-one'
+                    or grant['exit_spread'] is not None or any(k in grant for k in
+                    ('exit_target_bps', 'exit_deadline', 'entry_basis', 'staged_exit'))):
+                raise Reject('invalid native market close grant')
         if grant and points_mode(grant.get('policy')) and 'exit_spread' in grant:
             if (not self.allow_close or grant['exit_spread'] is not None
                     or any(k in grant for k in ('exit_target_bps', 'exit_deadline', 'entry_basis', 'staged_exit'))):
@@ -588,8 +595,10 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
             supports_target_exit = (getattr(bridge, 'supports_target_exit', False) is True
                                     and all(callable(getattr(bridge, method, None)) for method in
                                             ('submit', 'cancel_maker', 'order_status', 'fills', 'positions')))
+            native_exit = (spec.identity.deployment == 'evedex-arbitrum-one' and 'market_close_slot' in (spec.stepwise or {})
+                           and getattr(bridge, 'supports_native_close', False) is True)
             _send(conn,dict(ok=True,market=dict(symbol=m.symbol,market_id=m.market_id,size_step=str(m.size_step)),
-                            supports_target_exit=supports_target_exit))
+                            supports_target_exit=supports_target_exit, supports_native_close=native_exit))
             while until is None or time.monotonic()<until:
                 request=_receive(conn)
                 method, arg = None, None
@@ -601,7 +610,7 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                     if read_only and method not in ('positions','open_orders','registration','account_fees','leverage_state','portfolio'):
                         raise Reject('read-only signer forbids execution')
                     if method=='submit':
-                        if reconciled_exit(spec.stepwise) and not supports_target_exit:
+                        if reconciled_exit(spec.stepwise) and not (supports_target_exit or native_exit):
                             raise Reject('exit_adapter_unsupported')
                         if not leverage_ready:raise Reject('market leverage not verified')
                         if not isinstance(arg,dict) or set(arg)!=set(Order.__dataclass_fields__):raise Reject('typed order required')
@@ -1050,6 +1059,7 @@ class SignerSession:
         self.identity=spec.identity;self.authority=spec.authority()
         self.factory=factory;self._process=None;self._conn=None;self._timer=None
         self.supports_target_exit=False
+        self.supports_native_close=False
         self._rpc_lock=threading.Lock()
         self.wake_event=None
     def __repr__(self):return '<SignerSession credentials=REDACTED>'
@@ -1095,6 +1105,7 @@ class SignerSession:
             if response.get('ok') is not True:raise Reject('signer startup refused')
             self.market=SimpleNamespace(**response['market']);self.market.size_step=number(self.market.size_step,True)
             self.supports_target_exit=response.get('supports_target_exit') is True
+            self.supports_native_close=response.get('supports_native_close') is True
             if not read_only:
                 if operation:self.authority.arm_operation(confirmation)
                 else:self.authority.arm(confirmation,lifetime=max(1,int(until-time.monotonic())))
@@ -1104,6 +1115,7 @@ class SignerSession:
     def close(self):
         self.authority.lock()
         self.supports_target_exit=False
+        self.supports_native_close=False
         if self._timer:self._timer.cancel();self._timer=None
         p=self._process
         if p is not None:

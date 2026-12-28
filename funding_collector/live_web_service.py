@@ -19,7 +19,7 @@ from .stepwise import points_mode, reconciled_exit
 WARNING = 'possible_remaining_exposure: lock does not cancel orders or flatten positions'
 STOPPED_STATES = {'UNKNOWN', 'ATTENTION', 'COMPLETED_CONFIRMED', 'DONE', 'ENTRY_PAUSED', 'ENTRY_FINISHED'}
 OMITTED = object()
-EXIT_TERMS = ('exit_target_bps', 'exit_deadline', 'staged_exit', 'exit_ioc_retry', 'entry_basis')
+EXIT_TERMS = ('exit_target_bps', 'exit_deadline', 'staged_exit', 'exit_ioc_retry', 'entry_basis', 'market_close_slot')
 
 
 def strategy_analytics(state):
@@ -227,6 +227,8 @@ class LiveService:
             result['exit_mode'] = ('points' if points_mode(s['intent'].get('stepwise')) else
                                    'target_spread' if 'exit_target_bps' in s else
                                    'round_trip' if 'entry_basis' in s else 'min_spread')
+            if 'market_close_slot' in s:
+                result.update(exit_mode='evedex_market', market_close_slot=s['market_close_slot'])
             if 'exit_target_bps' in s:
                 from .domain import exact_sum
                 result.update(exit_target_bps=s['exit_target_bps'], exit_deadline=s['exit_deadline'])
@@ -929,18 +931,19 @@ class LiveService:
         started = time.time() if _command_started_at is None else _command_started_at
         target = target_spread_bps is not OMITTED
         spread = target_spread_bps if target else min_spread_bps
-        points = exit_mode == 'points' and all(v is OMITTED for v in (spread, round_trip, staged_exit))
-        if (confirmed is not True or (not points and (exit_mode is not OMITTED or not isinstance(spread, str)))
+        no_spread = exit_mode in ('points', 'evedex_market') and all(v is OMITTED for v in (spread, round_trip, staged_exit))
+        if (confirmed is not True or (not no_spread and (exit_mode is not OMITTED or not isinstance(spread, str)))
                 or target and any(v is not OMITTED for v in (min_spread_bps, round_trip, staged_exit))
                 or any(v is not OMITTED and type(v) is not bool for v in (round_trip, staged_exit))):
             with self._meta:
                 if self._runtime_ready(authority_id):self._clear_runtime()
             raise Reject('explicit exit confirmation required')
-        return self._checked_operation(strategy_id,authority_id,epoch,start=True,exit_spread=None if points else spread,
+        return self._checked_operation(strategy_id,authority_id,epoch,start=True,exit_spread=None if no_spread else spread,
+                                       native_market=exit_mode == 'evedex_market',
                                        target_deadline=started + 3600 if target else None,
                                        round_trip=round_trip is True,staged_exit=staged_exit is True)
 
-    def _checked_operation(self,strategy_id,authority_id,epoch,*,start,exit_spread=OMITTED,round_trip=False,staged_exit=False,entry_attempt=None,target_deadline=None):
+    def _checked_operation(self,strategy_id,authority_id,epoch,*,start,exit_spread=OMITTED,round_trip=False,staged_exit=False,entry_attempt=None,target_deadline=None,native_market=False):
         from .signer_session import ACK
         passwords=[]
         try:
@@ -948,7 +951,7 @@ class LiveService:
             with self._meta:
                 if self._running:raise Reject('strategy_running')
                 if not isinstance(strategy_id,str) or not self._config or strategy_id!=self._config.intent['id']:raise Reject('strategy_mismatch')
-                if exit_spread is not OMITTED and any(s.identity.deployment=='evedex-arbitrum-one' for s in self._config.specs):
+                if exit_spread is not OMITTED and native_market != any(s.identity.deployment=='evedex-arbitrum-one' for s in self._config.specs):
                     raise Reject('exit_adapter_unsupported')
                 if start and exit_spread is OMITTED and entry_attempt is None and (self._state or {}).get('status') in ('ENTRY_PAUSED','ENTRY_FINISHED'):
                     raise Reject('task_locked')
@@ -970,6 +973,8 @@ class LiveService:
             options = {} if exit_spread is OMITTED else dict(exit_spread=exit_spread,round_trip=round_trip,staged_exit=staged_exit)
             if target_deadline is not None:
                 options['target_deadline'] = target_deadline
+            if native_market:
+                options['native_market'] = True
             if entry_attempt is not None:
                 options['entry_attempt'] = entry_attempt
             self.start(passwords,ACK,expected_config_digest=digest,expected_epoch=epoch,
@@ -983,7 +988,7 @@ class LiveService:
             with self._meta:self._clear_runtime()
 
     @lifecycle(refused='start_refused')
-    def start(self,passphrases,confirmation,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None,exit_spread=OMITTED,round_trip=False,staged_exit=False,entry_attempt=None,target_deadline=None):
+    def start(self,passphrases,confirmation,*,expected_config_digest=None,expected_epoch=None,expected_runtime=None,exit_spread=OMITTED,round_trip=False,staged_exit=False,entry_attempt=None,target_deadline=None,native_market=False):
         from .signer_session import ACK
         import time
         epoch=self._begin()
@@ -1013,7 +1018,7 @@ class LiveService:
                         raise Reject('task_locked')
                     target_deadline = previous['exit_deadline']
                 closing=exit_config(self._config,self._root,self._state,exit_spread,round_trip=round_trip,
-                                    staged_exit=staged_exit,
+                                    staged_exit=staged_exit, native_market=native_market,
                                     exit_target_bps=exit_spread if target_deadline is not None else None,
                                     exit_deadline=target_deadline,
                                     exit_ioc_retry=not bound or bool(previous.get('exit_ioc_retry')))
@@ -1071,7 +1076,10 @@ class LiveService:
         from .signer_session import ACK
         async def run():
             if closing and reconciled_exit(closing.specs[0].stepwise):
-                supported = len(sessions) == 2 and all(getattr(s, 'supports_target_exit', False) is True for s in sessions)
+                slot = closing.specs[0].stepwise.get('market_close_slot')
+                supported = len(sessions) == 2 and all(
+                    getattr(s, 'supports_native_close' if i == slot else 'supports_target_exit', False) is True
+                    for i, s in enumerate(sessions))
                 with self._meta:
                     self._backend_fence(epoch)
                     self._persist_exit_command(closing, unsupported=not supported)

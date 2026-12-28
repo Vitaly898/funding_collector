@@ -107,8 +107,8 @@ class Handler(BaseHTTPRequestHandler):
                 if name == 'launch_exit':
                     data = self.body(fields, ('exit_mode', 'target_spread_bps', 'min_spread_bps', 'round_trip', 'staged_exit'))
                     if 'exit_mode' in data:
-                        if set(data) != fields | {'exit_mode'} or data['exit_mode'] != 'points':
-                            raise ValueError('invalid points exit')
+                        if set(data) != fields | {'exit_mode'} or data['exit_mode'] not in ('points', 'evedex_market'):
+                            raise ValueError('invalid exit mode')
                     elif 'target_spread_bps' in data:
                         if set(data) != fields | {'target_spread_bps'} or not isinstance(data['target_spread_bps'], str):
                             raise ValueError('invalid target exit')

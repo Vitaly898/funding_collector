@@ -84,6 +84,19 @@ test('delete shares target/session fence, unknown credentials block launch, runn
  flow.update(d.row);flow.open('a');const pending=flow.submit();assert.deepEqual(d.calls[0],{name:'delete-strategy',body:{strategy_id:'a',confirmed:true}});d.resolve({strategies:[]});await pending;assert.equal(d.renders.length,1);
  flow.update({...d.row,running:true});flow.open('b');assert.equal(d.dialog.open,false);
 });
+test('EVEDEX market close needs explicit submission and carries no spread target',async()=>{
+ const f=fixture(),field=Object.assign(new EventTarget(),{value:'0.3'});
+ const flow=UI.createLaunchFlow({client:f.client,dialog:f.dialog,submit:f.submit,message:f.message,cancel:f.cancel,
+  exitTarget:field,action:'launch-exit',onResult:()=>{}});
+ flow.update({...f.row,strategies:[{id:'a',legs:[{deployment:'lighter-core-mainnet'},{deployment:'evedex-arbitrum-one'}]}],
+  state:{status:'COMPLETED_CONFIRMED',intent:{id:'a',stepwise:{mode:'DN_PRIVATE_INDEPENDENT_V1'}}}});
+ flow.open('a');
+ assert.equal(field.disabled,true);
+ assert.equal(f.calls.length,0);
+ const pending=flow.submit();
+ assert.deepEqual(f.calls,[{name:'launch-exit',body:{strategy_id:'a',confirmed:true,exit_mode:'evedex_market'}}]);
+ f.resolve(f.row);await pending;
+});
 test('runtime binds new dialogs and unlock while deleting old page handlers',()=>{
  const code=fs.readFileSync('funding_collector/live_ui/app.js','utf8');
  assert.doesNotMatch(code,/strategy-detail|back-strategies|Лайв · открыть детали|\['check','start'\]/);

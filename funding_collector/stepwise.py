@@ -60,7 +60,7 @@ def points_mode(policy):
 
 def reconciled_exit(grant):
     """Exit grants with authenticated per-attempt IOC settlement."""
-    return bool(grant and ('exit_target_bps' in grant or
+    return bool(grant and ('exit_target_bps' in grant or 'market_close_slot' in grant or
                 ('exit_spread' in grant and points_mode(grant.get('policy')))))
 
 

@@ -23,6 +23,10 @@ const liveErrors={
 };
  function liveErrorText(error){return liveErrors[error.message]||(error.message==='RATE_LIMITED'?'Слишком часто. Подождите минуту.':'Операция отклонена. Обновите статус и проверьте подключения.');}
  function strategyRun(row,id){return row.strategy_runs?.[id]??row;}
+ function evedexPair(row,id){
+  const legs=row.strategies?.find(strategy=>strategy.id===id)?.legs??strategyRun(row,id).connections;
+  return Boolean(legs?.some(leg=>(leg?.deployment??leg?.identity?.deployment)==='evedex-arbitrum-one'));
+ }
  function canExit(row,id){
   const s=strategyRun(row,id).state;
  return s?.intent?.id===id&&s.status==='COMPLETED_CONFIRMED'&&s.intent.stepwise?.mode==='DN_PRIVATE_INDEPENDENT_V1'
@@ -103,6 +107,7 @@ function createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onR
   &&(!launch||!['ENTRY_PAUSED','ENTRY_FINISHED'].includes(strategyRun(row,id).state?.status));
   const ready=()=>{const vaults=strategyRun(row,target).vaults;return vaults?.length===2&&vaults.every(v=>v?.automatic_ready===true);};
  function closingTerms(state){
+  if(evedexPair(row,target))return {exit_mode:'evedex_market'};
   return pointsMode(state?.intent?.stepwise)?{exit_mode:'points'}:
    exitParameters(exitTarget.value,state?.exit,legacyMinimum?.value,legacyScope?.value);
  }
@@ -114,14 +119,14 @@ function createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onR
    submit.disabled=pending||!target||!known(target)||strategyRun(row,target).running===true||locked||(launch&&!checkbox.checked);
   if(exit){
    const previous=strategyRun(row,target).state?.exit;
-    cancel.disabled=pending;exitTarget.disabled=pending||Boolean(previous)||pointsMode(strategyRun(row,target).state?.intent?.stepwise);
+    cancel.disabled=pending;exitTarget.disabled=pending||Boolean(previous)||evedexPair(row,target)||pointsMode(strategyRun(row,target).state?.intent?.stepwise);
    if(legacyMinimum)legacyMinimum.disabled=pending||!previous?.legacy_exit_unbound;
    if(legacyScope)legacyScope.disabled=pending||!previous?.legacy_exit_unbound;
     if(!closingTerms(strategyRun(row,target).state))submit.disabled=true;
   }
  }
  function reset(){serial++;target=null;pending=false;if(checkbox)checkbox.checked=false;message.textContent='';if(dialog.open)dialog.close();sync();onPending(false);}
-  function open(id){if(pending||!known(id)||strategyRun(row,id).running===true)return;reset();target=id;dialog.showModal();onOpen?.(strategyRun(row,id).state);sync();}
+  function open(id){if(pending||!known(id)||strategyRun(row,id).running===true)return;reset();target=id;dialog.showModal();onOpen?.(strategyRun(row,id).state,evedexPair(row,id));sync();}
   function update(value){
    const previous=strategyRun(row,target).state?.exit;
    row=value;
@@ -885,18 +890,19 @@ const legacyMinimum=$('exit-legacy-minimum'),legacyScope=$('exit-legacy-scope');
 const exitFlow=createLaunchFlow({
  client,dialog:exitDialog,submit:$('confirm-exit'),message:$('exit-message'),cancel:$('cancel-exit'),
  action:'launch-exit',onResult:render,exitTarget,legacyMinimum,legacyScope,
- onOpen(state){
+ onOpen(state,nativeMarket){
   const {intent,exit}=state;
   exitDialog.dataset.strategy=intent.id;
   exitTarget.value=shiftDecimal(exit?.exit_target_bps??intent.stepwise.exit_target_bps??'0',-2);
   const points=pointsMode(intent.stepwise);
-  $('exit-options').hidden=points||Boolean(exit);
+  $('exit-options').hidden=nativeMarket||points||Boolean(exit);
   $('exit-legacy-options').hidden=!exit?.legacy_exit_unbound;
   legacyMinimum.value='';legacyScope.value='';
-  $('exit-title').textContent=exit?'Продолжить закрытие':'Выйти из стратегии';
+  $('exit-title').textContent=nativeMarket?'Закрыть пару по рынку':exit?'Продолжить закрытие':'Выйти из стратегии';
   const quantities=`Объём на каждой ноге: ${state.accepted_quantity??intent.quantity} · шаг не более ${intent.stepwise.per_order_step}.`;
   $('exit-inventory').textContent=exit?`${quantities} Уже закрыто: ${exit.primary_filled} / ${exit.hedge_filled}.`:quantities;
-  $('exit-threshold').textContent=points?'Без ожидания спреда: лимитка на первой бирже, закрытие исполненного объёма по рынку на второй.':exit?.legacy_exit_unbound?'Укажите исходные параметры команды. Биржевые заявки разрешены только при совпадении с сохранёнными разрешениями.':exitThresholdText(exitParameters(exitTarget.value,exit));
+  $('exit-threshold').textContent=nativeMarket?'Сначала EVEDEX закрывает объём стратегии по рынку без лимита цены. После подтверждённых сделок бот закрывает тот же объём на второй бирже. Цель спреда не применяется.':points?'Без ожидания спреда: лимитка на первой бирже, закрытие исполненного объёма по рынку на второй.':exit?.legacy_exit_unbound?'Укажите исходные параметры команды. Биржевые заявки разрешены только при совпадении с сохранёнными разрешениями.':exitThresholdText(exitParameters(exitTarget.value,exit));
+  $('exit-maker-note').hidden=nativeMarket;
   $('exit-estimate').textContent='Оценка по стаканам появится при наличии свежих цен.';
   paintPositionQuote();
  }
@@ -1360,7 +1366,7 @@ function labelLegs(){
   $('evedex-note').hidden=!manualOnly;
   $('points-auto').disabled=!points||manualOnly;
   $('points-auto').hidden=!points||manualOnly;
-  targetFields.exit_mode.options[0].textContent=manualOnly?'Вручную на биржах':'По моей команде';
+  targetFields.exit_mode.options[0].textContent=manualOnly?'По моей команде: по рынку':'По моей команде';
   if(manualOnly&&targetFields.exit_mode.value==='cycles'){
    targetFields.exit_mode.value='manual';updatePointsSchedule();
   }
@@ -2140,11 +2146,9 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
     if(exit.entry_basis&&exit.status!=='COMPLETED_CONFIRMED')progress.textContent+=` · порог вход + выход: ${spreadPercent(exit.active_min_spread_bps??exit.min_spread_bps)}`;
     card.append(progress);
    }
-    if(run.connections?.some(id=>id?.deployment==='evedex-arbitrum-one')){
-     cardText(card,'p','Выход из этой пары — вручную на обеих биржах.');
-    }else if(!managed&&!run.running&&canExit(row,strategy.id)){
+    if(!managed&&!run.running&&canExit(row,strategy.id)){
      const button=document.createElement('button');
-     button.textContent=exit?'Продолжить закрытие':run.state.funding_monitor?.warnings?.length?'Начать выход':'Выйти из стратегии';button.type='button';
+     button.textContent=exit?'Продолжить закрытие':evedexPair(row,strategy.id)?'Закрыть пару по рынку':run.state.funding_monitor?.warnings?.length?'Начать выход':'Выйти из стратегии';button.type='button';
      button.addEventListener('click',()=>{clearSecrets();exitFlow.open(strategy.id);});
      actions.append(button);
    }

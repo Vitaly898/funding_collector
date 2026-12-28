@@ -28,9 +28,15 @@ def main():
     strategy = dict(id=intent['id'], legs=legs, intent=intent, status=state['status'], analytics=state['analytics'])
     settled = None
     errors = []
+    closes = []
 
     def offline(route):
         url = urlsplit(route.request.url)
+        if (url.hostname == 'card.test' and url.path == '/api/live/launch-exit'
+                and route.request.method == 'POST'):
+            closes.append(route.request.post_data_json)
+            return route.fulfill(json=dict(mode='LIVE', strategies=[strategy], state=state, running=False,
+                                           vaults=[dict(automatic_ready=True)] * 2))
         if route.request.method != 'GET' or url.hostname != 'card.test':
             errors.append(route.request.url)
             return route.abort()
@@ -43,6 +49,8 @@ def main():
                                            vaults=[dict(automatic_ready=True)] * 2))
         if url.path == '/api/live/position-funding':
             return route.fulfill(json=dict(id='holding', funding_usdc=settled))
+        if url.path == '/api/live/points-cost':
+            return route.fulfill(json=dict(series=dict(closed=0)))
         if url.path == '/api/live/price':
             return route.fulfill(status=409, json={})
         errors.append(url.path)
@@ -115,6 +123,15 @@ def main():
         strategy['status']=state['status']
         expect(clock).to_contain_text('Удержание')
         expect(clock).not_to_contain_text('До паузы')
+        legs[1].update(deployment='evedex-arbitrum-one', symbol='SOL')
+        page.reload()
+        card.get_by_role('button', name='Закрыть пару по рынку').click()
+        expect(page.locator('#exit-options')).to_be_hidden()
+        expect(page.locator('#exit-threshold')).to_contain_text('без лимита цены')
+        assert not closes
+        page.locator('#confirm-exit').click()
+        expect(page.locator('#exit-modal')).to_be_hidden()
+        assert closes == [dict(strategy_id='holding', confirmed=True, exit_mode='evedex_market')]
         intent['stepwise'] = dict(mode=policy['mode'], pricing_rule='POINTS_V1', maker_timeout_seconds=60,
                                   total_target='1', per_order_step='1')
         strategy['points_cycle'] = dict(cycle=1, total=3, hold_started_at=time.time()-60,

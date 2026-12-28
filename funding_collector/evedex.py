@@ -1,11 +1,12 @@
 """EVEDEX production public data via optional official Node SDK; never keys.
 
-Only reviewed unit BTC/ETH perpetuals enter pairing. All other catalog entries
-are visible but refused; no ticker inference, lot or multiplier conversion.
+The live Arbitrum adapter resolves unit-base perpetuals against exchange metadata.
+The legacy Node bridge uses its original reviewed BTC/ETH scopes.
 """
 from email.utils import parsedate_to_datetime
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -33,6 +34,10 @@ class EvedexInstrument(Instrument):
 
 def normalize_market(raw):
     identity = REVIEWED.get(raw.get('name'))
+    return _unit_market(raw, identity)
+
+
+def _unit_market(raw, identity):
     if (identity is None or (raw.get('id'), raw.get('from', {}).get('id'), raw.get('from', {}).get('symbol')) != identity
             or raw.get('to', {}).get('id') != 'usd' or raw.get('to', {}).get('symbol') != 'USD'
             or raw.get('type') != 'perpetual-futures' or number(raw.get('multiplier', 0)) != 1
@@ -56,7 +61,12 @@ def normalize_book(raw, receipt_at):
 
 
 def live_market(raw):
-    market = normalize_market(raw)
+    base = raw.get('from', {}).get('symbol')
+    if not isinstance(base, str) or not re.fullmatch('[A-Z0-9]{1,28}', base) or raw['name'] != base+'USD':
+        raise Reject('EVEDEX base and wire symbol mismatch')
+    market = _unit_market(raw, (base.lower()+'-usd', base.lower(), base))
+    if market.size_step % number('1e-8') or market.price_step % number('1e-8'):
+        raise Reject('EVEDEX matcher precision exceeded')
     # Reversible representation of the exact exchange market ID in SessionSpec.
     market.market_id = int.from_bytes(raw['id'].encode('ascii'), 'big')
     return market
@@ -70,7 +80,7 @@ class LivePublicClient(PublicClient):
 
     def valid_route(self, route, params):
         return ((route == 'market/instrument' and not params)
-                or (route in {f'market/{s}/deep' for s in REVIEWED}
+                or (re.fullmatch(r'market/[A-Z0-9]{1,28}USD/deep', route) is not None
                     and params == {'maxLevel': 100, 'roundPrice': '0.1'}))
 
     def success(self, raw):
@@ -86,7 +96,7 @@ class EvedexLivePublic:
         return dict(markets=markets, observed_at_unix_s=at)
 
     def snapshot(self, symbol):
-        if symbol not in REVIEWED:
+        if not isinstance(symbol, str) or not re.fullmatch('[A-Z0-9]{1,28}USD', symbol):
             raise Reject('unsupported EVEDEX contract')
         data = self.catalog()
         rows = [r for r in data['markets'] if r.get('name') == symbol]

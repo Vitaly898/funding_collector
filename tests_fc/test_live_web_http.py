@@ -160,9 +160,11 @@ def test_exit_command_accepts_exactly_one_contract(server, monkeypatch):
                    dict(target, exit_deadline=123), dict(target, target_spread_bps=0)):
         assert request(server, path, 'POST', dict(base, **fields), cookie, csrf)[0] == 400
     legacy = dict(base, min_spread_bps='0', round_trip=True, staged_exit=True)
-    for command in (target, legacy):
+    native = dict(base, exit_mode='evedex_market')
+    assert request(server, path, 'POST', dict(native, target_spread_bps='0'), cookie, csrf)[0] == 400
+    for command in (target, legacy, native):
         assert request(server, path, 'POST', command, cookie, csrf)[2] == command
-    assert calls == [target, legacy]
+    assert calls == [target, legacy, native]
 
 
 def test_success_response_is_sent_after_kdf_slot_is_released(server,monkeypatch):

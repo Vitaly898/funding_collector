@@ -23,7 +23,7 @@ class EvedexTests(unittest.TestCase):
         from funding_collector.evedex import LIVE, live_market
         from funding_collector.keystore import _binding, _decode_secret, _encode_secret
         from funding_collector.live import Authority, Order
-        from funding_collector.live_evedex import EvedexPrivate, signed_limit
+        from funding_collector.live_evedex import EvedexPrivate, signed_close, signed_limit
         from funding_collector.live_web_service import LiveService
 
         owner='0x'+'22'*20
@@ -41,6 +41,10 @@ class EvedexTests(unittest.TestCase):
             # Generated independently with WalletAccount.signLimitOrderV2 from SDK 1.2.17.
             vector=signed_limit(adapter._wallet,'00518:'+'a'*26,'ETHUSD',order,2)
             self.assertEqual(vector['signature'],'0x56f5aa66500fa31887a6348f113ac2ef3614203e86c694173262b4a07e07603a1f49f049b1440026bb932d090142ba0bbac4afa614441a16d8bc679aba65bab91b')
+            # @evedex/exchange-crypto 1.1.6 signPositionCloseOrder, same public dummy wallet.
+            close = signed_close(adapter._wallet, '00518:'+'a'*26, 'ETHUSD', Decimal('.07'), 2)
+            self.assertEqual(close, dict(id='00518:'+'a'*26, instrument='ETHUSD', quantity='0.07', leverage=2,
+                chainId='42161', signature='0x9956d85290b1acfdf865e5e48e547c9e9eddbc6b8ef43811066e4839794335bd70d77d2e467a57a87021d7b1fc7271a54a07cee6bd91935824a412f7eb1668721c'))
             stored={}
             def exchange(method,path,body=None):
                 if path=='user/me':return dict(id='user-1',wallet=owner,exchangeId=12345,disabledPFTrading=False)
@@ -85,6 +89,33 @@ class EvedexTests(unittest.TestCase):
             raw=market();raw[key]=value
             with self.subTest(key=key),self.assertRaises(Reject):normalize_market(raw)
         with self.assertRaises(Reject):m.validate('101','1800')
+
+    def test_live_catalog_accepts_unit_altcoins_and_requires_exact_contract_metadata(self):
+        from funding_collector.evedex import EvedexLivePublic, LIVE, LivePublicClient
+        from funding_collector.live_markets import MarketDirectory
+        from unittest.mock import Mock
+
+        sol = dict(market(), id='sol-usd', name='SOLUSD', **{'from': dict(id='sol',symbol='SOL')})
+        bad = [dict(sol, lotSize=1000), dict(sol, multiplier=10), dict(sol, type='stocks'),
+               dict(sol, matcherState='paused'), dict(sol, name='1000SOLUSD'), dict(sol, id='eth-usd'),
+               dict(sol, label=dict(orderBookIndicative=True)), dict(sol, priceIncrement='.000000001')]
+        listing, = MarketDirectory._listings(LIVE, dict(markets=[sol]))
+        self.assertTrue(listing['supported'])
+        self.assertEqual(listing['base'], 'SOL')
+        self.assertEqual(int(listing['asset_id']), int.from_bytes(b'sol-usd', 'big'))
+        for row in bad:
+            with self.subTest(row=row):
+                result, = MarketDirectory._listings(LIVE, dict(markets=[row]))
+                self.assertFalse(result['supported'])
+        with tempfile.TemporaryDirectory() as d:
+            params = dict(maxLevel=100, roundPrice='0.1')
+            self.assertTrue(LivePublicClient(d).valid_route('market/SOLUSD/deep', params))
+            self.assertFalse(LivePublicClient(d).valid_route('market/../SOLUSD/deep', params))
+            public = EvedexLivePublic(d)
+            public.client.get = Mock(return_value=([sol, sol], 100))
+            with self.assertRaises(Reject):
+                public.snapshot('SOLUSD')
+            public.client.get.assert_called_once_with('market/instrument')
 
     def test_registry_cli_and_ui_accept_both_roles_without_private_capabilities(self):
         from funding_collector.lighter import default_registry

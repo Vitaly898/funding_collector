@@ -1,4 +1,4 @@
-"""EVEDEX Arbitrum One: account reads and scoped, base-quantity entry orders."""
+"""EVEDEX Arbitrum One: account reads, scoped entries and native quantity-based closes."""
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
@@ -7,7 +7,7 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .domain import Reject, number
-from .evedex import LIVE, ORIGIN, REVIEWED
+from .evedex import LIVE, ORIGIN, REVIEWED, live_market
 from .live import OrderLedger
 from .public import NoRedirect
 
@@ -25,23 +25,35 @@ def credentials(encoded):
     return data, wallet
 
 
-def signed_limit(wallet, ident, instrument, order, leverage):
-    """Wire contract of @evedex/exchange-crypto 1.1.6 signLimitOrder."""
+def _sign(wallet, wire, schema, fields, decimals):
     from eth_account.messages import encode_typed_data
-    fields = [('id','string'), ('instrument','string'), ('side','string'), ('leverage','uint32'),
-              ('quantity','uint96'), ('limitPrice','uint80'), ('chainId','uint256')]
-    wire = dict(id=ident, instrument=instrument, side=order.side.upper(), leverage=leverage,
-                quantity=format(order.quantity, 'f'), limitPrice=format(order.price, 'f'), chainId='42161')
     message = dict(wire)
-    for key in ('quantity', 'limitPrice'):
+    for key in decimals:
         scaled = Decimal(wire[key]) * 10**8
         if scaled != int(scaled):
             raise Reject('EVEDEX matcher precision exceeded')
         message[key] = int(scaled)
     domain = dict(name='EVEDEX', version='2', chainId=42161,
                   salt='0x5792f7333c35db190e30acc144f049fd15b24f552c0010b8b3e06f9105c37c5a')
-    typed = encode_typed_data(domain, {'new_limit_order':[dict(name=n,type=t) for n,t in fields]}, message)
+    typed = encode_typed_data(domain, {schema:[dict(name=n,type=t) for n,t in fields]}, message)
     wire['signature'] = '0x' + bytes(wallet.sign_message(typed).signature).hex()
+    return wire
+
+
+def signed_close(wallet, ident, instrument, quantity, leverage):
+    """Official signPositionCloseOrder V2: quantity in base, no side or limit price."""
+    wire = dict(id=ident, instrument=instrument, leverage=leverage, quantity=format(quantity, 'f'), chainId='42161')
+    fields = [('id','string'), ('instrument','string'), ('leverage','uint32'), ('quantity','uint96'), ('chainId','uint256')]
+    return _sign(wallet, wire, 'position_close_order', fields, ('quantity',))
+
+
+def signed_limit(wallet, ident, instrument, order, leverage):
+    """Wire contract of @evedex/exchange-crypto 1.1.6 signLimitOrder."""
+    fields = [('id','string'), ('instrument','string'), ('side','string'), ('leverage','uint32'),
+              ('quantity','uint96'), ('limitPrice','uint80'), ('chainId','uint256')]
+    wire = dict(id=ident, instrument=instrument, side=order.side.upper(), leverage=leverage,
+                quantity=format(order.quantity, 'f'), limitPrice=format(order.price, 'f'), chainId='42161')
+    _sign(wallet, wire, 'new_limit_order', fields, ('quantity','limitPrice'))
     if order.kind == 'LIMIT':
         wire['postOnly'] = 'yes'
     else:
@@ -126,16 +138,18 @@ def portfolio_factory(spec, secret):
 
 
 class EvedexPrivate(EvedexAccount):
-    def __init__(self, identity, secret, market, authority, journal, leverage):
+    def __init__(self, identity, secret, market, authority, journal, leverage, *, native_close=False):
         data, wallet = credentials(secret)
         authority.require_read(identity)
+        contract = live_market(market.raw)
         if (identity.deployment != LIVE or wallet.address != identity.signer
-                or market.raw['name'] not in REVIEWED or market.raw['name'] != market.symbol+'USD'
+                or (contract.base_asset, contract.market_id) != (market.symbol, market.market_id)
                 or type(leverage) is not int or not 1 <= leverage <= market.raw['maxLeverage']):
             raise Reject('invalid EVEDEX execution scope')
         self.market, self.identity, self.authority = market, identity, authority
         self.owner, self._key, self._wallet = data['owner'], data['api_key'], wallet
         self.leverage = leverage
+        self.supports_native_close = native_close
         self.ledger = OrderLedger(journal, identity)
 
     async def registration(self):
@@ -156,7 +170,12 @@ class EvedexPrivate(EvedexAccount):
             if not re.fullmatch(r'[A-Za-z0-9_.-]{1,48}', wire) or row['side'] not in ('BUY','SELL'):
                 raise Reject('invalid EVEDEX position')
             qty = number(row['quantity'], True)
-            result.append(dict(symbol=REVIEWED[wire][2] if wire in REVIEWED else wire,
+            if wire == self.market.symbol:
+                raise Reject('ambiguous EVEDEX position instrument')
+            symbol = REVIEWED[wire][2] if wire in REVIEWED else wire
+            if wire == self.market.raw['name']:
+                symbol = self.market.symbol
+            result.append(dict(symbol=symbol,
                                quantity=str(qty if row['side']=='BUY' else -qty)))
         return result
 
@@ -181,24 +200,35 @@ class EvedexPrivate(EvedexAccount):
         return self._wire_id(client_id,row[0]), json.loads(row[1])
 
     def _match(self, raw, ident, request):
-        if (raw['id'] != ident or raw['instrument'] != self.market.raw['name'] or raw['user'] != self.identity.account
-                or raw['side'] != request['side'].upper() or raw['type'] != 'LIMIT'
+        close = str(request.get('reduce_only')) == 'True'
+        if (raw['id'] != ident or raw['instrument'] != self.market.raw['name']
+                or str(raw['user']) not in getattr(self, '_position_owners', {self.identity.account})
+                or raw['side'] != request['side'].upper() or raw['type'] != ('MARKET' if close else 'LIMIT')
                 or number(raw['quantity'], True) != number(request['quantity'], True)
-                or number(raw['limitPrice'], True) != number(request['price'], True)):
+                or (not close and number(raw['limitPrice'], True) != number(request['price'], True))):
             raise Reject('foreign EVEDEX order')
 
     async def submit(self, order):
         self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
-        if order.reduce_only:
+        if order.reduce_only and (not self.supports_native_close or order.kind != 'MARKET'):
             raise Reject('EVEDEX protected reduce-only exit unavailable')
         self.market.validate(order.quantity,order.price)
         await self.registration()
+        if order.reduce_only:
+            inventory = [number(row['quantity']) for row in await self.positions() if row['symbol'] == self.market.symbol]
+            if len(inventory) != 1 or inventory[0] * (1 if order.side == 'sell' else -1) < order.quantity:
+                raise Reject('insufficient EVEDEX position to close')
         self.authority.check(self.identity,self.market.symbol,self.market.market_id,order)
         nonce = self.ledger.reserve(order,int(time.time()*1000),monotonic=True)
         ident = self._wire_id(order.client_id, nonce)
         try:
-            wire = signed_limit(self._wallet,ident,self.market.raw['name'],order,self.leverage)
-            raw = self._request('POST','v2/order/limit',wire)
+            instrument = self.market.raw['name']
+            if order.reduce_only:
+                wire = signed_close(self._wallet, ident, instrument, order.quantity, self.leverage)
+                raw = self._request('POST', f'v2/position/{instrument}/close', wire)
+            else:
+                wire = signed_limit(self._wallet,ident,instrument,order,self.leverage)
+                raw = self._request('POST','v2/order/limit',wire)
             self._match(raw,ident,vars(order))
             status = 'ACK_ONLY'
         except Exception:

@@ -134,7 +134,7 @@ def candidate(samples, maker, first_side, quantity, now, *, near_taker=False, mi
 
 
 def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit=False, exit_ioc_retry=True,
-                exit_target_bps=None, exit_deadline=None):
+                exit_target_bps=None, exit_deadline=None, native_market=False):
     from contextlib import closing
     from .signer_session import read_stepwise_reservations
     if opening is None or opening['status'] != 'COMPLETED_CONFIRMED' or opening['intent'] != config.intent:
@@ -162,10 +162,13 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
         policy_target = quantity
         if accepted < number(step, True):
             step = quantity
-    points = points_mode(config.intent['stepwise'])
-    if points:
+    native_slots = [i for i, spec in enumerate(config.specs) if spec.identity.deployment == 'evedex-arbitrum-one']
+    if bool(native_slots) != native_market or len(native_slots) > 1:
+        raise Reject('exit_adapter_unsupported')
+    points = points_mode(config.intent['stepwise']) and not native_market
+    if points or native_market:
         if minimum is not None or round_trip or staged_exit or exit_target_bps is not None or exit_deadline is not None:
-            raise Reject('points exit does not accept spread terms')
+            raise Reject('points exit does not accept spread terms' if points else 'market exit does not accept spread terms')
     elif not isinstance(minimum, str) or not -10000 < number(minimum) < 10000:
         raise Reject('invalid exit spread')
     if type(staged_exit) is not bool or (staged_exit and (round_trip is not True or number(minimum) not in (0,-5))):
@@ -184,6 +187,8 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
         policy['pricing_rule'] = POINTS
     side = 'sell' if config.intent['side'] == 'buy' else 'buy'
     extra = {}
+    if native_market:
+        extra.update(market_close_slot=native_slots[0], close_leverage=config.intent['stepwise'].get('leverage', 1))
     if exit_target_bps is not None:
         extra.update(exit_target_bps=exit_target_bps, exit_deadline=exit_deadline)
     if exit_ioc_retry:
@@ -201,7 +206,7 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
     intent = dict(config.intent, side=side, quantity=quantity, stepwise=policy)
     previous = opening.get('exit')
     if previous is not None:
-        if previous['intent'] != intent or any(previous.get(k) != extra.get(k) for k in ('exit_target_bps','exit_deadline')):
+        if previous['intent'] != intent or any(previous.get(k) != extra.get(k) for k in ('exit_target_bps','exit_deadline','market_close_slot')):
             raise Reject('exit target differs from original authorization')
         if 'min_spread_bps' in previous and (previous['min_spread_bps'] != minimum or any(
                 previous.get(k) != extra.get(k) for k in ('entry_basis','staged_exit','exit_ioc_retry'))):
@@ -253,7 +258,7 @@ def exit_config(config, root, opening, minimum, *, round_trip=False, staged_exit
     except sqlite3.Error:
         raise Reject('invalid exit signer journal') from None
     except Reject as error:
-        if (str(error) != 'counter immutable grant mismatch' or points or exit_target_bps is not None
+        if (str(error) != 'counter immutable grant mismatch' or points or native_market or exit_target_bps is not None
                 or not exit_ioc_retry or (previous is not None and not orphan_task)):
             raise
         # Older signers predate exit_ioc_retry. Without worker metadata, try
@@ -288,7 +293,7 @@ def _target_exit_sequence(spec, ledger, order, state, now):
             or parent['side'] != grant['side'] or parent['stepwise'] != grant['policy']
             or number(parent['quantity'], True) != number(grant['policy']['total_target'], True)
             or state['min_spread_bps'] != grant['exit_spread']
-            or any(state.get(k) != grant.get(k) for k in ('exit_target_bps', 'exit_deadline'))):
+            or any(state.get(k) != grant.get(k) for k in ('exit_target_bps', 'exit_deadline', 'market_close_slot'))):
         raise Reject('exit state differs from immutable grant')
     own_slot = 0 if grant['role'] == 'primary' else 1
     history, settled = _target_exit_history(spec, ledger, own_slot)
@@ -315,7 +320,8 @@ def _target_exit_sequence(spec, ledger, order, state, now):
         market = child.get('market_close', False)
         if (type(maker) is not int or maker not in (0,1) or type(market) is not bool
                 or (points_mode(grant['policy']) and (maker != 0 or market))
-                or (market and maker != 0) or child['step'] != index):
+                or ('market_close_slot' in grant and not market)
+                or (market and maker != grant.get('market_close_slot', 0)) or child['step'] != index):
             raise Reject('invalid exit route')
         primary_qty = remaining_step(grant['policy'], closed)
         filled = consume(index, 'primary', maker, 'MARKET' if market else 'LIMIT', primary_qty)
@@ -467,6 +473,9 @@ class ExitWorker(StepwiseWorker):
                     or type(grant['exit_deadline']) not in (int, float)
                     or number(grant['exit_deadline']) <= 0):
                 raise Reject('invalid exit target or deadline')
+        if 'market_close_slot' in grant:
+            target_policy['market_close_slot'] = grant['market_close_slot']
+            fields += ('market_close_slot',)
         if any(self.legs[1].spec.stepwise.get(k) != grant.get(k) for k in fields):
             raise Reject('exit target differs between legs')
         super().add(intent)
@@ -498,14 +507,17 @@ class ExitWorker(StepwiseWorker):
         if not all(0 <= now - book.observed_at <= 3 for _, book, _ in samples):
             return None
         side = state['intent']['side']
+        slot = state.get('market_close_slot', 0)
+        if slot == 1:
+            side = 'sell' if side == 'buy' else 'buy'
         opposite = 'buy' if side == 'sell' else 'sell'
         policy = state['intent']['stepwise']
-        market, book, _ = samples[0]
+        market, book, _ = samples[slot]
         first = executable_depth(policy, book, side, qty)
-        hedge = executable_depth(policy, samples[1][1], opposite, qty)
-        samples[1][0].validate(qty, hedge['worst_price'])
+        hedge = executable_depth(policy, samples[1-slot][1], opposite, qty)
+        samples[1-slot][0].validate(qty, hedge['worst_price'])
         price = self._protected_price(market, qty, side, first['worst_price'])
-        return dict(maker=0, side=side, primary_price=price, primary_reference=first['vwap'],
+        return dict(maker=slot, side=side, primary_price=price, primary_reference=first['vwap'],
                     hedge_price=hedge['worst_price'], hedge_reference=hedge['vwap'], hedge_vwap=hedge['vwap'])
 
     async def _start_next_step(self, state):
@@ -520,7 +532,8 @@ class ExitWorker(StepwiseWorker):
         now = time.time()
         side = state['intent']['side']
         target = state.get('exit_target_bps')
-        forced = target is not None and now >= state['exit_deadline']
+        native_market = 'market_close_slot' in state
+        forced = native_market or target is not None and now >= state['exit_deadline']
         points = points_mode(state['intent']['stepwise'])
         if points:
             best = points_quote(side, qty, *samples, now)
@@ -546,14 +559,17 @@ class ExitWorker(StepwiseWorker):
             return
         maker = best['maker']
         self._roles(maker)
-        await self._check_inventory(self.hedge, 'sell' if best['side']=='buy' else 'buy', qty)
+        required = number(state['intent']['quantity']) - number(state['primary_filled']) if native_market else qty
+        await self._check_inventory(self.hedge, 'sell' if best['side']=='buy' else 'buy', required)
+        if native_market:
+            await self._check_inventory(self.primary, best['side'], required)
         child = self._new_child(state,len(state['children']),qty,best)
         child.update(maker=maker, entry_hedge_vwap=str(best['hedge_vwap']))
         if forced:
             child['market_close'] = True
         else:
             child['maker_timeout_seconds'] = 60
-        if target is not None or points:
+        if target is not None or points or native_market:
             child['hedge_attempts'] = []
         else:
             if state.get('staged_exit'):
@@ -608,7 +624,10 @@ class ExitWorker(StepwiseWorker):
     @staticmethod
     async def _check_inventory(venue, side, quantity):
         positions = await venue.positions()
-        inventory = exact_sum(number(row['quantity']) for row in positions if row['symbol']==venue.spec.symbol)
+        owned = [number(row['quantity']) for row in positions if row['symbol']==venue.spec.symbol]
+        if len(owned) > 1:
+            raise Reject('ambiguous position to reduce')
+        inventory = exact_sum(owned)
         if (inventory if side=='sell' else -inventory) < quantity:
             raise Reject('insufficient position to reduce')
 
@@ -640,6 +659,10 @@ class ExitWorker(StepwiseWorker):
         if not child['orders']['primary'].get('settled') and not await self._observe(child, 'primary'):
             return
         if not number(child['primary_filled']):
+            if 'market_close_slot' in state:
+                child.update(status='ATTENTION', reason='EVEDEX close ended without a fill; check position and minimum order size')
+                self._save(child, 'native_close_zero_confirmed')
+                return
             child.update(status='CANCELED', phase='BASELINE')
             state.update(status='RUNNING', phase='BASELINE')
             self._save(state, 'first_ioc_zero_confirmed')
