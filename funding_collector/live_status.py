@@ -3,7 +3,7 @@ from importlib.metadata import PackageNotFoundError,version
 
 
 def foundation_status():
-    pins={'hyperliquid-python-sdk':'0.24.0','lighter-sdk':'1.1.8','cryptography':'50.0.2'}
+    pins={'hyperliquid-python-sdk':'0.24.0','lighter-sdk':'1.3.3','cryptography':'50.0.2'}
     deps={}
     for name,pin in pins.items():
         try:installed=version(name)

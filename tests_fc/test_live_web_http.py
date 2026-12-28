@@ -93,6 +93,8 @@ def test_prepare_reports_only_safe_connection_errors(tmp_path):
                                   ('api_key_index',3,'lighter_api_key_index_invalid'),
                                   ('passphrase','короткий','connection_password_invalid')]:
             assert prepare(**{field:value})==(409,{'error':error})
+        assert prepare(secret='0x'+'07'*32)[0]==200
+        assert prepare(secret='07'*32)==(409,{'error':'connection_exists'})
         assert prepare()[0]==200
         assert prepare()==(409,{'error':'connection_exists'})
     finally:

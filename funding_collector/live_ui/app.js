@@ -21,7 +21,7 @@ const liveErrors={
  connection_exists:'Такое подключение уже сохранено.',
  lighter_account_index_invalid:'Account Index — числовой индекс аккаунта Lighter, без пробелов и ведущих нулей. Адрес кошелька не подходит.',
  lighter_api_key_index_invalid:'API key index — номер зарегистрированного слота Lighter от 4 до 254.',
- lighter_private_key_invalid:'Приватный API-ключ Lighter должен содержать 80 шестнадцатеричных символов (префикс 0x необязателен).',
+ lighter_private_key_invalid:'Приватный API-ключ Lighter: 64 шестнадцатеричных символа для ECDSA или 80 для Schnorr. Префикс 0x необязателен.',
  connection_password_invalid:'Проверьте пароль локального шифрования: нужно не менее 16 символов.',
  archive_reconciliation_required:'Нужна ручная сверка истории предыдущей стратегии. Новый запуск заблокирован.'
 };

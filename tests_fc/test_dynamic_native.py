@@ -86,7 +86,8 @@ def test_dynamic_public_catalog_quote_and_supervised_scopes_preserve_exact_ids(t
 
 
 @pytest.mark.parametrize('hedge_deployment',[CORE,'lighter-rh-mainnet'])
-def test_dynamic_specs_hydrate_and_sign_through_real_sdks_with_denied_network(tmp_path,hedge_deployment):
+@pytest.mark.parametrize('key_bytes',[32,40],ids=['ecdsa','schnorr'])
+def test_dynamic_specs_hydrate_and_sign_through_real_sdks_with_denied_network(tmp_path,hedge_deployment,key_bytes):
     import asyncio
     import socket
     from dataclasses import replace
@@ -94,17 +95,21 @@ def test_dynamic_specs_hydrate_and_sign_through_real_sdks_with_denied_network(tm
     from funding_collector.supervised import load_config
     from funding_collector.signer_factory import sdk_factory
     from funding_collector.signer_session import validate_snapshot
+    from funding_collector.keystore import _binding
     from funding_collector.live import Order
     from tests_fc.test_supervised import KEYS
     directory=MarketDirectory(tmp_path/'public',factory=dynamic_adapters)
     quote=directory.quote(HL,hedge_deployment,primary_symbol='XRP',hedge_symbol='DOGE')
     data=dynamic_config(quote);data['legs'][1]['identity']['deployment']=hedge_deployment
+    keys=(KEYS[0],'05'*key_bytes)
+    identity=data['legs'][1]['identity']
+    identity['signer']=_binding(hedge_deployment,identity['account'],identity['api_key_index'],keys[1]).signer
     path=tmp_path/'config.json';path.write_text(json.dumps(data))
     configured=load_config(path,tmp_path/'private')
     async def run():
         for n,scope in enumerate(configured.specs):
             public=dynamic_adapters(tmp_path/str(n),scope.identity.deployment)
-            bridge,snapshot=sdk_factory(scope,KEYS[n],public_factory=lambda *args:public)
+            bridge,snapshot=sdk_factory(scope,keys[n],public_factory=lambda *args:public)
             try:
                 bridge.authority.arm('ARM EXACT SCOPED ORDERS',lifetime=10)
                 order=Order('0x'+'ab'*16,'buy' if n==0 else 'sell','10',quote['legs'][n]['price'],'2.5','LIMIT' if n==0 else 'MARKET')
@@ -116,6 +121,7 @@ def test_dynamic_specs_hydrate_and_sign_through_real_sdks_with_denied_network(tm
                     wire=bridge.exchange.post.call_args.args[1]['action']['orders'][0]
                     assert (wire['a'],wire['s'])==(1,'10')
                 else:
+                    assert bridge._auth()
                     bridge.signer.check_client=Mock(return_value=None)
                     bridge.signer.tx_api.next_nonce=AsyncMock(return_value=SimpleNamespace(code=200,nonce=1))
                     bridge.signer.tx_api.send_tx=AsyncMock(return_value=SimpleNamespace(code=200))
@@ -130,7 +136,7 @@ def test_dynamic_specs_hydrate_and_sign_through_real_sdks_with_denied_network(tm
                 if n:await bridge.signer.close()
             constructor=Mock(side_effect=AssertionError('must reject stale ID before SDK'))
             with pytest.raises(Reject):
-                sdk_factory(replace(scope,asset_id=scope.asset_id+1),KEYS[n],public_factory=lambda *args:public,signer_factory=constructor,exchange_factory=constructor)
+                sdk_factory(replace(scope,asset_id=scope.asset_id+1),keys[n],public_factory=lambda *args:public,signer_factory=constructor,exchange_factory=constructor)
             constructor.assert_not_called()
     with patch.object(socket.socket,'connect',side_effect=AssertionError('NO NETWORK')):
         asyncio.run(run())

@@ -1,4 +1,4 @@
-"""Pinned official Lighter Core SDK 1.1.8 private bridge, no RH inference.
+"""Pinned official Lighter SDK private bridge for Core and Robinhood Chain.
 
 Use sign_create_order + tx_api.send_tx to avoid SDK create_order debug logging of
 signed payloads. Explicit nonce, API key, chain, zero attribution and base units.

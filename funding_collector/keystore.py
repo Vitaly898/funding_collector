@@ -31,7 +31,8 @@ def _binding(deployment, account, key_index, secret):
             key=bytes.fromhex(secret.removeprefix('0x'))
         except (AttributeError,TypeError,ValueError):
             raise Reject('lighter_private_key_invalid') from None
-        if len(key)!=40:
+        # The native signer distinguishes ECDSA (32 bytes) from legacy Schnorr (40).
+        if len(key) not in (32,40):
             raise Reject('lighter_private_key_invalid')
         return Identity(deployment,account,hashlib.sha256(key).hexdigest(),key_index)
     try:
