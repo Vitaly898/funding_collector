@@ -24,13 +24,14 @@ test('target handles update the named form input and emit its input event',()=>{
  }
 });
 
-test('both form targets have explicit defaults outside the history visibility gate',()=>{
+test('both form targets are editable before history loads and have no placeholder prices',()=>{
  const html=fs.readFileSync('funding_collector/live_ui/index.html','utf8');
- for(const [name,value] of [['history_entry_pct','0.20'],['history_exit_pct','0']]){
+ assert.ok(!html.includes('id="auto-spread-targets"'));
+ for(const name of ['history_entry_pct','history_exit_pct']){
   assert.equal(html.split(`name="${name}"`).length,2);
   const field=html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))[0];
   assert.match(field,/type="number"/);
-  assert.ok(field.includes(`value="${value}"`));
+  assert.doesNotMatch(field,/\bvalue=|\breadonly\b|\bdisabled\b/);
   assert.ok(html.indexOf(field)<html.indexOf('id="pair-spread"'));
  }
  for(const days of [1,7,28])assert.ok(html.includes(`data-history-days="${days}"`));

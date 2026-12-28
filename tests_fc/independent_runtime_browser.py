@@ -97,6 +97,7 @@ def main():
                     page.locator('.strategy-extra > summary').click()
                     page.locator('#config [name=label]').fill('new-independent')
                     page.locator('[name=history_entry_pct]').fill('-0.20')
+                    page.locator('[name=history_exit_pct]').fill('0')
                     expect(page.locator('#save-config')).to_be_disabled()
                     page.locator('#create-flat-confirmed').check()
                     with page.expect_response('**/api/live/launch',timeout=60000) as launch:

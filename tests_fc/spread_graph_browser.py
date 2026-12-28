@@ -50,6 +50,8 @@ def main():
     history = []
     errors = []
     unavailable = False
+    delayed = []
+    delay_history = False
 
     def offline(route):
         url = urlsplit(route.request.url)
@@ -71,6 +73,9 @@ def main():
             history.append(query)
             if unavailable:
                 return route.fulfill(status=409, json={})
+            if delay_history:
+                delayed.append(route)
+                return
             return route.continue_()
         elif path == '/api/live/quote':
             data = dict(observed_at=time.time(), max_age_seconds=60,
@@ -104,27 +109,37 @@ def main():
         expect(page.locator('#auto-spread-status')).to_contain_text('Недостаточно свежей истории')
         page.locator('[data-history-days="7"]').click()
         expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
+        entry = page.locator('[name=history_entry_pct]')
+        exit_target = page.locator('[name=history_exit_pct]')
+        expect(page.locator('#auto-spread-targets')).to_have_count(0)
+        assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
+        entry.fill('0.9')
+        exit_target.fill('0.7')
         account = page.locator('#primary-deployment')
+        delay_history = True
         account.select_option(index=account.evaluate("el=>Array.from(el.options).findIndex(o=>o.identity?.account==='3')"))
         search = page.locator('#market-search-0')
         search.fill('LONG')
         search.press('ArrowDown')
         search.press('Enter')
+        expect(entry).to_have_value('')
+        expect(exit_target).to_have_value('')
+        entry.fill('0.25')
+        assert len(delayed) == 1
+        delay_history = False
+        delayed.pop().continue_()
         expect(page.locator('#auto-spread-status')).to_contain_text('входов — 224, возвратов — 224')
         assert history[-1]['primary_account'] == '3'
-        entry = page.locator('[name=history_entry_pct]')
-        exit_target = page.locator('[name=history_exit_pct]')
         volume = page.locator('[name=notional_usd]')
         estimate = page.locator('#pair-spread-estimate')
-        assert float(entry.input_value()) == .18 and float(exit_target.input_value()) == 0
+        assert float(entry.input_value()) == .25 and float(exit_target.input_value()) == 0
         volume.fill('1000')
-        expect(estimate).to_contain_text('1,80')
+        expect(estimate).to_contain_text('2,50')
         entry.fill('0.2')
         expect(estimate).to_contain_text('2,00')
         volume.fill('500')
         expect(estimate).to_contain_text('1,00')
         exit_target.fill('0.4')
-        expect(page.locator('#auto-spread-targets')).not_to_be_checked()
         expect(estimate).to_contain_text('1,00')
         for days in [7, 1]:
             page.locator(f'[data-history-days="{days}"]').click()
@@ -174,7 +189,6 @@ def main():
         expect(page.locator('#pair-history-chart')).to_be_visible()
         expect(entry).to_have_value('0.35')
         expect(exit_target).to_have_value('-0.01')
-        expect(page.locator('#auto-spread-targets')).not_to_be_checked()
         assert 'primary_account' not in history[-1]
         browser.close()
         assert not errors, errors
