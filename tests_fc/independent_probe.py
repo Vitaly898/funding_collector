@@ -4,7 +4,6 @@ from tests_fc.test_stepwise_entry import Venue, sample
 
 def reader(spec):
     row=sample('99','100',depth='.01',asset=spec.asset_id) if spec.identity.deployment=='hyperliquid-mainnet-native' else sample('101','102',depth='.01',asset=spec.asset_id)
-    row[1].observed_at=0
     return row
 
 

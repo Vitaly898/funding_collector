@@ -226,7 +226,8 @@ def test_exit_near_taker_uses_exit_threshold(side,bid,ask,other_bid,other_ask,mi
     from funding_collector.spread_exit import candidate
     from tests_fc.test_stepwise_entry import sample
     samples=(sample(bid,ask),sample(other_bid,other_ask))
-    quote=candidate(samples,0,side,Decimal('.1'),time.time(),near_taker=True,minimum=minimum)
+    now=max(book.observed_at for _,book,_ in samples)
+    quote=candidate(samples,0,side,Decimal('.1'),now,near_taker=True,minimum=minimum)
     assert quote['primary_price']==Decimal(expected)
     assert quote['spread']>=Decimal(minimum)
 

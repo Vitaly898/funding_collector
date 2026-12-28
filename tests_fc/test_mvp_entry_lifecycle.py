@@ -303,6 +303,7 @@ def test_full_target_hedged_after_deadline_completes_normally(tmp_path, clock):
         tick(worker)
         clock[0] += 3601
         entry.maker.record(entry.p.calls[0], 'filled', '.1')
+        books(entry)
         tick(worker)
         entry.hedges.record(entry.h.calls[0], 'filled', '.1')
         state = tick(worker)

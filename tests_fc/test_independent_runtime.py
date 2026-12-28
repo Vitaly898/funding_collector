@@ -30,7 +30,7 @@ def test_configuration_has_explicit_fee_independent_policy_and_lazy_plan(tmp_pat
     assert all(s.authority().independent for s in resolved.specs)
 
 
-def test_real_service_check_launch_worker_ignores_fees_inventory_age_and_shallow_depth(tmp_path):
+def test_real_service_ignores_fees_existing_inventory_and_shallow_entry_depth(tmp_path):
     import time
     from funding_collector.live_web_service import LiveService
     from tests_fc.test_stepwise_entry import Venue, sample
@@ -38,7 +38,8 @@ def test_real_service_check_launch_worker_ignores_fees_inventory_age_and_shallow
     sessions=[]
     def reader(spec):
         row=sample('99','100',depth='.01',asset=spec.asset_id) if spec.identity.deployment=='hyperliquid-mainnet-native' else sample('101','102',depth='.01',asset=spec.asset_id)
-        row[1].observed_at=0
+        if spec.identity.deployment=='hyperliquid-mainnet-native':
+            row[1].observed_at=0  # Legacy entry; the executable hedge book is fresh.
         return row
     class Private(Venue):
         def __init__(self,vault,spec):
@@ -416,8 +417,10 @@ def test_more_than_100_real_worker_steps_conserve_target(tmp_path):
     p,h=venues();p.sample=sample('99','100')
     for venue in (p,h):venue.authority.independent=True
     intent=independent_config(total='10.1')['intent']
+    def snapshots():
+        return sample('99','100'), sample('102','103',asset=2)
     async def run():
-        with StepwiseWorker(tmp_path,p,h,snapshots=lambda:(p.sample,h.sample)) as w:
+        with StepwiseWorker(tmp_path,p,h,snapshots=snapshots) as w:
             w.add(intent);w.arm_operation('ARM EXACT SCOPED ORDERS')
             for index in range(101):
                 await w.tick(intent['id'])
