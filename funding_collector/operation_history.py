@@ -17,11 +17,12 @@ from .domain import Reject
 
 
 STRATEGY_DIRECTORY = 'live-strategies'
+CONVERGENCE_DIRECTORY = 'convergence-runs'
 
 
 def account_history_root(journal):
     root = Path(journal).parent
-    return root.parent.parent if root.parent.name == STRATEGY_DIRECTORY else root
+    return root.parent.parent if root.parent.name in (STRATEGY_DIRECTORY, CONVERGENCE_DIRECTORY) else root
 
 
 class NonceHistory:

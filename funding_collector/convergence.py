@@ -5,13 +5,11 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 from .domain import Reject, number
-from .entropy import INFO_URL
-from .spread_history import _request
+from .spread_history import _candles, _closed_prices
 
 HOUR = 3600
 WINDOW = 168
 HORIZON = 72 * HOUR
-HL = 'hyperliquid-mainnet-native'
 
 
 def validate_settings(config, *, allow_old_draft=False):
@@ -43,27 +41,20 @@ def validate_settings(config, *, allow_old_draft=False):
     return identity
 
 
-def hourly_logs(symbol, end, count):
+def hourly_logs(venue, leg, end, count):
     start = end - count * HOUR
-    data = _request(INFO_URL, payload=dict(type='candleSnapshot', req=dict(
-        coin=symbol, interval='1h', startTime=start * 1000, endTime=end * 1000 - 1)))
-    prices = {}
-    for row in data:
-        opened = row['t']
-        if (row['s'] != symbol or row['i'] != '1h' or type(opened) is not int
-                or opened % (HOUR * 1000) or row['T'] != opened + HOUR * 1000 - 1):
-            raise Reject('invalid hourly candle')
-        if start * 1000 <= opened < end * 1000:
-            if opened in prices:
-                raise Reject('duplicate hourly candle')
-            prices[opened] = math.log(number(row['c'], True))
-    return [prices[t * 1000] for t in range(start, end, HOUR)]
+    rows = _candles(None, venue, leg['symbol'], start, end, seconds=HOUR, asset_id=leg['asset_id'])
+    prices = _closed_prices(rows, start, end, seconds=HOUR)
+    if len(prices) != count:
+        raise Reject('incomplete hourly closes')
+    return [math.log(prices[t]) for t in range(start+HOUR, end+1, HOUR)]
 
 
-def hourly_spreads(symbols, end):
+def hourly_spreads(config, end, *, count=WINDOW+720):
     # Match the screener's initialization as well as its rolling baseline.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        a, b = pool.map(lambda s: hourly_logs(s, end, WINDOW + 720), symbols)
+        venue = config['identity']['deployment']
+        a, b = pool.map(lambda leg: hourly_logs(venue, leg, end, count), config['legs'])
     return [x - y for x, y in zip(a, b)]
 
 
@@ -104,10 +95,6 @@ def inventory(fills, leg):
 def cash_flow(fills):
     return sum((number(f['price']) * number(f['quantity']) * (1 if f['side'] == 'sell' else -1)
                 for f in fills), Decimal(0))
-
-
-def fees(fills):
-    return sum((number(f['fee']) for f in fills), Decimal(0))
 
 
 def quote(sample, side, *, notional=None, quantity=None, maker=False):

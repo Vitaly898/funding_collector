@@ -11,6 +11,20 @@ from funding_collector.web_auth import initialize_owner
 from tests_fc.test_live_web_http import login, request
 
 
+def test_hourly_pair_reads_selected_venue_and_only_aligned_closed_bars(monkeypatch):
+    from funding_collector import convergence
+    reads = []
+    def candles(directory, venue, symbol, start, end, *, seconds, asset_id):
+        assert venue=='lighter-rh-mainnet' and seconds==HOUR
+        reads.append((symbol, asset_id))
+        return [(t*1000, str(asset_id)) for t in range(start, end, seconds)] + [(end*1000, '9999')]
+    monkeypatch.setattr(convergence, '_candles', candles)
+    config=dict(identity=dict(deployment='lighter-rh-mainnet'),
+                legs=[dict(symbol='AAA',asset_id=2),dict(symbol='BBB',asset_id=4)])
+    assert convergence.hourly_spreads(config, 200*HOUR, count=3)==pytest.approx([math.log(.5)]*3)
+    assert sorted(reads)==[('AAA', 2), ('BBB', 4)]
+
+
 @pytest.mark.parametrize('ratio,side', [(1.02, 1), (.98, -1)])
 def test_closed_hour_signal_and_frozen_target(ratio, side):
     baseline = [0.] * (WINDOW + 1)

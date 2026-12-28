@@ -90,6 +90,67 @@ class SessionSpec:
                          independent=bool(self.stepwise and independent(self.stepwise['policy'])))
 
 
+@dataclass(frozen=True)
+class ConvergenceSpec(SessionSpec):
+    """Short-lived grant for one exact order. No stepwise/equal-base grant."""
+    exact_order: Order | None = None
+    leverage: int | None = None
+
+    def authority(self):
+        return _ExactOrderAuthority(self.identity, self.symbol, self.asset_id, self.max_quantity,
+                                    self.max_notional, self.max_slippage_bps, allow_close=self.allow_close,
+                                    independent=True, exact_order=self.exact_order)
+
+
+@dataclass
+class _ExactOrderAuthority(Authority):
+    exact_order: Order | None = None
+
+    def check(self, identity, symbol, asset_id, order):
+        super().check(identity, symbol, asset_id, order)
+        if (order != self.exact_order or order.quantity > self.max_quantity
+                or order.quantity * order.price > self.max_notional
+                or abs(order.price / order.reference_price - 1)*10000 > self.max_slippage_bps):
+            raise Reject('outside exact convergence order grant')
+
+
+async def observe_convergence_order(bridge, order):
+    """Reconcile the reservation in the signer before releasing an UNKNOWN outcome."""
+    row = bridge.ledger.db.execute('SELECT request,status FROM orders WHERE id=?', (order.client_id,)).fetchone()
+    if not row:
+        history = bridge.ledger.nonce_history
+        if history is not None and not history.db.execute('SELECT 1 FROM reserved WHERE scope=? AND id=?',
+                                                           (history.scope, order.client_id)).fetchone():
+            return dict(status='unreserved', settled=True, fills=[])
+        raise Reject('unresolved shared convergence reservation')
+    if json.loads(row[0]) != {k:str(v) for k,v in vars(order).items()}:
+        raise Reject('missing exact convergence reservation')
+    raw = await bridge.order_status(order.client_id)
+    observed = validate_read_result('order_status', {k:raw[k] for k in
+                                    ('status','filled_base','order_id','stream_received_at','lookup_result') if k in raw})
+    if observed.get('lookup_result') == 'both_unknown' and order.kind == 'LIMIT':
+        recovered = await bridge.reconcile_maker(json.loads(row[0]), observed['order_id'])
+        if recovered:
+            observed = validate_read_result('order_status', recovered)
+    status = observed['status'].lower()
+    oid = observed.get('order_id')
+    if oid is None or status=='unknown':
+        if row[1]=='REJECTED' and oid is None and not await bridge.open_orders():
+            return dict(status='rejected', settled=True, fills=[])
+        return dict(status='unknown', settled=False, fills=[])
+    fills = validate_read_result('fills', await bridge.fills(oid), optional_fees=True)
+    total = exact_sum(number(f['quantity'], True) for f in fills)
+    if len({f['id'] for f in fills}) != len(fills) or total > order.quantity:
+        raise Reject('ambiguous convergence trades')
+    reported = observed.get('filled_base')
+    settled = ioc_settled(status, reported, total, order.quantity)
+    if order.kind=='LIMIT' and maker_terminal(status):
+        settled = reported is not None and number(reported)==total
+    if settled:
+        bridge.ledger.status(order.client_id, 'CONFIRMED')
+    return dict(status=status, settled=settled, fills=fills)
+
+
 def stepwise_budget(spec):
     """Bind all approved scope and cost assumptions, not only aggregate totals."""
     import hashlib
@@ -471,6 +532,8 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
             proof = None
             fee_observation = None
             target=spec.stepwise['policy'].get('leverage') if spec.stepwise else None
+            if isinstance(spec, ConvergenceSpec):
+                target=spec.leverage
             leverage_ready=target is None
             if not read_only:
                 if until is None:bridge.authority.arm_operation(ACK)
@@ -639,6 +702,19 @@ def _child(conn, spec, factory, until, parent_pid, read_only=False, wake_event=N
                             with transaction_writer(bridge):
                                 result=await apply_leverage(bridge,target)
                             leverage_ready=True
+                    elif method=='observe_convergence' and isinstance(spec, ConvergenceSpec) and arg is None:
+                        result=await observe_convergence_order(bridge,spec.exact_order)
+                    elif method=='cancel_maker' and isinstance(spec, ConvergenceSpec):
+                        approved = spec.exact_order
+                        if approved is None or approved.kind!='LIMIT' or arg!=approved.client_id:
+                            raise Reject('not the approved convergence maker')
+                        with transaction_writer(bridge):
+                            observed = await bridge.order_status(arg)
+                            if observed['status'].lower() in MAKER_OPEN:
+                                await bridge.cancel_maker(arg, observed['order_id'])
+                                result=True
+                            else:
+                                result=False
                     elif method=='cancel_maker' and proof and reconciled_exit(spec.stepwise):
                         result=await proof.cancel_target_maker(bridge, arg)
                     elif method=='cancel_maker':
@@ -1188,6 +1264,7 @@ class SignerSession:
         return validate_fee_snapshot(self.spec,self._rpc('account_fees'))
     async def open_orders(self):return self._rpc('open_orders')
     async def cancel_maker(self,client_id):return self._rpc('cancel_maker',client_id)
+    async def observe_convergence(self):return self._rpc('observe_convergence')
     async def leverage_state(self):return self._rpc('leverage_state')
     async def apply_leverage(self):return self._rpc('apply_leverage')
     async def order_status(self,client_id):return self._rpc('order_status',client_id)
