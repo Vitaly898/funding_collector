@@ -37,15 +37,15 @@ def normalize_market(raw):
     return _unit_market(raw, identity)
 
 
-def _unit_market(raw, identity):
+def _unit_market(raw, identity, *, lot_size=1, contract_base=None):
     if (identity is None or (raw.get('id'), raw.get('from', {}).get('id'), raw.get('from', {}).get('symbol')) != identity
             or raw.get('to', {}).get('id') != 'usd' or raw.get('to', {}).get('symbol') != 'USD'
             or raw.get('type') != 'perpetual-futures' or number(raw.get('multiplier', 0)) != 1
-            or number(raw.get('lotSize', 0)) != 1 or raw.get('trading') != 'all'
+            or number(raw.get('lotSize', 0)) != lot_size or raw.get('trading') != 'all'
             or raw.get('marketState') != 'OPEN' or raw.get('matcherState') != 'active'
             or raw.get('label', {}).get('orderBookIndicative') is not False):
         raise Reject('EVEDEX unsupported/unverified identity, multiplier, RFQ/indicative or closed market')
-    return EvedexInstrument(raw['name'], raw['id'], identity[2], 'USD', 'linear_perpetual',
+    return EvedexInstrument(raw['name'], raw['id'], contract_base or identity[2], 'USD', 'linear_perpetual',
         'base', '1', True, raw['quantityIncrement'], raw['priceIncrement'],
         raw['minQuantity'], raw['minVolume'], raw=raw)
 
@@ -65,9 +65,14 @@ def normalize_book(raw, receipt_at, *, freshness_bound=None):
 
 def live_market(raw):
     base = raw.get('from', {}).get('symbol')
-    if not isinstance(base, str) or not re.fullmatch('[A-Z0-9]{1,28}', base) or raw['name'] != base+'USD':
-        raise Reject('EVEDEX base and wire symbol mismatch')
-    market = _unit_market(raw, (base.lower()+'-usd', base.lower(), base))
+    if raw.get('name') == '1000PEPEUSD':
+        # Depth prices and order/fill quantities already refer to packs on both
+        # venues. Only the metadata's underlying token is denominated in PEPE.
+        market = _unit_market(raw, ('pepe-usd', 'pepe', 'PEPE'), lot_size=1000, contract_base='1000PEPE')
+    else:
+        if not isinstance(base, str) or not re.fullmatch('[A-Z0-9]{1,28}', base) or raw.get('name') != base+'USD':
+            raise Reject('EVEDEX base and wire symbol mismatch')
+        market = _unit_market(raw, (base.lower()+'-usd', base.lower(), base))
     if market.size_step % number('1e-8') or market.price_step % number('1e-8'):
         raise Reject('EVEDEX matcher precision exceeded')
     # Reversible representation of the exact exchange market ID in SessionSpec.
