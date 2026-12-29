@@ -53,9 +53,12 @@ def save(root, identity, secret, password, commit):
         bundle = Path(temp) / 'bundle'
         bundle.mkdir(mode=0o700)
         KeyStore(bundle / 'vault-0').create(identity, secret, password)
-        ManagedCustody(bundle).enroll(0, password)
         with commit():
+            if not ManagedCustody.memory_only():
+                ManagedCustody(bundle).enroll(0, password)
             bundle.rename(target)
+            if ManagedCustody.memory_only():
+                ManagedCustody(target).enroll(0, password)
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -148,7 +151,8 @@ def change(root, identity, commit, *, replacement=None):
             target = _bundle(new_identity)
             bundle = work / 'replacement'
             KeyStore(bundle / 'vault-0').create(new_identity, secret, password)
-            ManagedCustody(bundle).enroll(0, password)
+            if not ManagedCustody.memory_only():
+                ManagedCustody(bundle).enroll(0, password)
             _sync_dir(bundle)
         with (work / 'intent.json').open('x') as manifest:
             json.dump(dict(source=source.relative_to(root).as_posix(), target=target.as_posix() if target else None), manifest)
@@ -158,5 +162,8 @@ def change(root, identity, commit, *, replacement=None):
         with commit():
             if target:
                 (root / 'connections').mkdir(mode=0o700, exist_ok=True)
+            ManagedCustody(directory).forget_memory(slot)
             _move(work, root / PENDING)
             recover_mutation(root)
+            if target and ManagedCustody.memory_only():
+                ManagedCustody(root / target).enroll(0, password)

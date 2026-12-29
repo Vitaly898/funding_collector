@@ -48,7 +48,9 @@ sudo -v && python3 deployment/live-web/update.py ПОЛНЫЙ_40_СИМВОЛЬ�
 - Новый контейнер: `--network=host`, bind **127.0.0.1:18765**,
   `--memory=1g --memory-swap=1g --cpus=1 --pids-limit=64`, readonly root,
   tmpfs `/tmp` 64 MiB, cap-drop ALL, no-new-privileges, core=0,
-  `--restart=no`. Owner, encrypted keys и ledger остаются в прежнем volume.
+  `--restart=no`, `FC_CUSTODY_MODE=memory`. Owner, encrypted keys и ledger остаются в прежнем volume.
+  После рестарта каждое нужное подключение разблокируют его паролем через UI. Перед обновлением
+  старого экземпляра убедитесь, что пароли доступны владельцу. Старые конверты и бэкапы скрипт не удаляет.
 - Проверяется `/api/health` из **нового контейнера**, без login/private API.
   Никакой торговли и auto-resume: authority после рестарта заблокирована.
 - При ошибке нового запуска/health новый контейнер удаляется **без `-v`**,

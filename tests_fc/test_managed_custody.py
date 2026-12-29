@@ -9,6 +9,52 @@ from tests_fc.supervised_probe import public_reader
 
 OWNER=hashlib.sha256(b'managed-test-owner').hexdigest()
 
+
+def test_vps_passwords_lost_on_process_restart_and_unlock_without_private_keys(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from funding_collector.live import Identity
+    from funding_collector.connection_catalog import locate
+    from funding_collector.managed_custody import ManagedCustody
+    monkeypatch.setenv('FC_CUSTODY_MODE', 'memory')
+    root = tmp_path / 'private'
+    # Create real encrypted fixture vaults in a process which then exits.
+    subprocess.run([sys.executable, '-c', '''
+import sys
+from pathlib import Path
+from funding_collector.live_web_service import LiveService
+from tests_fc.test_supervised import config, PASSWORD, KEYS
+s=LiveService(Path(sys.argv[1]))
+try:
+    for n,key in enumerate(KEYS):
+        i=config()['legs'][n]['identity']
+        s.prepare(None,i['deployment'],i['account'],i['api_key_index'],key,PASSWORD)
+    assert not s.status()['locked_connections']
+finally:s.close()
+''', str(root)], check=True)
+    s = LiveService(root, session_factory=Session, public_reader=public_reader)
+    try:
+        rows = s.status()['locked_connections']
+        assert len(rows) == 2 and not s.status()['configured']
+        kwargs = dict(authority_id=OWNER, epoch=s._epoch)
+        with pytest.raises(Reject):
+            s.unlock_connection(rows[0], 'incorrect-password-fixture', **kwargs)
+        assert s.status()['locked_connections'] == rows
+        for i in rows:
+            status = s.unlock_connection(i, PASSWORD, **kwargs)
+            assert i not in status['locked_connections'] and not status['running']
+            directory, slot = locate(root, Identity(**i))
+            assert ManagedCustody(directory).password(slot) == PASSWORD
+        s.configure(config())
+        s.launch(config()['intent']['id'], True, authority_id=OWNER, epoch=s._epoch)
+    finally:
+        s.close()
+    assert not list(root.rglob('managed-custody'))
+    assert len(list(root.rglob('key.json'))) == 2
+    for p in root.rglob('*'):
+        if p.is_file():
+            assert PASSWORD.encode() not in p.read_bytes()
+
 def prepare(service):
     for n,key in enumerate(KEYS):
         c=config()['legs'][n]['identity']
@@ -39,6 +85,18 @@ def legacy(service):
         c=config()['legs'][n]['identity']
         from funding_collector.live import Identity
         KeyStore(service.root/f'vault-{n}').create(Identity(**c),key,PASSWORD)
+
+
+def test_memory_mode_does_not_read_old_envelopes(tmp_path, monkeypatch):
+    s = LiveService(tmp_path/'private')
+    try:
+        prepare(s)
+        assert all(v['automatic_ready'] for v in s.status()['vaults'])
+        monkeypatch.setenv('FC_CUSTODY_MODE', 'memory')
+        assert not any(v['automatic_ready'] for v in s.status()['vaults'])
+        assert len(s.status()['locked_connections']) == 2
+    finally:
+        s.close()
 
 
 def test_legacy_migration_validates_both_before_persistence(tmp_path):

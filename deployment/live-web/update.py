@@ -72,7 +72,7 @@ def update(repo, sha, *, runner=command, confirm=input):
         runner(['docker','stop','--time','30',NAME]);switched=True
         runner(['docker','rename',NAME,backup]);renamed=True
         candidate=True
-        runner(['docker','run','--detach','--name',NAME,'--network=host','--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=64','--read-only','--tmpfs','/tmp:rw,noexec,nosuid,size=64m','--cap-drop=ALL','--security-opt=no-new-privileges','--ulimit=core=0','--restart=no','--volume',VOLUME+':/data',image,'serve','--root','/data','--host','127.0.0.1','--port','18765'])
+        runner(['docker','run','--detach','--name',NAME,'--network=host','--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=64','--read-only','--tmpfs','/tmp:rw,noexec,nosuid,size=64m','--cap-drop=ALL','--security-opt=no-new-privileges','--ulimit=core=0','--restart=no','--env','FC_CUSTODY_MODE=memory','--volume',VOLUME+':/data',image,'serve','--root','/data','--host','127.0.0.1','--port','18765'])
         # Health inside the exact new container, with bounded retries and no private route.
         verify_health()
         print('Healthy '+sha+'; '+image+'; loopback18765; memory1g/no swap CPU1 pids64 readonly. Recovery container: '+backup+' image '+old['image']+'. Authority remains locked after restart.')

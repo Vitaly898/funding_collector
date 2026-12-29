@@ -1,4 +1,4 @@
-"""Machine-bound passphrase envelopes; never execution authority.
+"""Process-memory passphrases or legacy machine-bound envelopes; never execution authority.
 
 The machine master and a complete backup decrypt these envelopes by design.
 No SDK import, network access, or key export is performed here.
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import threading
 import uuid
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -16,6 +17,18 @@ from .keystore import KeyStore, _aad
 
 
 class ManagedCustody:
+    # Shared by the web process's strategy services, never serialized. A binding
+    # includes the ciphertext digest, so replacing a key invalidates its entry.
+    _passwords = {}
+    _lock = threading.Lock()
+
+    @staticmethod
+    def memory_only():
+        mode = os.environ.get('FC_CUSTODY_MODE', 'disk')
+        if mode not in ('memory', 'disk'):
+            raise Reject('invalid custody mode')
+        return mode == 'memory'
+
     def __init__(self, root):
         self.root = Path(root) / 'managed-custody'
         self.service_root = Path(root)
@@ -71,16 +84,22 @@ class ManagedCustody:
     def binding(self, slot):
         if type(slot) is not int or slot not in (0, 1):
             raise Reject('invalid_leg')
-        vault = KeyStore(self.service_root / f'vault-{slot}')
+        directory = self.service_root / f'vault-{slot}'
         # Hash exact bounded file bytes, not a reserialized document.
-        raw = self._read(vault.root / 'key.json', 8192)
+        raw = self._read(directory / 'key.json', 8192)
+        vault = KeyStore(directory)
         identity = vault.identity()
         return json.dumps(dict(version=1, slot=slot, vault_sha256=hashlib.sha256(raw).hexdigest(),
                                identity=_aad(identity).decode()), sort_keys=True, separators=(',', ':')).encode()
 
     def enroll(self, slot, password):
-        self._directory(create=True)
         binding = self.binding(slot)
+        if self.memory_only():
+            with self._lock:
+                if self._passwords.setdefault(binding, password) != password:
+                    raise Reject('managed_custody_conflict')
+            return
+        self._directory(create=True)
         master = self._master(create=True)
         # Authenticate all prior envelopes before any update: a damaged/swapped
         # master must never silently become the key for newly enrolled state.
@@ -99,6 +118,10 @@ class ManagedCustody:
 
     def password(self, slot):
         try:
+            if self.memory_only():
+                binding = self.binding(slot)
+                with self._lock:
+                    return self._passwords[binding]
             self._directory()
             master = self._master()
             raw = json.loads(self._read(self.root / f'slot-{slot}.json'))
@@ -114,6 +137,12 @@ class ManagedCustody:
             return value
         except Exception:
             raise Reject('managed_custody_unavailable') from None
+
+    def forget_memory(self, slot):
+        if self.memory_only():
+            binding = self.binding(slot)
+            with self._lock:
+                self._passwords.pop(binding, None)
 
     def ready(self, slot):
         try:

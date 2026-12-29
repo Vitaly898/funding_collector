@@ -55,6 +55,7 @@ def test_rollout_fail_closed_and_rollback(tmp_path,mode):
         for flag in ['--read-only','--cap-drop=ALL','--network=host','--memory=1g','--memory-swap=1g','--cpus=1','--pids-limit=64','--security-opt=no-new-privileges','--ulimit=core=0']:
             assert flag in run
         assert 'funding_live_web_data:/data' in run
+        assert 'FC_CUSTODY_MODE=memory' in run
     assert not any('prune' in c or '--volumes' in c or 'init' in c for c in calls)
 
 @pytest.mark.parametrize('mode',['run-failure','health-failure'])

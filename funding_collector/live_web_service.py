@@ -593,6 +593,31 @@ class LiveService:
         if not isinstance(secret,str) or len(secret)>1024:raise Reject('invalid_credentials')
         return secret
 
+    def unlock_connection(self, identity, passphrase, *, epoch, authority_id):
+        from .connection_catalog import locate
+        from .keystore import KeyStore
+        from .live import Identity
+        from .managed_custody import ManagedCustody
+        if not ManagedCustody.memory_only():
+            raise Reject('operation_refused')
+        self._fence(epoch)
+        self._connection_password(passphrase)
+        identity = Identity(**identity)
+        with self._operation:
+            self._fence(epoch)
+            found = locate(self._root, identity)
+            if not found:
+                raise Reject('connection_not_found')
+            root, slot = found
+            vault = KeyStore(root / f'vault-{slot}')
+            try:
+                vault.unlock(identity, passphrase, lifetime=1)
+            finally:
+                vault.lock()
+            with self._custody_commit(epoch):
+                ManagedCustody(root).enroll(slot, passphrase)
+        return self.status(authority_id=authority_id)
+
     def connection_positions(self, identity, *, epoch, authority_id):
         from .live import Identity
         self._fence(epoch)
@@ -1466,7 +1491,13 @@ class LiveService:
         from .managed_custody import ManagedCustody
         with self._meta:
             from .connection_catalog import locations
-            catalog=[asdict(KeyStore(root/f'vault-{slot}').identity()) for root,slot in locations(self._root)]
+            catalog, locked = [], []
+            memory_only = ManagedCustody.memory_only()
+            for root, slot in locations(self._root):
+                identity = asdict(KeyStore(root/f'vault-{slot}').identity())
+                catalog.append(identity)
+                if memory_only and not ManagedCustody(root).ready(slot):
+                    locked.append(identity)
             connections=[asdict(KeyStore(self._vault_path(n)).identity()) if (self._vault_path(n)/'key.json').exists()
                          else asdict(self._config.specs[n].identity) if self._config else None for n in (0,1)]
             runtime_ready=self._runtime_ready(authority_id)
@@ -1477,6 +1508,7 @@ class LiveService:
             return dict(mode='LIVE', runtime_unlock=dict(ready=runtime_ready,expires_at=self._runtime_lease['expires_at'] if runtime_ready else None), strategies=self._strategies(), configured=self._config is not None,
                         deletion_warning='archive_reconciliation_required' if self._archive_incomplete or blocked(self._root) else None,
                          connections=connections,connection_catalog=catalog,
+                         memory_custody=memory_only,locked_connections=locked,
                         fee_rate_caps=[getattr(s,'fee_rate_cap',None) for s in self._config.specs] if self._config else [None,None],
                          vaults=[dict(configured=(root/f'vault-{slot}'/'key.json').is_file(), automatic_ready=ManagedCustody(root).ready(slot)) for root,slot in map(self._location,(0,1))],
                         running=self._running, trading_enabled=self._enabled,

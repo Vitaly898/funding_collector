@@ -11,6 +11,7 @@ services:
     environment:
       FC_DOMAIN: "${FC_DOMAIN:?Set FC_DOMAIN}"
       PYTHONDONTWRITEBYTECODE: "1"
+      FC_CUSTODY_MODE: memory
       PYTHONUNBUFFERED: "1"
     volumes:
       - app_data:/data
@@ -25,6 +26,7 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 64
     mem_limit: 1g
+    memswap_limit: 1g
     cpus: 1.0
     ulimits:
       core: 0

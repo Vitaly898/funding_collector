@@ -164,7 +164,7 @@ function createLaunchFlow({client,dialog,checkbox,submit,message,link,cancel,onR
 }
 function createClient({fetch:fetcher=root.fetch.bind(root),onAuth=()=>{}}={}){
  let authenticated=false,csrf='',generation=0,boot=null,poll=null,sourceFlight=null;
-   const allowed=new Set(['configure','prepare','setup','check','start','lock','stop-strategy','markets','quote','unlock-runtime','launch','launch-points','save-restart','launch-exit','entry-decision','delete-strategy','inspect-leverage','delete-connection','update-connection','connection-positions']);
+   const allowed=new Set(['configure','prepare','setup','check','start','lock','stop-strategy','markets','quote','unlock-runtime','unlock-connection','launch','launch-points','save-restart','launch-exit','entry-decision','delete-strategy','inspect-leverage','delete-connection','update-connection','connection-positions']);
  function reset(){authenticated=false;csrf='';boot=null;poll=null;sourceFlight=null;onAuth(false);}
  async function request(path,body,epoch=generation,token=csrf,{signal,isCurrent=()=>true}={}){
   const options={credentials:'same-origin',redirect:'error',cache:'no-store',headers:{}};
@@ -740,9 +740,20 @@ function clearSecrets(){sensitive().forEach(el=>{el.value='';});}
 let timer=null,uiEpoch=0,connectionTarget=null;
 const connectionVersion=[0,0];
 function editConnection(n){connectionVersion[n]++;}
-let vaultReadiness=[],migrationVersion=0;
-function closeMigration(){migrationVersion++;const f=$('runtime-unlock');delete f.dataset.pending;f.querySelector('button[type=submit]').disabled=false;$('connection-migration-modal').close();f.reset();$('runtime-status').textContent='';}
-function needsMigration(){return savedConnections.every(Boolean)&&vaultReadiness.length===2&&vaultReadiness.some(v=>v?.automatic_ready===false);}
+let vaultReadiness=[],migrationVersion=0,unlockIdentity=null,memoryCustody=false;
+function closeMigration(){migrationVersion++;unlockIdentity=null;const f=$('runtime-unlock');delete f.dataset.pending;f.querySelector('button[type=submit]').disabled=false;$('connection-migration-modal').close();f.reset();$('runtime-status').textContent='';}
+function needsMigration(){return !memoryCustody&&savedConnections.every(Boolean)&&vaultReadiness.length===2&&vaultReadiness.some(v=>v?.automatic_ready===false);}
+function openMemoryUnlock(identity){
+ closeMigration();
+ unlockIdentity=identity;
+ const form=$('runtime-unlock'),password=form.elements.primary_passphrase,other=form.elements.hedge_passphrase;
+ $('migration-title').textContent='Разблокировать '+connectionLabel(identity);
+ form.querySelector('p').textContent='Пароль остаётся в памяти до перезапуска сервиса. Разблокировка не запускает торговлю.';
+ password.parentElement.firstChild.textContent='Пароль шифрования ключа';
+ other.disabled=true;other.parentElement.hidden=true;
+ form.querySelector('button[type=submit]').textContent='Разблокировать';
+ $('connection-migration-modal').showModal();password.focus();
+}
 function openMigration(){if(!client.authenticated||!needsMigration())return;closeMigration();$('connection-migration-modal').showModal();$('runtime-unlock').elements.primary_passphrase.focus();}
  let savedConnections=[null,null],connectionModalVersion=0,connectionSlot=0,connectionsKnown=false;
  let editedConnection=null,deletingConnection=false;
@@ -807,7 +818,7 @@ function chooseConnectionSlot(n){
    if(epoch===uiEpoch&&error.message!=='STALE')connectionStatus.textContent=liveErrorText(error);
   }finally{deletingConnection=false;}
  }
- function renderConnections(identities,known=true,catalog=identities.filter(Boolean),{running=false,used=[]}={}){
+ function renderConnections(identities,known=true,catalog=identities.filter(Boolean),{running=false,used=[],locked=[]}={}){
   if(!known)connectionStatus.textContent='';
  connectionsKnown=known;
  savedConnections=[identities?.[0]||null,identities?.[1]||null];
@@ -826,6 +837,10 @@ function chooseConnectionSlot(n){
    edit.disabled=remove.disabled=running||inUse||deletingConnection;
    edit.addEventListener('click',()=>openConnection(null,null,identity));
    remove.addEventListener('click',()=>deleteConnection(identity));
+   if(locked.some(item=>sameConnection(item,identity))){
+    const unlock=cardText(actions,'button','Разблокировать','secondary');
+    unlock.addEventListener('click',()=>openMemoryUnlock(identity));
+   }
     card.append(title,account,status,actions);
     if(identity.deployment==='evedex-arbitrum-one'){
      const positions=cardText(actions,'button','Показать позиции','secondary');
@@ -912,7 +927,7 @@ exitTarget.addEventListener('input',()=>{$('exit-threshold').textContent=exitThr
 $('launch-form').addEventListener('submit',event=>{event.preventDefault();launchFlow.submit();});
 $('delete-form').addEventListener('submit',event=>{event.preventDefault();deleteFlow.submit();});
 $('exit-form').addEventListener('submit',event=>{event.preventDefault();exitFlow.submit();});
-$('launch-connections').addEventListener('click',event=>{event.preventDefault();launchFlow.reset();openTab('connections');if(needsMigration())openMigration();else openConnection();});
+$('launch-connections').addEventListener('click',event=>{event.preventDefault();launchFlow.reset();openTab('connections');if(needsMigration())openMigration();else if(!memoryCustody)openConnection();});
 $('refresh-entry-sources').addEventListener('click',()=>entrySourcePanel.refresh());
 let positionRequest=0;
 const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet'],['evedex-arbitrum-one','EVEDEX · Arbitrum One']];
@@ -2206,7 +2221,10 @@ function renderFundingMonitor(card,strategy,run,row,expanded){
   const runs=Object.values(row.strategy_runs??{primary:row});
   observedCaps=[row,...runs].flatMap(run=>(run.fee_rate_caps||[]).flatMap((cap,n)=>
    cap==null?[]:[{identity:run.connections?.[n],cap}]));
-  vaultReadiness=Array.isArray(row.vaults)?row.vaults:[];if(row.connections)renderConnections(row.connections.map((identity,n)=>vaultReadiness[n]?.configured===true?identity:null),true,row.connection_catalog,{running:runs.some(run=>run.running),used:runs.flatMap(run=>run.connections??[])});
+  memoryCustody=row.memory_custody===true;
+  vaultReadiness=Array.isArray(row.vaults)?row.vaults:[];
+  if(row.connections)renderConnections(row.connections.map((identity,n)=>vaultReadiness[n]?.configured===true?identity:null),true,row.connection_catalog,
+   {running:runs.some(run=>run.running),used:runs.flatMap(run=>run.connections??[]),locked:row.locked_connections});
  renderStrategies(row);
  syncPositionBooks(row);
  $('raw-state').textContent=JSON.stringify(row.state?{intent_id:row.state.intent?.id,status:row.state.status,phase:row.state.phase,orders:row.state.orders,fills:row.state.fills,journal:row.state.journal,failure:row.state.failure}:null,null,2);
@@ -2558,9 +2576,14 @@ $('runtime-unlock').addEventListener('submit',async event=>{
  const data=take(form),epoch=uiEpoch,version=migrationVersion;
  const current=()=>epoch===uiEpoch&&version===migrationVersion&&$('connection-migration-modal').open;
  form.dataset.pending='true';const button=form.querySelector('button[type=submit]');button.disabled=true;
- $('runtime-status').textContent='Обновление…';
- try{const row=await client.mutate('unlock-runtime',{passphrases:[data.primary_passphrase,data.hedge_passphrase]});if(current()){render(row);closeMigration();}}
- catch(error){if(current()&&error.message!=='STALE')$('runtime-status').textContent='Не удалось обновить подключения. Проверьте прежние пароли. Поля очищены.';}
+ const identity=unlockIdentity;
+ $('runtime-status').textContent=identity?'Разблокировка…':'Обновление…';
+ try{
+  const row=identity?await client.mutate('unlock-connection',{identity,passphrase:data.primary_passphrase})
+                    :await client.mutate('unlock-runtime',{passphrases:[data.primary_passphrase,data.hedge_passphrase]});
+  if(current()){render(row);closeMigration();}
+ }
+ catch(error){if(current()&&error.message!=='STALE')$('runtime-status').textContent=identity?'Не удалось разблокировать подключение. Проверьте пароль.':'Не удалось обновить подключения. Проверьте прежние пароли. Поля очищены.';}
  finally{if(version===migrationVersion){delete form.dataset.pending;button.disabled=false;}}
 });
 $('lock').addEventListener('click',()=>action($('lock-form'),()=>client.mutate('lock',{})));
