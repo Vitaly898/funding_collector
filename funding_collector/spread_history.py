@@ -85,55 +85,58 @@ def _request(url, *, params=None, payload=None, bearer=None):
     return json.loads(data)
 
 
-def _candles(directory, venue, symbol, start, end):
+def _candles(directory, venue, symbol, start, end, *, seconds=INTERVAL_SECONDS, asset_id=None):
+    interval = {900:'15m', 3600:'1h'}[seconds]
     if venue == EVEDEX:
         # The exchange chart obtains a guest token without an account or trading key.
         token = _request(EVEDEX_MARKET_DATA + '/auth')['accessToken']
         url = EVEDEX_MARKET_DATA + '/history/' + quote(symbol, safe='') + '/list'
         candles = []
-        for cursor in range(start, end, 1000 * INTERVAL_SECONDS):
-            stop = min(end, cursor + 1000 * INTERVAL_SECONDS)
+        for cursor in range(start, end, 1000 * seconds):
+            stop = min(end, cursor + 1000 * seconds)
             data = _request(url, bearer=token, params={
-                'group': '15m', 'after': datetime.fromtimestamp(cursor, timezone.utc).isoformat(),
+                'group': interval, 'after': datetime.fromtimestamp(cursor, timezone.utc).isoformat(),
                 'before': datetime.fromtimestamp(stop - 1, timezone.utc).isoformat(),
-                'limit': (stop - cursor) // INTERVAL_SECONDS, 'fillingGaps': 'false'})
+                'limit': (stop - cursor) // seconds, 'fillingGaps': 'false'})
             # Wire order: opening timestamp, open, close, high, low, quote volume, base volume.
             candles.extend((row[0], row[2]) for row in data if number(row[6]) > 0)
         return candles
     if venue in (HL, ENT):
         rows = _request(INFO_URL, payload={'type': 'candleSnapshot', 'req': {
-            'coin': symbol, 'interval': '15m', 'startTime': start * 1000, 'endTime': end * 1000 - 1}})
-        if any(row['s'] != symbol or row['i'] != '15m' or row['T'] != row['t'] + 899999
+            'coin': symbol, 'interval': interval, 'startTime': start * 1000, 'endTime': end * 1000 - 1}})
+        if any(row['s'] != symbol or row['i'] != interval or row['T'] != row['t'] + seconds*1000-1
                for row in rows):
             raise ValueError('unexpected Hyperliquid candle scope')
         return [(row['t'], row['c']) for row in rows]
     if venue in LIGHTER:
-        listings = directory.venue(venue)['markets']
-        market, = (row for row in listings if row['symbol'] == symbol and row['supported'])
+        if asset_id is None:
+            listings = directory.venue(venue)['markets']
+            market, = (row for row in listings if row['symbol'] == symbol and row['supported'])
+            asset_id = market['asset_id']
         url = DEPLOYMENTS[LIGHTER[venue]].base_url + '/candles'
         candles = []
-        for cursor in range(start, end, 500 * INTERVAL_SECONDS):
-            stop = min(end, cursor + 500 * INTERVAL_SECONDS)
+        for cursor in range(start, end, 500 * seconds):
+            stop = min(end, cursor + 500 * seconds)
             data = _request(url, params={
-                'market_id': market['asset_id'], 'resolution': '15m', 'start_timestamp': cursor * 1000,
-                'end_timestamp': stop * 1000 - 1, 'count_back': (stop - cursor) // INTERVAL_SECONDS})
-            if data['code'] != 200 or data['r'] != '15m':
+                'market_id': asset_id, 'resolution': interval, 'start_timestamp': cursor * 1000,
+                'end_timestamp': stop * 1000 - 1, 'count_back': (stop - cursor) // seconds})
+            if data['code'] != 200 or data['r'] != interval:
                 raise ValueError('unexpected Lighter candle scope')
             candles.extend((row['t'], row['c']) for row in data['c']
                            if cursor * 1000 <= row['t'] < stop * 1000)
         return candles
     if venue == ASTER:
         candles = []
-        batch = 1500 * INTERVAL_SECONDS
+        batch = 1500 * seconds
         for cursor in range(start, end, batch):
             rows = _request(ASTER_URL + '/fapi/v1/klines', params={
-                'symbol': symbol, 'interval': '15m', 'startTime': cursor * 1000,
+                'symbol': symbol, 'interval': interval, 'startTime': cursor * 1000,
                 'endTime': min(end, cursor + batch) * 1000 - 1, 'limit': 1500})
             candles.extend((row[0], row[4]) for row in rows)
         return candles
     if venue == EXT:
         url = EXTENDED_URL + '/info/candles/' + quote(symbol, safe='') + '/trades'
-        data = _request(url, params={'interval': 'PT15M', 'limit': (end - start) // INTERVAL_SECONDS,
+        data = _request(url, params={'interval': 'PT1H' if seconds==3600 else 'PT15M', 'limit': (end - start) // seconds,
                                     'endTime': end * 1000 - 1})
         if data['status'] != 'OK':
             raise ValueError('Extended candles unavailable')
@@ -141,15 +144,15 @@ def _candles(directory, venue, symbol, start, end):
     raise ValueError('unsupported candle venue')
 
 
-def _closed_prices(rows, start, end):
+def _closed_prices(rows, start, end, *, seconds=INTERVAL_SECONDS):
     prices = {}
     for opened, close in rows:
-        if type(opened) is not int or opened % (1000 * INTERVAL_SECONDS):
+        if type(opened) is not int or opened % (1000 * seconds):
             raise ValueError('invalid candle timestamp')
         if not start * 1000 <= opened < end * 1000:
             continue
         price = number(close, positive=True)
-        timestamp = opened // 1000 + INTERVAL_SECONDS
+        timestamp = opened // 1000 + seconds
         if not math.isfinite(float(price)) or float(price) == 0 or timestamp in prices:
             raise ValueError('invalid or duplicate candle')
         prices[timestamp] = price

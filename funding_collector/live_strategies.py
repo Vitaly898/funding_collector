@@ -10,7 +10,7 @@ import time
 
 from .domain import Reject
 from .live_web_service import LiveService, OMITTED
-from .operation_history import STRATEGY_DIRECTORY
+from .operation_history import STRATEGY_DIRECTORY, CONVERGENCE_DIRECTORY
 from .stepwise import points_mode
 
 
@@ -22,8 +22,25 @@ class StrategyService(LiveService):
         self._run_links = {}
         self._points_cost_lock = threading.Lock()
         self._closed_cycle_costs = {}
+        self._convergence_draft = None
+        self._convergence_runs = {}
         super().__init__(root, **kwargs)
         try:
+            from .convergence import validate_settings
+            from .convergence_worker import ConvergenceRun
+            for path in (self.root/CONVERGENCE_DIRECTORY).glob('*/run.json'):
+                state = json.loads(path.read_bytes())
+                if not self._convergence_id(path.parent.name) or state['id']!=path.parent.name:
+                    raise Reject('invalid_persisted_state')
+                validate_settings(state['config'])
+                self._convergence_runs[state['id']] = ConvergenceRun(self, state)
+            draft_path = self.root / 'convergence-draft.json'
+            if draft_path.exists():
+                draft = json.loads(draft_path.read_bytes())
+                validate_settings(draft['config'], allow_old_draft=True)
+                if type(draft['revision']) is not int or draft['revision'] < 1:
+                    raise Reject('invalid_persisted_state')
+                self._convergence_draft = draft
             from .points_series import PointsSeries
             self.points_series = PointsSeries(self.root)
             directory = self.root / STRATEGY_DIRECTORY
@@ -156,6 +173,91 @@ class StrategyService(LiveService):
                 self.points_series.start(strategy_id, configs, schedule, self._execute_points_leg_pair)
         return self.status(authority_id=authority_id)
 
+    def save_convergence(self, config, revision, *, epoch, authority_id):
+        from .connection_catalog import locate
+        from .convergence import validate_settings
+        from .keystore import KeyStore
+        from .paper import atomic_json
+
+        self._fence(epoch)
+        identity = validate_settings(config)
+        catalog = self.venue_markets(identity.deployment)
+        supported = {(r['symbol'], r['asset_id']) for r in catalog['markets'] if r['supported']}
+        if any((leg['symbol'], leg['asset_id']) not in supported for leg in config['legs']):
+            raise Reject('strategy_mismatch')
+        with self._strategy_writes:
+            location = locate(self.root, identity)
+            if location is None or KeyStore(location[0] / f'vault-{location[1]}').identity() != identity:
+                raise Reject('connection_not_found')
+            with self._custody_commit(epoch):
+                current = self._convergence_draft
+                if type(revision) is not int or revision != (current['revision'] if current else 0):
+                    raise Reject('strategy_mismatch')
+                draft = dict(config=config, revision=revision+1)
+                atomic_json(self.root / 'convergence-draft.json', draft)
+                self._convergence_draft = draft
+        return self.status(authority_id=authority_id)
+
+    @staticmethod
+    def _convergence_id(ident):
+        return isinstance(ident, str) and re.fullmatch(r'div-[0-9a-f]{32}', ident)
+
+    def _check_convergence_account(self, run):
+        account = run.identity.deployment, run.identity.account.lower()
+        for other in self._convergence_runs.values():
+            if other is not run and other.occupied and (other.identity.deployment, other.identity.account.lower())==account:
+                raise Reject('strategy_account_in_use')
+        for runtime in self._runtimes():
+            with runtime._meta:
+                config, state = runtime._config, runtime._state
+                if config and any((s.identity.deployment, s.identity.account.lower())==account for s in config.specs):
+                    if runtime._running or (state and state['status']!='ENTRY_FINISHED'
+                                            and (state.get('exit') or {}).get('status')!='COMPLETED_CONFIRMED'):
+                        raise Reject('strategy_account_in_use')
+
+    def launch_convergence(self, strategy_id, revision, positions_flat_confirmed, *, epoch, authority_id):
+        from .convergence import validate_settings
+        from .convergence_worker import ConvergenceRun, new_state
+        if not self._convergence_id(strategy_id) or positions_flat_confirmed is not True:
+            raise Reject('strategy_mismatch')
+        with self._strategy_writes, self._custody_commit(epoch):
+            draft = self._convergence_draft
+            if not draft or type(revision) is not int or draft['revision']!=revision:
+                raise Reject('strategy_mismatch')
+            validate_settings(draft['config'])
+            existing = self._convergence_runs.get(strategy_id)
+            if existing is None:
+                if self._known_run(strategy_id):
+                    raise Reject('strategy_mismatch')
+                run = ConvergenceRun(self, new_state(strategy_id, draft['config'], time.time()))
+                self._check_convergence_account(run)
+                run.path.parent.mkdir(mode=0o700, exist_ok=True)
+                run.path.mkdir(mode=0o700, exist_ok=True)
+                if run.path.is_symlink() or any(run.path.glob('signer-*')) or (run.path/'run.json').exists():
+                    raise Reject('strategy_mismatch')
+                run.update()
+                self._convergence_runs = {**self._convergence_runs, strategy_id:run}
+                run.start()
+            elif existing.config!=draft['config']:
+                raise Reject('strategy_mismatch')
+        return self.status(authority_id=authority_id)
+
+    def resume_convergence(self, strategy_id, confirmed, *, epoch, authority_id):
+        from .convergence import HOUR
+        with self._strategy_writes, self._custody_commit(epoch):
+            run = self._convergence_runs.get(strategy_id)
+            if confirmed is not True or not run or run.state['phase']=='DONE':
+                raise Reject('strategy_mismatch')
+            if run.running:
+                raise Reject('strategy_running')
+            self._check_convergence_account(run)
+            if run.state['phase']=='WAITING':
+                run.update(checked_hour=int(time.time())//HOUR*HOUR, last_error=None)
+            else:
+                run.update(last_error=None)
+            run.start()
+        return self.status(authority_id=authority_id)
+
     def save_restart(self, strategy_id, configs, schedule, *, epoch, authority_id):
         """Store parameters for a future run, independently of the executed config and journals."""
         from .live_markets import public_symbol
@@ -247,6 +349,8 @@ class StrategyService(LiveService):
         if not self._valid_id(ident):
             raise Reject('invalid_config')
         with self._strategy_writes, self._link_restart(restart_of, ident, epoch):
+            if ident in self._convergence_runs:
+                raise Reject('strategy_mismatch')
             self._fence(epoch)
             self._current_run(ident)
             if self._series_owns(ident):
@@ -281,6 +385,9 @@ class StrategyService(LiveService):
             raise Reject('strategy_mismatch')
         keys = self._market_keys(runtime._config)
         accounts = {(deployment, account) for deployment, account, _ in keys}
+        if any(run.occupied and (run.identity.deployment, run.identity.account.lower()) in accounts
+               for run in self._convergence_runs.values()):
+            raise Reject('strategy_account_in_use')
         owns_per_market = independent(runtime._config.intent.get('stepwise'))
         for other in self._runtimes():
             if other is runtime:
@@ -345,6 +452,9 @@ class StrategyService(LiveService):
     def stop_strategy(self, strategy_id):
         if not self._valid_id(strategy_id):
             raise Reject('strategy_mismatch')
+        if strategy_id in self._convergence_runs:
+            self._convergence_runs[strategy_id].stop()
+            return self.status()
         series = self.points_series.snapshot()
         if series and strategy_id in (series['id'], series['strategy_id']) and series['running']:
             active = self.points_series.stop(strategy_id)
@@ -362,6 +472,9 @@ class StrategyService(LiveService):
         return self.status()
 
     def stop(self, *, _timer=None):
+        if _timer is None:
+            for run in self._convergence_runs.values():
+                run.stop()
         if _timer is None and hasattr(self, 'points_series'):
             active = self.points_series.stop()
             with self._strategies_lock:
@@ -371,6 +484,13 @@ class StrategyService(LiveService):
         return super().stop(_timer=_timer)
 
     def trade_history(self, strategy_id=None):
+        from .trade_history import hidden_trades
+        hidden = hidden_trades(self.root)
+        if strategy_id in self._convergence_runs:
+            row = self._convergence_runs[strategy_id].history(detail=True)
+            if not row or strategy_id in hidden:
+                raise Reject('strategy_mismatch')
+            return row
         def named(row):
             cycle = self.points_series.card_progress(row['id'], [s['deployment'] for s in row['legs']])
             run = cycle['series_id'] if cycle else row['id']
@@ -386,7 +506,9 @@ class StrategyService(LiveService):
             with self._strategies_lock:
                 runtime = self._additional.get(strategy_id, self)
             return named(LiveService.trade_history(runtime, strategy_id))
-        rows, skipped = [], 0
+        rows = [row for ident, run in self._convergence_runs.items()
+                if ident not in hidden and (row:=run.history()) is not None]
+        skipped = 0
         for runtime in self._runtimes():
             history = LiveService.trade_history(runtime)
             rows.extend(named(row) for row in history['strategies'])
@@ -478,6 +600,12 @@ class StrategyService(LiveService):
                         has_other_runs=len(all_rows) != len(selected_rows))
 
     def delete_trade_history(self, strategy_id, confirmed):
+        if strategy_id in self._convergence_runs:
+            from .trade_history import hide_trade
+            if confirmed is not True or not self._convergence_runs[strategy_id].history():
+                raise Reject('strategy_mismatch')
+            hide_trade(self.root, strategy_id)
+            return dict(id=strategy_id, deleted=True)
         with self._strategies_lock:
             runtime = self._additional.get(strategy_id, self)
         return LiveService.delete_trade_history(runtime, strategy_id, confirmed)
@@ -488,6 +616,8 @@ class StrategyService(LiveService):
 
     def _connection_in_use(self, identity):
         from .strategy_archive import has_execution_evidence
+        if any(run.occupied and run.identity == identity for run in self._convergence_runs.values()):
+            return True
         for runtime in self._runtimes():
             with runtime._meta:
                 if not LiveService._connection_in_use(runtime, identity):
@@ -557,6 +687,8 @@ class StrategyService(LiveService):
         result['strategies'] = [strategy for _, strategy in visible.values()]
         result['strategy_runs'] = {s['id']: runs[s['id']] for s in result['strategies']}
         result['points_series'] = series
+        result['convergence_draft'] = self._convergence_draft
+        result['convergence_runs'] = [run.summary() for run in self._convergence_runs.values()]
         return result
 
     def revoke_browser(self):
@@ -571,6 +703,13 @@ class StrategyService(LiveService):
                 LiveService.revoke_browser(runtime)
 
     def close(self):
+        with self._meta:
+            self._closed = True
+        for run in self._convergence_runs.values():
+            run.stop()
+        for run in self._convergence_runs.values():
+            if run.running:
+                run.thread.join()
         if hasattr(self, 'points_series'):
             self.points_series.stop()
         for runtime in self._runtimes()[1:]:
