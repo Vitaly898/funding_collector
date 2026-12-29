@@ -30,6 +30,32 @@
 - TLS на вашем домене, реальный VPS, account permissions и real order acceptance
   проверяются отдельно. Не называйте локальные fixture-тесты доказательством этих свойств.
 
+## Доступ одному владельцу через SSH (без домена)
+
+Для нового экземпляра на Linux VPS используйте отдельный `compose.ssh.yaml` **вместо** `compose.yaml`.
+Он запускает только приложение на `127.0.0.1:18765` хоста, без Caddy и публикации портов.
+У проекта свой том `funding-live-ssh_app_data`. До запуска проверьте, что порт свободен, том новый,
+а существующий reverse proxy не публикует этот адрес. Локальный том с Mac не переносится.
+
+Из корня репозитория на VPS (инициализация только при первой установке):
+
+```sh
+docker compose -f deployment/live-web/compose.ssh.yaml build app
+docker compose -f deployment/live-web/compose.ssh.yaml run --rm --no-deps app init --root /data
+docker compose -f deployment/live-web/compose.ssh.yaml up -d app
+```
+
+На Mac, со своим SSH-алиасом или `user@host` вместо `VPS`:
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:18765 VPS
+```
+
+Откройте **http://127.0.0.1:18765**. Соединение между Mac и VPS шифрует SSH.
+Закрытие туннеля не останавливает стратегию. После перезапуска самого сервиса разблокируйте
+нужные подключения паролями и сверьте заявки перед ручным продолжением. Следующие инструкции
+с доменом и Caddy относятся к альтернативному публичному варианту.
+
 ## 1. До запуска
 
 Нужен отдельный DNS hostname (далее `trade.example.com`) с A-записью на VPS.

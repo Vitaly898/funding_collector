@@ -1,0 +1,36 @@
+name: funding-live-ssh
+services:
+  app:
+    build:
+      context: ../..
+      dockerfile: deployment/live-web/Dockerfile
+    image: funding-collector-live-ssh:local
+    user: "10001:10001"
+    # Linux host loopback is reachable by sshd; no Docker port publication.
+    network_mode: host
+    command: ["serve", "--root", "/data", "--host", "127.0.0.1", "--port", "18765"]
+    environment:
+      FC_CUSTODY_MODE: memory
+    volumes:
+      - app_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1.0
+    ulimits:
+      core: 0
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:18765/api/health',timeout=3))=={'ok':True}"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+volumes:
+  app_data:
