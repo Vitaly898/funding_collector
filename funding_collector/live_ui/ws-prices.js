@@ -68,7 +68,7 @@ function createPriceStream({client,onChange,depth=false,WebSocket:Socket=root.We
   function connect(n){
    const l=legs[n];if(!eligible(l))return;
    const version=l.version,epoch=client.generation;let s;
-   if(l.deployment==='evedex-arbitrum-one'){
+   if(['evedex-arbitrum-one','binance-usdm-mainnet','bybit-linear-mainnet'].includes(l.deployment)){
     const current=()=>l.version===version&&client.generation===epoch&&eligible(l);
     const refresh=async()=>{
      try{

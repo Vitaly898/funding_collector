@@ -18,6 +18,7 @@ from .live import DEPLOYMENTS
 from .live_markets import ASTER, ENT, EXT, HL, LIGHTER, MarketDirectory, public_symbol
 from .public import NoRedirect
 from .strategy_archive import FUNDING_OBSERVATIONS, read_private, sync
+from .usdt_perps import BINANCE, ORIGINS, market_id
 
 
 POLL_SECONDS = 60
@@ -130,6 +131,25 @@ class PublicFundingRates:
             raise Reject('expired Extended funding estimate')
         return market.market_id, stats['fundingRate'], 1, stats['markPrice'], at, 'marketStats'
 
+    def _usdt(self, venue, symbol):
+        ident = market_id(venue, symbol)
+        url = ORIGINS[venue]
+        if venue == BINANCE:
+            row, at = self.read(url+'/fapi/v1/premiumIndex?'+urlencode(dict(symbol=symbol)))
+            overrides, _ = self.read(url+'/fapi/v1/fundingInfo')
+            intervals = [r['fundingIntervalHours'] for r in overrides if r['symbol'] == symbol]
+            hours = _one(intervals) if intervals else 8
+            rate, timestamp, source = row['lastFundingRate'], row['time'], 'premiumIndex/fundingInfo'
+        else:
+            data, at = self.read(url+'/v5/market/tickers?'+urlencode(dict(category='linear', symbol=symbol)))
+            if data['retCode'] != 0 or data['result']['category'] != 'linear':
+                raise Reject('invalid linear funding data')
+            row = _one(data['result']['list'])
+            hours, rate, timestamp, source = row['fundingIntervalHour'], row['fundingRate'], data['time'], 'tickers'
+        if row['symbol'] != symbol or number(row['nextFundingTime'])/1000 <= self.clock():
+            raise Reject('expired or mismatched funding estimate')
+        return ident, rate, hours, row['markPrice'], min(at, float(number(timestamp)/1000)), source
+
     def _leg(self, dep, symbol, asset_id):
         row = dict(deployment=dep, symbol=symbol, asset_id=None if asset_id is None else str(asset_id),
                    at=None, rate_per_hour=None, reference_price=None, interval_hours=None, source=None)
@@ -142,6 +162,8 @@ class PublicFundingRates:
                 sample = self._aster(symbol)
             elif dep == EXT:
                 sample = self._extended(symbol)
+            elif dep in ORIGINS:
+                sample = self._usdt(dep, symbol)
             ident, fraction, hours, price, at, source = sample
             if asset_id is not None and str(ident) != str(asset_id):
                 raise Reject('funding asset id mismatch')

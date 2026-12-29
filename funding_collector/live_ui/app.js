@@ -283,6 +283,7 @@ function decimalInteger(value,max){
  return value;
 }
 function safeInteger(value){return Number(decimalInteger(value,'9007199254740991'));}
+function isUsdtFutures(deployment){return ['binance-usdm-mainnet','bybit-linear-mainnet'].includes(deployment);}
 function validateConnection(data,leg=0){
  const fail=(code,field)=>{const error=Error(code);error.leg=leg;error.field=field;throw error;};
  const {deployment,account,signer}=data;
@@ -290,14 +291,14 @@ function validateConnection(data,leg=0){
   const extended=deployment==='extended-mainnet-starknet';
   const evedex=deployment==='evedex-arbitrum-one';
  const native=['hyperliquid-mainnet-native','entropy-mainnet-io','aster-mainnet'].includes(deployment);
-  if(!lighter&&!extended&&!native&&!evedex)fail('CONNECTION_DEPLOYMENT','account');
-  if(typeof account!=='string'||!(evedex?/^[A-Za-z0-9_-]{1,80}$/:native?/^0x[0-9a-fA-F]{40}$/:/^(0|[1-9][0-9]*)$/).test(account))fail('CONNECTION_ACCOUNT','account');
+  if(!lighter&&!extended&&!native&&!evedex&&!isUsdtFutures(deployment))fail('CONNECTION_DEPLOYMENT','account');
+  if(typeof account!=='string'||!(evedex||deployment==='binance-usdm-mainnet'?/^[A-Za-z0-9_-]{1,80}$/:native?/^0x[0-9a-fA-F]{40}$/:deployment==='bybit-linear-mainnet'?/^[1-9][0-9]{0,20}$/:/^(0|[1-9][0-9]*)$/).test(account))fail('CONNECTION_ACCOUNT','account');
  let api_key_index=null;
  if(lighter){
   try{api_key_index=safeInteger(String(data.api_key_index));}catch(_){fail('CONNECTION_API_INDEX','api_key_index');}
   if(api_key_index<4||api_key_index>254)fail('CONNECTION_API_INDEX','api_key_index');
  }
- const signerPattern=lighter?/^[0-9a-f]{64}$/:extended?/^0x[1-9a-f][0-9a-f]{0,63}$/:/^0x[0-9a-fA-F]{40}$/;
+ const signerPattern=lighter||isUsdtFutures(deployment)?/^[0-9a-f]{64}$/:extended?/^0x[1-9a-f][0-9a-f]{0,63}$/:/^0x[0-9a-fA-F]{40}$/;
  if(typeof signer!=='string'||!signerPattern.test(signer)||native&&account.toLowerCase()===signer.toLowerCase())fail('CONNECTION_SIGNER','signer');
  return {deployment,account,signer,api_key_index};
 }
@@ -941,7 +942,7 @@ $('exit-form').addEventListener('submit',event=>{event.preventDefault();exitFlow
 $('launch-connections').addEventListener('click',event=>{event.preventDefault();launchFlow.reset();openTab('connections');if(needsMigration())openMigration();else if(!memoryCustody)openConnection();});
 $('refresh-entry-sources').addEventListener('click',()=>entrySourcePanel.refresh());
 let positionRequest=0;
-const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet'],['evedex-arbitrum-one','EVEDEX · Arbitrum One']];
+const venues=[['hyperliquid-mainnet-native','Hyperliquid · native'],['lighter-core-mainnet','Lighter · Core'],['lighter-rh-mainnet','Lighter · RH'],['entropy-mainnet-io','Entropy · io'],['aster-mainnet','Aster · Futures V3'],['extended-mainnet-starknet','Extended · Starknet'],['evedex-arbitrum-one','EVEDEX · Arbitrum One'],['binance-usdm-mainnet','Binance · USDⓈ-M (USDT)'],['bybit-linear-mainnet','Bybit · USDT Perpetual']];
 const fields=[['account','Адрес аккаунта'],['api_key_index','API key index · зарегистрированный слот Lighter']];
 function connectionInfo(n){$('connection-info-'+n).textContent=$('leg-'+n).querySelector('[name=signer]').value||'Подключение ещё не сохранено.';}
 // Help lives outside labels; popovers enter the top layer above scrolling dialogs.
@@ -1436,11 +1437,17 @@ for(let n=0;n<2;n++){
    const account=box.querySelector('[name=account]');account.parentElement.firstChild.textContent=lighter?'Account Index · числовой индекс аккаунта Lighter':extended?'Номер аккаунта Extended':evedex?'User ID аккаунта EVEDEX':'Адрес аккаунта';account.inputMode=lighter||extended?'numeric':'text';
    setup.querySelector('[name=secret]').parentElement.firstChild.textContent=lighter?'Приватный API-ключ Lighter':evedex?'Ключ зарегистрированного OCT-делегата EVEDEX':'Выделенный торговый ключ · не ключ основного кошелька';
    setup.querySelector('[name=api_key]').parentElement.firstChild.textContent=evedex?'API-ключ EVEDEX':'API-ключ Extended';
+   const futures=isUsdtFutures(connectionSelect.value);
+   if(futures){
+    account.parentElement.firstChild.textContent=connectionSelect.value==='binance-usdm-mainnet'?'Binance Futures · accountAlias из /fapi/v3/balance':'UID аккаунта Bybit';
+    setup.querySelector('[name=secret]').parentElement.firstChild.textContent='API Secret · ключ HMAC';
+    setup.querySelector('[name=api_key]').parentElement.firstChild.textContent='API Key · торговля фьючерсами';
+   }
   hint.hidden=!lighter;connectionInfo(n);
   const index=box.querySelector('[name=api_key_index]');
    index.closest('.field-help').hidden=!lighter;index.disabled=!lighter;index.required=lighter;
    index.pattern='[1-9][0-9]{0,2}';index.title=liveErrors.lighter_api_key_index_invalid;
-   const visibleFields=extended?['api_key','stark_private_key','stark_public_key','vault']:evedex?['owner','api_key','secret']:['secret'];
+   const visibleFields=extended?['api_key','stark_private_key','stark_public_key','vault']:evedex?['owner','api_key','secret']:futures?['api_key','secret']:['secret'];
    for(const name of ['owner','api_key','stark_private_key','stark_public_key','vault','secret']){const el=setup.querySelector('[name='+name+']'),visible=visibleFields.includes(name);el.parentElement.hidden=!visible;el.disabled=!visible;el.required=visible;}
    clearSecrets();
  }
@@ -2742,7 +2749,7 @@ for(let n=0;n<2;n++)$('setup-'+n).addEventListener('submit',async event=>{
  form.dataset.pending='true';const button=form.querySelector('button');button.disabled=true;
  $('connection-message').textContent='Сохранение…';
  try{
-     const secret=deployment==='evedex-arbitrum-one'?{owner:data.owner,api_key:data.api_key,oct_private_key:data.secret}:serializeSetupSecret(data,deployment==='extended-mainnet-starknet');
+     const secret=isUsdtFutures(deployment)?{api_key:data.api_key,api_secret:data.secret}:deployment==='evedex-arbitrum-one'?{owner:data.owner,api_key:data.api_key,oct_private_key:data.secret}:serializeSetupSecret(data,deployment==='extended-mainnet-starknet');
      const credentials={deployment,account:box.querySelector('[name=account]').value,api_key_index:deployment.startsWith('lighter-')?safeInteger(box.querySelector('[name=api_key_index]').value):null,secret,passphrase:data.passphrase};
     const row=await (editedConnection
       ?client.mutate('update-connection',{identity:editedConnection,...credentials})

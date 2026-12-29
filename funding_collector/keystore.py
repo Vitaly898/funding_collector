@@ -36,6 +36,11 @@ def _binding(deployment, account, key_index, secret):
             raise Reject('lighter_private_key_invalid')
         return Identity(deployment,account,hashlib.sha256(key).hexdigest(),key_index)
     try:
+        from .usdt_perps import ORIGINS
+        if deployment in ORIGINS:
+            from .live_usdt_perps import credentials
+            api_key, _ = credentials(secret)
+            return Identity(deployment, account, hashlib.sha256(api_key.encode()).hexdigest(), key_index)
         if deployment=='evedex-arbitrum-one':
             from .live_evedex import credentials
             _, wallet = credentials(secret)

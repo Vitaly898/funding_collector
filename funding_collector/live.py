@@ -13,6 +13,7 @@ import re
 import sqlite3
 import time
 from .domain import DECIMAL_REPRESENTATION_LIMIT, Reject, number, exact_sum
+from .usdt_perps import BINANCE, BYBIT, ORIGINS
 
 DEPLOYMENTS = {'hyperliquid-mainnet-native': ('https://api.hyperliquid.xyz', None),
                'evedex-arbitrum-one': ('https://trading-api.evedex.com', 42161),
@@ -20,10 +21,12 @@ DEPLOYMENTS = {'hyperliquid-mainnet-native': ('https://api.hyperliquid.xyz', Non
                'lighter-core-mainnet': ('https://mainnet.zklighter.elliot.ai', 304),
                'lighter-rh-mainnet': ('https://api.rh.lighter.xyz', 466324),
                'extended-mainnet-starknet': ('https://api.starknet.extended.exchange', None),
-               'aster-mainnet': ('https://fapi.asterdex.com', 1666)}
+               'aster-mainnet': ('https://fapi.asterdex.com', 1666),
+               **{venue: (url, None) for venue, url in ORIGINS.items()}}
 
 
 FEE_CURRENCY = {
+    BINANCE: 'USDT', BYBIT: 'USDT',
     'evedex-arbitrum-one': 'USD',
     'hyperliquid-mainnet-native': 'USDC', 'entropy-mainnet-io': 'USDC',
     'lighter-core-mainnet': 'USDC', 'lighter-rh-mainnet': 'USDC',
@@ -45,6 +48,11 @@ class Identity:
             if (not all(re.fullmatch(r'0x[0-9a-fA-F]{40}', x) for x in (self.account,self.signer))
                     or self.account.lower()==self.signer.lower() or self.api_key_index is not None):
                 raise Reject('dedicated HL agent and separate account required')
+        elif self.deployment in ORIGINS:
+            pattern = r'[A-Za-z0-9_-]{1,80}' if self.deployment == BINANCE else r'[1-9][0-9]{0,20}'
+            if (not isinstance(self.account, str) or not re.fullmatch(pattern, self.account)
+                    or not re.fullmatch(r'[0-9a-f]{64}', self.signer) or self.api_key_index is not None):
+                raise Reject('invalid futures account or API key fingerprint')
         elif self.deployment=='evedex-arbitrum-one':
             if (not isinstance(self.account, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', self.account)
                     or not re.fullmatch(r'0x[0-9a-fA-F]{40}', self.signer) or self.api_key_index is not None):

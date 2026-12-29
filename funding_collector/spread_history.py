@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
 
 from .aster import BASE_URL as ASTER_URL
+from .usdt_perps import BINANCE, BYBIT, ORIGINS
 from .domain import Reject, number
 from .entropy import INFO_URL
 from .extended import BASE_URL as EXTENDED_URL
@@ -125,11 +126,21 @@ def _candles(directory, venue, symbol, start, end, *, seconds=INTERVAL_SECONDS, 
             candles.extend((row['t'], row['c']) for row in data['c']
                            if cursor * 1000 <= row['t'] < stop * 1000)
         return candles
-    if venue == ASTER:
+    if venue == BYBIT:
+        candles = []
+        for cursor in range(start, end, 1000 * seconds):
+            stop = min(end, cursor+1000*seconds)
+            raw = _request(ORIGINS[BYBIT]+'/v5/market/kline', params=dict(category='linear', symbol=symbol,
+                           interval=str(seconds//60), start=cursor*1000, end=stop*1000-1, limit=1000))
+            if raw['retCode'] != 0 or raw['result']['symbol'] != symbol or raw['result']['category'] != 'linear':
+                raise ValueError('Bybit candle scope mismatch')
+            candles.extend((int(row[0]), row[4]) for row in raw['result']['list'])
+        return candles
+    if venue in (ASTER, BINANCE):
         candles = []
         batch = 1500 * seconds
         for cursor in range(start, end, batch):
-            rows = _request(ASTER_URL + '/fapi/v1/klines', params={
+            rows = _request((ASTER_URL if venue == ASTER else ORIGINS[BINANCE]) + '/fapi/v1/klines', params={
                 'symbol': symbol, 'interval': interval, 'startTime': cursor * 1000,
                 'endTime': min(end, cursor + batch) * 1000 - 1, 'limit': 1500})
             candles.extend((row[0], row[4]) for row in rows)

@@ -12,6 +12,7 @@ from .keystore import _binding
 from .live import DEPLOYMENTS, Identity
 from .live_hyperliquid import HyperliquidPrivate
 from .live_lighter import LighterPrivate
+from .usdt_perps import BINANCE, ORIGINS, Perpetual, PublicPerps
 
 
 class _CorePrivate(LighterPrivate):
@@ -73,6 +74,14 @@ def aster_snapshot(public, spec):
     market.symbol=market.base_asset
     _scope(spec,market)
     return market,book,meta
+
+
+def futures_snapshot(public, spec):
+    market, book, meta = public.snapshot(spec.symbol+'USDT')
+    if not isinstance(market, Perpetual) or market.symbol != spec.symbol+'USDT':
+        raise Reject('futures market scope mismatch')
+    market.symbol = market.base_asset
+    return _scope(spec, market), book, meta
 
 
 def evedex_snapshot(public, spec):
@@ -167,6 +176,12 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
                 nonce_management_type=lighter.nonce_manager.NonceManagerType.NONE,chain_id=DEPLOYMENTS[identity.deployment][1])
             accounts=(account_factory or lighter.AccountApi)(signer.api_client)
             bridge=_CorePrivate(signer,accounts,identity,market,authority,spec.journal)
+        elif identity.deployment in ORIGINS:
+            from .live_usdt_perps import BinancePrivate, BybitPrivate
+            public = (public_factory or PublicPerps)(identity.deployment, spec.artifacts)
+            market = futures_snapshot(public, spec)[0]
+            adapter = BinancePrivate if identity.deployment == BINANCE else BybitPrivate
+            bridge = adapter(identity, secret, market, authority, spec.journal)
         elif identity.deployment=='evedex-arbitrum-one':
             from .evedex import EvedexLivePublic
             from .live_evedex import EvedexPrivate
@@ -198,6 +213,7 @@ def sdk_factory(spec, secret, *, public_factory=None, exchange_factory=None, inf
             from .operation_history import account_history_root
             bridge.ledger.bind_nonce_history(account_history_root(spec.journal))
         def snapshot():
+            if identity.deployment in ORIGINS:return futures_snapshot(public, spec)
             if identity.deployment=='evedex-arbitrum-one':return evedex_snapshot(public,spec)
             if identity.deployment=='aster-mainnet':return aster_snapshot(public,spec)
             if identity.deployment=='extended-mainnet-starknet':return extended_snapshot(public,spec)

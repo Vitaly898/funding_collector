@@ -577,6 +577,11 @@ class LiveService:
 
     @staticmethod
     def _credential_secret(deployment,secret):
+        from .usdt_perps import ORIGINS
+        if deployment in ORIGINS:
+            if not isinstance(secret, dict) or set(secret) != {'api_key', 'api_secret'}:
+                raise Reject('invalid_credentials')
+            return json.dumps(secret, separators=(',', ':'))
         if deployment=='evedex-arbitrum-one':
             if not isinstance(secret,dict) or set(secret)!={'api_key','owner','oct_private_key'}:
                 raise Reject('invalid_credentials')

@@ -16,7 +16,7 @@ from .convergence import HOUR, cash_flow, hourly_spreads, inventory, latest_sign
 from .domain import Reject, number
 from .keystore import KeyStore
 from .live import Identity, Order
-from .live_markets import ASTER, EXT
+from .live_markets import ASTER, BINANCE, BYBIT, EXT
 from .managed_custody import ManagedCustody
 from .operation_history import CONVERGENCE_DIRECTORY
 from .paper import atomic_json
@@ -53,7 +53,7 @@ class ConvergenceRun:
 
     def _spec(self, index, leg):
         venue = self.identity.deployment
-        suffix = {ASTER:'USDT', EXT:'-USD'}.get(venue)
+        suffix = {ASTER:'USDT', BINANCE:'USDT', BYBIT:'USDT', EXT:'-USD'}.get(venue)
         symbol = leg['symbol']
         if suffix:
             if not symbol.endswith(suffix):

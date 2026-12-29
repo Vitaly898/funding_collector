@@ -163,6 +163,10 @@ def configure(commands):
 
 
 def public_snapshot(spec):
+    from .usdt_perps import ORIGINS, PublicPerps
+    if spec.identity.deployment in ORIGINS:
+        from .signer_factory import futures_snapshot
+        return futures_snapshot(PublicPerps(spec.identity.deployment, spec.artifacts), spec)
     # Public adapter receives no account, signer, or credential.
     if spec.identity.deployment=='evedex-arbitrum-one':
         from .evedex import EvedexLivePublic
@@ -285,6 +289,8 @@ def validate_public(c, *, reader=None):
         for spec,market in zip(c.specs,markets):
             dep=spec.identity.deployment
             name,venue={'entropy-mainnet-io':('hyperliquid-mainnet-io','entropy'),
+                'binance-usdm-mainnet':('binance-usdm-mainnet','binance'),
+                'bybit-linear-mainnet':('bybit-linear-mainnet','bybit'),
                 'evedex-arbitrum-one':('evedex-arbitrum-one','evedex'),
                 'hyperliquid-mainnet-native':('hyperliquid-mainnet-native','hyperliquid'),
                 'lighter-core-mainnet':('core','lighter'),'lighter-rh-mainnet':('rh','lighter'),
@@ -346,6 +352,9 @@ async def supervise(worker, c, sessions):
 
 
 def setup_secret(identity, masked):
+    from .usdt_perps import ORIGINS
+    if identity.deployment in ORIGINS:
+        return json.dumps(dict(api_key=masked('Futures API key:'), api_secret=masked('Futures HMAC secret:')))
     if identity.deployment=='evedex-arbitrum-one':
         return json.dumps(dict(owner=masked('EVEDEX owner address:'),
                                api_key=masked('EVEDEX API key:'),
